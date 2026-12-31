@@ -144,6 +144,32 @@ describe('Host problem on Overview', () => {
     expect(card()).toHaveTextContent(/new work continues|does not hold new work/i)
   })
 
+  const memoryException = { id: 'memory-exception', source_key: 'memory', reason: 'memory', expires_at: '2099-01-01T00:00:00' }
+
+  it.each(['warning', 'critical'] as const)('shows admin %s disk problem despite an unconfirmed memory exception', async (level) => {
+    hostRole.role = 'admin'
+    serveHost({ health: 'degraded', host_problem: { level, holding: false } }, {
+      ...report, current_levels: [{ ...report.current_levels[0], level }],
+      current_holds: { restoring: false, held: [], excepted: [memoryException] },
+    })
+    await open()
+    expect(card()).not.toHaveTextContent(/new work is on hold|memory is low|an admin lets new work start anyway/i)
+    expect(card()).toHaveTextContent(/1 GiB free/)
+    expect(card()).toHaveTextContent(/new work continues|does not hold new work/i)
+  })
+
+  it('shows a memory exception when its critical level is confirmed', async () => {
+    hostRole.role = 'admin'
+    serveHost({ health: 'degraded', host_problem: { level: 'critical', holding: false } }, {
+      ...report, current_levels: [{ source_key: 'memory', reason: 'memory', level: 'critical', started_at: now }],
+      current_holds: { restoring: false, held: [], excepted: [memoryException] },
+    })
+    await open()
+    expect(card()).toHaveTextContent(/memory is low/i)
+    expect(card()).toHaveTextContent(/an admin lets new work start anyway/i)
+    expect(card()).not.toHaveTextContent(/new work is on hold/i)
+  })
+
   it('uses the server clock even when the browser clock is far ahead', async () => {
     hostRole.role = 'admin'
     vi.setSystemTime(new Date(Date.parse(now) + 10 * 3600_000))
