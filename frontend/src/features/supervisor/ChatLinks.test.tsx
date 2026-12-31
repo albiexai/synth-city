@@ -15,6 +15,7 @@ vi.mock('./SupervisorTerminal', () => ({ SupervisorTerminal: () => null }))
 
 const CODE = 'link-7QK4M2XR'
 const WATCHED = 'Admins, and Directors of every team this Supervisor serves, can watch its terminal. Your conversation is visible there.'
+const SHARED_FILES = 'Every agent on this factory’s shared system account, including other people’s Supervisors, can open this chat’s files.'
 const STAYS = 'This link does not expire. Signing out everywhere does not remove it.'
 const FRESH = 'Chat needs a fresh start. This Supervisor was started before chat was available, or continues an old conversation.'
 
@@ -72,16 +73,18 @@ const askForCode = async (actor: ReturnType<typeof userEvent.setup>, dialog: HTM
 beforeEach(() => { auth.role = 'member' })
 afterEach(() => { cleanup(); resetFactoryReads(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
-it('shows the watch warning before the code', async () => {
+it('shows the terminal and shared file warnings before the code', async () => {
   const { actor, writes } = show()
   const dialog = await openDialog(actor)
   expect(dialog).toHaveTextContent(WATCHED)
+  expect(dialog).toHaveTextContent(SHARED_FILES)
   expect(dialog).toHaveTextContent(STAYS)
   expect(writes()).toEqual([])
 
   await askForCode(actor, dialog)
   expect(await within(dialog).findByText(CODE)).toBeInTheDocument()
   expect(dialog).toHaveTextContent(WATCHED)
+  expect(dialog).toHaveTextContent(SHARED_FILES)
   expect(writes()).toEqual([{ method: 'POST', path: 'conversation/link-codes', body: { channel: 'slack' } }])
   await actor.click(within(dialog).getByRole('button', { name: 'Copy' }))
   expect(await navigator.clipboard.readText()).toBe(CODE)

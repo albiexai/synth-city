@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -216,5 +219,116 @@ func TestConvert(t *testing.T) {
 	}
 	if got = convert(&events.Message{IsEdit: true}); got.Kind != "edit" {
 		t.Errorf("an edit: %q", got.Kind)
+	}
+}
+
+func TestPhoneSendsAFile(t *testing.T) {
+	p := offline(t, false)
+	var uploaded whatsmeow.MediaType
+	var sent *waE2E.Message
+	p.upload = func(_ context.Context, data []byte, kind whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+		uploaded = kind
+		return whatsmeow.UploadResponse{URL: "u", DirectPath: "/d", MediaKey: []byte("k"), FileEncSHA256: []byte("e"),
+			FileSHA256: []byte("s"), FileLength: uint64(len(data))}, nil
+	}
+	p.deliver = func(_ context.Context, _ types.JID, m *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+		sent = m
+		if extra[0].ID != "ID1" {
+			t.Errorf("id %q", extra[0].ID)
+		}
+		return whatsmeow.SendResponse{}, nil
+	}
+	for _, kind := range fileKinds {
+		file := trialFile(kind)
+		if _, err := p.Send(context.Background(), fakeOwner, "ID1", "x"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.SendFile(context.Background(), fakeOwner, "ID1", file); err != nil {
+			t.Fatal(err)
+		}
+		media, ok := downloadable(sent)
+		if !ok || media.GetDirectPath() != "/d" || string(media.GetMediaKey()) != "k" ||
+			string(media.GetFileEncSHA256()) != "e" || string(media.GetFileSHA256()) != "s" {
+			t.Fatalf("%s: the message does not point to the upload: %v", kind, sent)
+		}
+		got, _, _, _ := shapeOf(&events.Message{Message: sent})
+		picture := kind == "jpg"
+		if got.Type != file.Type || got.Size != uint64(len(file.Data)) || (got.Media == "picture") != picture ||
+			(uploaded == whatsmeow.MediaImage) != picture || (sent.GetDocumentMessage().GetFileName() == file.Name) == picture {
+			t.Errorf("%s: sent %+v as %q", kind, got, uploaded)
+		}
+	}
+	sent = nil
+	p.upload = func(context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+		return whatsmeow.UploadResponse{}, errors.New("offline")
+	}
+	if _, err := p.SendFile(context.Background(), fakeOwner, "ID1", trialFile("txt")); err == nil || sent != nil {
+		t.Errorf("sent without its upload: %v %v", sent, err)
+	}
+}
+
+func TestPhoneDownloadsAReceivedFile(t *testing.T) {
+	p := offline(t, false)
+	p.spike.own, p.client.Store.ID = true, &selfID
+	var fetched []whatsmeow.DownloadableMessage
+	p.fetch = func(_ context.Context, file whatsmeow.DownloadableMessage, _ whatsmeow.File) error {
+		fetched = append(fetched, file)
+		return nil
+	}
+	image := &waE2E.ImageMessage{DirectPath: new("/d")}
+	notMine := types.NewJID("15550009999", types.DefaultUserServer)
+	for id, c := range map[string]struct {
+		chat types.JID
+		msg  *waE2E.Message
+	}{
+		"text":  {selfID, &waE2E.Message{Conversation: new("hello")}},
+		"other": {notMine, &waE2E.Message{ImageMessage: image}},
+		"file": {selfID, &waE2E.Message{AssociatedChildMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{ImageMessage: image}}}},
+	} {
+		p.handle(&events.Message{Info: types.MessageInfo{ID: id,
+			MessageSource:  types.MessageSource{Chat: c.chat, Sender: selfID, IsFromMe: true},
+			DeviceSentMeta: &types.DeviceSentMeta{DestinationJID: c.chat.String()}}, Message: c.msg})
+	}
+	p.spike.downloads.Wait()
+	if len(fetched) != 1 || fetched[0].GetDirectPath() != "/d" {
+		t.Errorf("fetched %v, want only the file of the chosen chat", fetched)
+	}
+}
+
+// Guard: the library's upload error holds the address with the media login. Nothing keeps it.
+func TestFailedUploadKeepsNoAddressOrLogin(t *testing.T) {
+	const address = "https://media.invalid/mms/document/x?auth=FAKE-LOGIN&token=t"
+	failure := &url.Error{Op: "Post", URL: address, Err: context.Canceled}
+	p := offline(t, false)
+	p.spike.lib = p
+	p.upload = func(context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+		return whatsmeow.UploadResponse{}, fmt.Errorf("failed to execute request: %w", failure)
+	}
+	if _, err := p.SendFile(context.Background(), fakeOwner, "ID1", trialFile("txt")); err == nil || err.Error() != "upload failed" {
+		t.Errorf("error %v", err)
+	}
+	var printed bytes.Buffer
+	log.SetOutput(&printed)
+	defer log.SetOutput(os.Stderr)
+	p.spike.send(context.Background(), fakeOwner, "ID1", 1, "txt")
+	kept := printed.String()
+	files, err := os.ReadDir(p.spike.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(p.spike.dir, file.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept += string(data)
+	}
+	if !strings.Contains(kept, "send failed: upload failed") || strings.Contains(kept, "FAKE-LOGIN") || strings.Contains(kept, "media.invalid") {
+		t.Errorf("log and state folder:\n%s", kept)
+	}
+	// The second guard: an address leaves no error text that another path prints.
+	if got := scrub(failure.Error()); strings.Contains(got, "FAKE-LOGIN") || strings.Contains(got, "media.invalid") {
+		t.Errorf("scrubbed: %q", got)
 	}
 }

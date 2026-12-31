@@ -41,6 +41,7 @@ class OutboundPart:
     text: str = field(repr=False)
     created_at: datetime  # of the message
     image: ConversationImage | None = field(default=None, repr=False)  # then there is no text
+    notice: bool = False  # a factory-authored notice, never a Supervisor reply
 
 
 def storable_text(text: str) -> str:
@@ -142,4 +143,5 @@ async def outbound_part(db: AsyncSession, part: ConversationPart) -> OutboundPar
     text = message.body or ""
     if total > 1:
         text = part_text(text, part.start, part.end, f"({part.part_no}/{total})")
-    return OutboundPart(part.id, message.id, part.part_no, total, text, message.created_at)
+    return OutboundPart(part.id, message.id, part.part_no, total, text, message.created_at,
+                        notice=message.kind == "notice" and message.speaker == "factory")

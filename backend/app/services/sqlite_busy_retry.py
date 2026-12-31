@@ -1,8 +1,9 @@
 """Bounded retry of an idempotent step that hit SQLite's busy or locked condition."""
 import asyncio
 import logging
+import sqlite3
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +14,14 @@ _BUSY_PRIMARY_CODES = frozenset({5, 6})
 
 class SqliteBusyExhausted(Exception):
     """The step was still busy after every attempt."""
+
+
+def sqlite_error_name(error: BaseException) -> str | None:
+    """Return SQLite's symbolic result without formatting the exception or its statement."""
+    original = error.orig if isinstance(error, DBAPIError) else error
+    if isinstance(original, sqlite3.Error):
+        return getattr(original, "sqlite_errorname", "unknown")
+    return None
 
 
 def is_sqlite_busy(exc) -> bool:

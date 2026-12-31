@@ -21,6 +21,7 @@ from tests.conversation.test_links import factory as factory
 pytestmark = pytest.mark.asyncio
 
 BEFORE = "This message wa"
+LINKED = "This chat is li"
 LATE = {
     "text": message(1, sent_at=NOW - SECOND), "yes": message(1, "yes", sent_at=NOW - SECOND),
     "image": picture(1, sent_at=NOW - SECOND), "only an image": picture(1, "", sent_at=NOW - SECOND),
@@ -63,8 +64,9 @@ async def test_a_message_from_before_the_code_is_refused(factory, clock, actor_i
     assert await take(factory, late, late, now=now) == ["repeated" if kind == "edited" else "stored", "repeated"]
     [row] = await owners(factory)
     assert (row.actor_id, row.state, row.state_reason, row.body) == (actor_id, "failed", "before_link", None)
-    assert await rows(factory, ConversationImage) == [] and await told(factory) == [BEFORE]
-    [notice] = [row for row in await rows(factory, ConversationMessage) if row.kind == "notice"]
+    assert await rows(factory, ConversationImage) == [] and await told(factory) == [LINKED, BEFORE]
+    [notice] = [message for message in await rows(factory, ConversationMessage)
+                if message.kind == "notice" and message.in_reply_to_id == row.id]
     assert notice.body == (
         "Synth City: This message was sent before this chat was linked to its present Supervisor. "
         "Nothing was delivered. Send it again if it is for this Supervisor.")
@@ -77,7 +79,7 @@ async def test_a_message_from_after_the_code_is_taken(factory, clock):  # noqa: 
     assert await take(factory, *events, now=clock + 5 * SECOND) == ["stored"] * 3
     assert [(row.actor_id, row.state, row.body) for row in await owners(factory)] == [
         (OTHER_ACTOR, "waiting", words) for words in (WORDS, WORDS, "yes")]
-    assert len(await rows(factory, ConversationImage)) == 1 and await told(factory) == []
+    assert len(await rows(factory, ConversationImage)) == 1 and await told(factory) == [LINKED]
 
 
 @pytest.mark.parametrize("kind", ["yes", "text", "image", "edited"])
@@ -125,7 +127,7 @@ async def test_a_code_that_arrives_after_its_edit_is_cancelled(factory):  # noqa
     await link_again(factory)
     original = message(1, await new_code(factory), sent_at=NOW - SECOND)
     await edit(factory, replace(original, text="other words"))
-    assert await take(factory, original) == ["repeated"] and await told(factory) == [BEFORE]
+    assert await take(factory, original) == ["repeated"] and await told(factory) == [LINKED, BEFORE]
     assert (await rows(factory, ConversationLinkCode))[-1].cancelled_at == NOW
 
 
@@ -134,5 +136,5 @@ async def test_a_code_that_arrives_after_its_edit_is_cancelled(factory):  # noqa
 async def test_what_a_deletion_and_an_old_edit_say_stays(factory, how, age, notices):  # noqa: F811
     await link_again(factory)
     await edit(factory, message(1, sent_at=NOW - age), how)
-    assert await told(factory) == notices and [(row.state, row.body) for row in await owners(factory)] == [
+    assert await told(factory) == [LINKED, *notices] and [(row.state, row.body) for row in await owners(factory)] == [
         ("failed", None)]
