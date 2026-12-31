@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.PersistableBundle
@@ -54,23 +55,10 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "openExternal" -> result.success(openExternal(call.arguments))
-                    "copyCode" -> result.success(copyCode(call.arguments))
+                    "copyCode" -> result.success(copySignInCode(this, call.arguments))
                     else -> result.notImplemented()
                 }
             }
-    }
-
-    // For the short code that a person types on GitHub, and nothing else.
-    private fun copyCode(argument: Any?): Boolean {
-        val code = argument as? String ?: return false
-        val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
-        val clip = ClipData.newPlainText("GitHub sign-in code", code)
-        // Android 13 and later do not show a sensitive clip in the preview.
-        clip.description.extras = PersistableBundle().apply {
-            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-        }
-        clipboard.setPrimaryClip(clip)
-        return true
     }
 
     private fun openExternal(argument: Any?): Boolean {
@@ -90,4 +78,17 @@ class MainActivity : FlutterActivity() {
             false
         }
     }
+}
+
+// For the short code that a person types on GitHub, and nothing else.
+internal fun copySignInCode(context: Context, argument: Any?): Boolean {
+    val code = argument as? String ?: return false
+    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
+    val clip = ClipData.newPlainText("GitHub sign-in code", code)
+    // Android 13 and later do not show a sensitive clip in the preview.
+    clip.description.extras = PersistableBundle().apply {
+        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+    }
+    clipboard.setPrimaryClip(clip)
+    return true
 }
