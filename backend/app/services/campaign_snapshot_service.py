@@ -91,7 +91,7 @@ from app.services.campaign_suite_metrics_service import CampaignSuiteGrowth, col
 from app.services.factory_metrics_service import _coverage, _naive_utc
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_client import GithubClientResponseError
-from app.services.other_factory_label_service import issues_elsewhere
+from app.services.other_factory_label_service import issues_elsewhere, work_evidence
 from app.services.github_pr_size import PullLineSize, observe_pull_size, unfiltered_size
 from app.services.github_rate_limit_history import campaign_rate_limit_time
 from app.services.retro_bottleneck_service import (
@@ -600,6 +600,7 @@ def _restrict(membership, repository: str):
         departures=[d for d in membership.departures if d.repo.lower() == wanted],
         repositories=coverage, unavailable=membership.unavailable,
         state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted},
+        issue_details={key: details for key, details in membership.issue_details.items() if key[0] == wanted},
         departures_matching_selector={key: member for key, member in
                                       membership.departures_matching_selector.items() if key[0] == wanted})
 
@@ -688,7 +689,7 @@ async def _fingerprint(db, campaign: Campaign) -> tuple:
     lifecycle = await audit.instrumentation_start(db)
     return (campaign.id, campaign.team_context_key, campaign.selector, campaign.status, campaign.started_at,
             campaign.finished_at, live, events, scopes, items, leases, markers, lifecycle, await _retro_rows(db, campaign),
-            await _size_rows(db, campaign),
+            await _size_rows(db, campaign), await work_evidence(db, campaign.preset_id),
             # #3285: GitHub's number of a name comes without an audit event
             tuple(sorted((await progress.earlier_names(db, campaign.team_context_key)).items())))
 
@@ -2524,6 +2525,12 @@ class _Deliveries:
     earlier: dict[tuple[str, int], list[datetime]] = field(default_factory=dict)
     unidentified: bool = False  # a recorded delivery whose issue can't be derived
     merge_evidence: dict[tuple[str, int], list[_MergeEvidence]] = field(default_factory=dict)
+
+
+async def delivered_issues(db, campaign: Campaign) -> set[tuple[str, int]]:
+    """Every issue with delivery evidence, as the scope counts read it (#2901)."""
+    facts = await _deliveries(db, campaign)
+    return {*facts.delivered, *facts.earlier, *await progress.done_work_times(db, campaign.team_context_key)}
 
 
 def _identity(repo: str, number: int) -> tuple[str, int]:

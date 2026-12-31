@@ -416,7 +416,8 @@ class WorkListResponse(FactoryEnvelope):
     campaign: WorkCampaign | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-ChainStateName = Literal["delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention"]
+ChainStateName = Literal["delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention",
+                         "with_another_factory"]
 
 
 class ChainCampaign(FactoryModel):

@@ -95,11 +95,13 @@ Moves an active campaign to `finishing`, captures the immutable staged candidate
   "confirm": "FINISH",
   "expected_open_issues": [
     ["owner/repo", 123]
-  ]
+  ],
+  "expected_other_factory_issues": []
 }
 ```
 
 - `expected_open_issues` (required): exact list of `[repo, issue_number]` pairs reviewed in the finish preview. If open issues changed since preview, returns `409 campaign_finish_preview_changed`.
+- `expected_other_factory_issues` (default: empty): the pairs of the open issues that the preview marked with `other_factory`. These issues have only the ready label of another factory and stay open. If this set is not the same at confirmation, returns `409 campaign_finish_preview_changed`.
 - If unresolved design review work still blocks finishing, returns `409` with `{"code": "campaign_finish_design_blocked", "message": "..."}`.
 - If the team has no live sessions or all finish asks are immediately satisfied, the campaign advances directly to `finished` and publishes frozen snapshot version `1`.
 

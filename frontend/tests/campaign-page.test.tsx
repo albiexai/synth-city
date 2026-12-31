@@ -1283,7 +1283,8 @@ describe("finishing the campaign", () => {
     const listed = dialog.getByRole("list", { name: "Open issues" })
     expect(within(listed).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["o/a1#7 Open thing"])
     fireEvent.click(dialog.getByRole("button", { name: "Finish campaign" }))
-    await waitFor(() => expect(sent).toEqual({ confirm: "FINISH", expected_open_issues: [["o/a1", 7], ["o/b2", 3]] }))
+    await waitFor(() => expect(sent).toEqual({ confirm: "FINISH", expected_open_issues: [["o/a1", 7], ["o/b2", 3]],
+      expected_other_factory_issues: [["o/b2", 3]] }))
   })
 
   it("confirms a finish with nothing open without listing issues", async () => { // invariant

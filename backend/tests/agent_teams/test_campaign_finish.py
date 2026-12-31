@@ -4,17 +4,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.api.v1 import campaigns as routes
 from app.main import app
-from app.models.database import Campaign, CampaignSnapshot, FactoryAuditEvent, TeamGithubScope
+from app.models.database import Campaign, CampaignSnapshot, FactoryAuditEvent, GithubWorkItem, TeamGithubScope
 from app.services import campaign_finish_service as finish
 from app.services import campaign_record_service as records
 from app.services import campaign_snapshot_service as snapshots
 from tests.agent_teams.conftest import app_on
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue, db as db, world as world
-from tests.agent_teams.test_campaign_snapshot import OPERATOR, SYSTEM, T0, _second_session
+from tests.agent_teams.test_campaign_snapshot import OPERATOR, SYSTEM, T0, _deliver, _second_session
 from tests.auth_clients import director, emergency_key
 
 pytestmark = pytest.mark.asyncio
@@ -54,8 +54,10 @@ def path(campaign):
     return f"/api/v1/agent-teams/campaigns/{campaign.id}/finish"
 
 
-async def start(client, campaign, expected=OPEN, **kwargs):
-    return await client.post(path(campaign), json={"confirm": "FINISH", "expected_open_issues": expected}, **kwargs)
+async def start(client, campaign, expected=OPEN, other=None, **kwargs):
+    split = {} if other is None else {"expected_other_factory_issues": other}
+    return await client.post(path(campaign), json={"confirm": "FINISH", "expected_open_issues": expected, **split},
+                             **kwargs)
 
 
 @pytest.mark.invariant
@@ -78,31 +80,105 @@ async def test_finish_requires_direct_operator_and_confirmation(client, nobody, 
 
 
 @pytest.mark.invariant
-async def test_another_factorys_open_issues_do_not_hold_the_finish(client, db, world, campaign, github):
+async def test_another_factorys_open_issues_do_not_hold_the_finish(
+    client, db, world, campaign, github, tmp_path, monkeypatch,
+):
     github.close_issue = AsyncMock()
     theirs = _issue("a1", 3, labels=("v4.4", "their-ready"))
     github.labelled["a1"] = [_issue("a1", 2, state="closed"), theirs]
 
-    async def measured():
-        snapshot = await snapshots.build_snapshot(db, campaign, github, cached=False)
+    async def measured(cached=False, repository=None):
+        snapshot = await snapshots.build_snapshot(db, campaign, github, cached=cached, repository=repository)
         values = {sample.name: sample.value for sample in snapshot.metrics}
         return snapshot.ready_to_finish, values["issues_in_scope"], values.get("with_another_factory")
 
     assert await measured() == (False, 1, None)  # the closed issue was never in the scope
     scope = await db.get(TeamGithubScope, world.scopes["a1"])
+    scope_id, own_label = scope.id, scope.dispatch_label
     scope.other_ready_labels = ["their-ready"]
     await db.commit()
-    assert await measured() == (True, 0, 1)
+    assert await measured(cached=True) == (True, 0, 1)
+    assert (await measured(repository="o/a1"))[1:] == (0, 1)  # one repository: the same counts
+    full = await snapshots.build_snapshot(db, campaign, github, cached=False)
+    assert [row.issue_count.value for row in full.repositories if row.repo.lower() == "o/a1"] == [0]
+
+    # Another team of this factory begins the work: the cached reading sees it, and the issue is own.
+    other_team = TeamGithubScope(preset_id=world.other, repo_owner="o", repo_name="a1", repo_path="/private/b-a1",
+                                 enabled=True)
+    db.add(other_team)
+    await db.flush()
+    begun = GithubWorkItem(scope_id=other_team.id, issue_number=3, issue_title="Issue 3", issue_url="https://x/a1/3",
+                           github_updated_at=T0, dispatch_status="dispatched", first_brief_at=T0)
+    db.add(begun)
+    await db.commit()
+    assert await measured(cached=True) == (False, 1, None)
+    await db.delete(begun)
+    await db.commit()
 
     github.labelled["a1"].append(_issue("a1", 4))  # an own issue still holds it
     assert await measured() == (False, 1, 1)
+    # A delivery stays own after its work row is gone, also when GitHub shows the issue open with their label.
+    await _deliver(db, world.items[("a1", 1)], T0)
+    await db.delete(await db.get(GithubWorkItem, world.items[("a1", 1)]))
+    await db.commit()
+    github.labelled["a1"].append(_issue("a1", 1, labels=("v4.4", "their-ready")))
     preview = await client.get(path(campaign))
     assert [(issue["issue_number"], issue.get("other_factory", False)) for issue in preview.json()["open_issues"]] == [
-        (3, True), (4, False)]
-    refusal = await start(client, campaign, expected=[["o/a1", 4]])  # the Director still confirms every open issue
-    assert refusal.status_code == 409 and "campaign_finish_preview_changed" in refusal.text
+        (1, False), (3, True), (4, False)]
 
-    finished = await start(client, campaign, expected=[["o/a1", 3], ["o/a1", 4]])
+    # The Director confirms every open issue and the split between the factories, as it is now.
+    everything, split = [["o/a1", 1], ["o/a1", 3], ["o/a1", 4]], [["o/a1", 3]]
+
+    async def refused(expected, other=None):
+        answer = await start(client, campaign, expected=expected, other=other)
+        assert answer.status_code == 409 and answer.json()["detail"] == "campaign_finish_preview_changed", answer.text
+
+    await refused([["o/a1", 4]], split)
+    await refused(everything)  # a request without the split
+    await refused(everything, [["o/a1", 4]])
+    github.labelled["a1"][1] = _issue("a1", 3, labels=("v4.4", "their-ready", own_label))
+    await refused(everything, split)  # the issue became own after the preview
+    github.labelled["a1"][1] = theirs
+
+    commit = db.commit
+    engine, maker = await _second_session(tmp_path)
+
+    build, built = snapshots.build_snapshot, []
+
+    async def built_snapshot(*args, **kwargs):
+        built.append(await build(*args, **kwargs))
+        return built[-1]
+
+    async def relabel_after_observation():
+        await commit()
+        if not built:  # an earlier commit, inside the reading
+            return
+        async with maker() as other:
+            await other.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id)
+                                .values(other_ready_labels=[]))
+            await other.commit()
+
+    elsewhere, readings = finish._elsewhere, []
+
+    async def recorded(*args):
+        readings.append(await elsewhere(*args))
+        return readings[-1]
+
+    try:
+        with monkeypatch.context() as hook:
+            hook.setattr(db, "commit", relabel_after_observation)
+            hook.setattr(finish, "_elsewhere", recorded)
+            hook.setattr(snapshots, "build_snapshot", built_snapshot)
+            await refused(everything, split)  # it changed between the reading and the write
+    finally:
+        await engine.dispose()
+    assert readings == [{("o/a1", 3)}, set()]  # the first check passed; the one before the write refused
+    await db.execute(update(TeamGithubScope).where(TeamGithubScope.id == scope_id)
+                     .values(other_ready_labels=["their-ready"]))
+    await db.commit()
+    await db.refresh(campaign)  # the refused write rolled back
+
+    finished = await start(client, campaign, expected=everything, other=split)
     assert finished.status_code == 200, finished.text
     github.close_issue.assert_not_awaited()
 

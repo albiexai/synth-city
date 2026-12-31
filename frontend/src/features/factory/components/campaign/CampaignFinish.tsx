@@ -165,12 +165,16 @@ export function CampaignFinish({ campaignId, teamId, onRefresh, action }: {
 
   // The result states only what the response establishes.
   const confirm = (issues: CampaignFinishState["open_issues"]) => run(async (token) => {
+    const identities = (list: typeof issues) => list.map((issue) => [issue.repo, issue.issue_number]);
+    // #2901: the server refuses when the split between the factories is not the one on screen.
+    const elsewhere = identities(issues.filter((issue) => issue.other_factory));
     setPreview(null);
     // apiClient refreshes the campaign observation after a successful write.
     const state = await apiClient<CampaignFinishState>(endpoint, {
       method: "POST",
       headers: operatorHeaders(token),
-      body: JSON.stringify({ confirm: "FINISH", expected_open_issues: issues.map((issue) => [issue.repo, issue.issue_number]) }),
+      body: JSON.stringify({ confirm: "FINISH", expected_open_issues: identities(issues),
+        ...(elsewhere.length > 0 && { expected_other_factory_issues: elsewhere }) }),
     });
     setResult({ kind: "success", message: state.status === "finished"
       ? "Finished: the snapshot is frozen."
