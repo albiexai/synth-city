@@ -38,8 +38,28 @@ When the factory delivered the blocker with a pull request, the merge must be in
 from. For a blocker in another repository the merge itself is enough. A pull request of the factory with an unknown
 outcome also holds.
 
-In all other cases, an issue that was closed as completed is done. The factory does not close an issue again that
-someone reopened after the merge.
+When another factory or a person delivered a blocker of the same repository, the same applies to an issue that was
+closed as completed. The merge must be in the start branch. These pull requests count, when they are merged:
+
+- the pull request that GitHub names as the one that closed the issue;
+- a pull request of the same repository whose description has a closing word of GitHub directly before the number, for
+  example `Closes #123` or `Fixes owner/name#123`. GitHub ignores these words for a branch that is not the default
+  branch, so the factory reads them itself.
+
+A mention without a closing word does not count. Words in code, in quoted blocks (`>`) or in HTML comments do not count.
+Pull requests of other repositories do not count. After a reopening, only pull requests that were merged after the last
+reopening count.
+
+One of these merges in the start branch is enough, also when a backport went to another branch. When there are such
+merges and none is in the start branch, the item is held. When the factory cannot read all of it, the item is held too,
+and the next round tries again.
+
+In all other cases, an issue that was closed as completed is done, for example one that was closed by hand. The factory
+does not close an issue again that someone reopened after the merge.
+
+To release an item that is held this way, check the start branch yourself. If the work is there, remove the "blocked
+by" link. A branch that was merged with "squash" does not contain the single merges, so the item stays held until you
+remove the link.
 
 ## Why an item is held
 
@@ -47,7 +67,7 @@ someone reopened after the merge.
 |---|---|---|
 | Waiting for #123 | `blocked` | Wait. The item starts when #123 is done. Retry or end a stopped work item of #123. |
 | #123 is merged, but not in `<branch>` | `merge_not_in_base` | Bring the merge into that branch, or change the link. |
-| The merge of #123 cannot be proven | `merge_unproven` | Look at its pull request on GitHub. If the work is there, remove the link. |
+| The merge of #123 cannot be proven | `merge_unproven` | Look at its pull requests on GitHub. If the work is there, remove the link. |
 | #123 was reopened | `blocker_reopened` | Close it as completed again, or remove the link. |
 | #123 was cancelled. Remove or replace the link | `blocker_cancelled` | Remove or replace the link. |
 | Blocked by an issue that cannot be read | `blocker_unknown` | Give the factory's GitHub credential access to it, or remove the link. |
@@ -122,7 +142,12 @@ For each repository it reads:
 - the issue that a waiting mark names;
 - the head of the branch that work starts from;
 - the repository's number, to know it after a rename;
-- for a blocker with a pull request of the factory: that pull request, and whether its merge commit is in the branch.
+- for a blocker with a pull request of the factory: that pull request, and whether its merge commit is in the branch;
+- for another blocker of the same repository that was closed as completed: what closed it, the pull requests that
+  mention it with their descriptions, and whether their merge commits are in the branch.
+
+One request reads up to 20 such blockers. The factory reads them again in each round and before each start. It keeps only
+the answer whether a commit is in a branch head, which never changes. All requests of a round count against one limit.
 
 ## Check before upgrading
 
