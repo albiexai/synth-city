@@ -259,3 +259,56 @@ async def test_sensitive_host_routes_strip_query_from_access_log():
                                    ("client", "POST", path + "?url=" + URL, "1.1", 200), None)
         assert CallbackAccessLogFilter().filter(record)
         assert record.args[2] == path and URL not in record.getMessage()
+
+
+async def test_memory_round_does_not_refresh_disk_reader_and_off_memory_is_exempt(monkeypatch):
+    from app.services import host_levels
+
+    now = [0.0]
+    fake = sign.LoopProgress(clock=lambda: now[0])
+    fake.configure({"host-memory": 180, "host-reader": 180})
+    monkeypatch.setattr(host_levels, "loop_progress", fake)
+    levels = host_levels.HostLevels(None, memory_reader=lambda: None)
+    assert levels.memory_sampling_enabled
+    assert not host_levels.HostLevels(None).memory_sampling_enabled
+    observed = asyncio.Event()
+    monkeypatch.setattr(levels, "observe_memory", lambda reading: observed.set())
+    fake.completed("host-reader")
+    now[0] = 181
+    task = asyncio.create_task(levels._sample_memory())
+    try:
+        await asyncio.wait_for(observed.wait(), 1)
+        assert not fake.ready()  # a completed memory sample cannot renew stale disk evidence
+        fake.completed("host-reader")
+        assert fake.ready()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_level_writer_marks_only_after_real_store_round(monkeypatch):
+    from app.services import host_levels
+
+    fake = sign.LoopProgress()
+    fake.configure({"host-levels": 180})
+    monkeypatch.setattr(host_levels, "loop_progress", fake)
+    levels = host_levels.HostLevels(None)
+    started, finish, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def store():
+        started.set()
+        await finish.wait()
+        ended.set()
+
+    monkeypatch.setattr(levels, "store", store)
+    levels._new.set()
+    task = asyncio.create_task(levels._write(ended))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        assert not fake.ready()
+        finish.set()
+        await asyncio.wait_for(task, 1)
+        assert fake.ready()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

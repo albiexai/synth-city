@@ -21,6 +21,7 @@ from sqlalchemy import delete, select
 from app.database import AsyncSessionLocal
 from app.models.database import HostHold, HostLevel, HostReading
 from app.services import host_settings
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.host_growth import GrowthHistory, GrowthLimits
 from app.services.host_memory import MEMORY_KEY, MEMORY_KEYS, SWAP_KEY, MemoryCondition, MemoryHold, MemoryReading, read_memory
 from app.services.host_monitoring_storage import prepare_host_monitoring_start, prune_host_readings
@@ -221,9 +222,14 @@ class HostLevels:
                     for name, values in reading.pressure.items())
         self._enqueue_round(rows, clock)
 
+    @property
+    def memory_sampling_enabled(self) -> bool:
+        return bool(self._memory_reader)
+
     async def _sample_memory(self) -> None:
         while True:
             self.observe_memory(self._memory_reader())
+            loop_progress.completed("host-memory")
             await asyncio.sleep(INTERVAL_SECONDS)
 
     def _enqueue_round(self, rows: list[dict], clock: float) -> None:
@@ -387,6 +393,7 @@ class HostLevels:
             self._new.clear()
             if not ended.is_set():
                 await self.store()
+                loop_progress.completed("host-levels")
 
     @asynccontextmanager
     async def running(self, reader):
@@ -399,7 +406,7 @@ class HostLevels:
         restore = asyncio.create_task(self._restore_at_start(_now()))
         limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._give_up, restore)
         writer = asyncio.create_task(self._write(ended), name="host-levels")
-        memory = asyncio.create_task(self._sample_memory(), name="host-memory") if self._memory_reader else None
+        memory = asyncio.create_task(self._sample_memory(), name="host-memory") if self.memory_sampling_enabled else None
         loop, stop = asyncio.get_running_loop(), None
 
         def begin_stop() -> tuple[float, asyncio.Task]:

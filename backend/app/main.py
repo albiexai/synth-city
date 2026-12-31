@@ -107,13 +107,16 @@ async def lifespan(app: FastAPI):
             await test_instance_campaign_poller.start()
         else:
             # Expected rounds are registered before their tasks start. A failed start cannot look alive.
-            host_sign_of_life.progress.configure({
+            expected_rounds = {
                 "dispatch-watch": max(180, 3 * github_dispatch_scheduler.interval_seconds),
                 "time-away": 90, "host-reader": 180, "host-levels": 180,
                 "supervisor-reconcile": 90, "installation": settings.installation_check_interval_seconds + 120,
                 "revocation": 60, "response-delay": 60, "response-minute": 180,
                 "campaign-reading": 180, "campaign-finish": 60, "conversation": 60,
-            })
+            }
+            if host_levels.memory_sampling_enabled:
+                expected_rounds["host-memory"] = 180
+            host_sign_of_life.progress.configure(expected_rounds)
             cleanup.callback(host_sign_of_life.progress.configure, {})
             await cleanup.enter_async_context(time_away.running())  # first: the timers of the scheduler need it
             await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
