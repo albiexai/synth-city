@@ -54,7 +54,8 @@ class FixtureHub:
         self.writes.extend(items)
         self.watchers[reservation.holder_ref].offer({"type": "fixture_written"})
 
-    async def resize(self, reservation, cols, rows, *, end_old_viewers):
+    async def resize(self, reservation, cols, rows, *, end_old_viewers, authorize):
+        assert await authorize()
         self.resizes.append((cols, rows, end_old_viewers))
         self.old_viewers = self.old_viewers and not end_old_viewers
         self.watchers[reservation.holder_ref].offer({"type": "fixture_resized", "done": not self.old_viewers})
@@ -90,7 +91,7 @@ def issue(client, identity, purpose="watch"):
     return response.json()["token"]
 
 
-def connect(client, token, purpose="watch", session_id=1, extra="", **kwargs):
+def connect(client, token, purpose="watch", session_id=1, extra="&sizes=1", **kwargs):
     return client.websocket_connect(f"{PATH}/{session_id}/terminal?purpose={purpose}{extra}",
                                     subprotocols=[f"{TERMINAL_PROTOCOL_PREFIX}{token}"], **kwargs)
 
@@ -494,6 +495,21 @@ async def test_only_a_client_that_says_so_knows_the_size(env, terminal_client, e
     with connect(client, issue(client, headers(env)), extra=extra) as socket:
         socket.receive_bytes()
     assert hub.knows_sizes == [known]
+
+
+async def test_an_old_client_that_types_never_changes_the_size(env, terminal_client, monkeypatch):
+    client, hub = terminal_client
+    monkeypatch.setattr(routes, "OLD_VIEWER_SECONDS", 0.1)
+    monkeypatch.setattr(routes, "RESIZE_RETRY_SECONDS", 0.05)
+    with connect(client, issue(client, headers(env), "type"), "type", extra="") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        socket.send_json({"type": "resize", "cols": 120, "rows": 40})
+        socket.send_bytes(b"fixture input")
+        assert socket.receive_json() == {"type": "fixture_written"}
+        await asyncio.sleep(0.3)
+        assert mode(socket, True) == {"type": "mode", "readOnly": True}
+    assert hub.resizes == [] and hub.writes == [("text", "fixture input")]
 
 
 async def test_only_the_person_who_types_changes_the_size(env, terminal_client):

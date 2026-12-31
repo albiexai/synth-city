@@ -180,6 +180,9 @@ async def test_real_pane_takes_the_size_and_keeps_it_for_a_new_hub(server, layou
     record = await server.start("bound")
     reservation = SimpleNamespace(id=1, supervisor_session_id=record.id, holder_ref="fixture", holder_kind="terminal")
 
+    async def allowed():
+        return True
+
     def real_size():
         return tuple(map(int, server.run("display-message", "-p", "-t", record.pane_id,
                                          "#{pane_width} #{pane_height}").split()))
@@ -195,7 +198,7 @@ async def test_real_pane_takes_the_size_and_keeps_it_for_a_new_hub(server, layou
         viewer = await hub.subscribe("viewer")
         assert await next_size(viewer) == real_size()
         for wanted, size in (((180, 50), (180, 50)), ((40, 10), (80, 24)), ((150, 45), (150, 45))):
-            assert await hub.resize(reservation, *wanted, end_old_viewers=False)
+            assert await hub.resize(reservation, *wanted, end_old_viewers=False, authorize=allowed)
             assert await next_size(viewer) == real_size() == size
     finally:
         await hub.close(1001, "fixture_done", release_writer=False)

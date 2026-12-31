@@ -451,7 +451,9 @@ class _TerminalConnection:
             self.offer({"type": "pane_busy"})
 
     def want_size(self, *size: object) -> None:
-        if self.reservation is None or not all(type(side) is int and side > 0 for side in size):
+        """An old client never changes the size."""
+        if (not self.knows_sizes or self.reservation is None
+                or not all(type(side) is int and side > 0 for side in size)):
             return
         now = asyncio.get_running_loop().time()
         if self.wanted_size is None:
@@ -466,7 +468,8 @@ class _TerminalConnection:
             return
         limit = self.wanted_since + OLD_VIEWER_SECONDS
         try:
-            done = await self.hub.resize(reservation, *self.wanted_size, end_old_viewers=clock() >= limit)
+            done = await self.hub.resize(reservation, *self.wanted_size, end_old_viewers=clock() >= limit,
+                                         authorize=self.check_access)
         except writer.WriterLost:
             self.writer_lost()
             return

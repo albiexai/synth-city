@@ -143,7 +143,8 @@ async def harness(layout, monkeypatch):
     hub = pane_hub.PaneHub(
         record, layout, session_factory=session_factory, tmux=tmux, probe=probe, clock=lambda: clock.now,
     )
-    yield SimpleNamespace(hub=hub, tmux=tmux, probe=probe, clock=clock, record=record, hold=hold, release=release)
+    yield SimpleNamespace(hub=hub, tmux=tmux, probe=probe, clock=clock, record=record, hold=hold, release=release,
+                          authorize=AsyncMock(return_value=True))
     await hub.close(1001, "fixture_done")
 
 
@@ -1029,7 +1030,7 @@ async def old_and_new(harness):
 
 
 async def resize(harness, reservation, cols=120, rows=40, end_old_viewers=False):
-    return await harness.hub.resize(reservation, cols, rows, end_old_viewers=end_old_viewers)
+    return await harness.hub.resize(reservation, cols, rows, end_old_viewers=end_old_viewers, authorize=harness.authorize)
 
 
 @pytest.mark.parametrize(("wanted", "size"), [
@@ -1068,18 +1069,30 @@ async def test_output_of_the_old_size_comes_before_the_new_size(harness, reserva
     assert b"finished screen" in await shown(viewer, 120, 40)
 
 
-@pytest.mark.parametrize("moment", ["before", "while it waits"])
-async def test_resize_needs_the_typing_right_when_its_turn_comes(harness, reservation, moment):
-    await harness.hub.subscribe("viewer")
-    harness.hold.return_value = moment != "before"
-    async with harness.hub._lock:
-        waiting = asyncio.create_task(resize(harness, reservation))
+@pytest.mark.parametrize("lost", ["hold", "authorize"])
+@pytest.mark.parametrize("step", ["numbers", "_distribute"])
+async def test_resize_needs_the_typing_right_and_the_access_right_before_the_change(
+        harness, reservation, monkeypatch, step, lost):
+    """Another person can take over while the size is read, or while waiting output is sent."""
+    viewers = await old_and_new(harness)
+    harness.clock.now = 5
+    owner = pane_hub._Pane if step == "numbers" else pane_hub.PaneHub
+    real = getattr(owner, step)
+
+    async def lose(self, *args):
+        result = await real(self, *args)
+        getattr(harness, lost).return_value = False
+        return result
+
+    async with harness.hub._lock:  # the pump cannot read it first
+        harness.tmux.emit(b"waiting")
+        monkeypatch.setattr(owner, step, lose)
+        waiting = asyncio.create_task(resize(harness, reservation, end_old_viewers=True))
         await asyncio.sleep(0)
-        if moment == "while it waits":
-            harness.hold.return_value = False
     with pytest.raises(writer.WriterLost):
         await waiting
-    assert resizes(harness) == [] and not harness.hub._closed
+    assert resizes(harness) == [] and harness.hub.last_input_at == 0
+    assert [await receive(viewer) for viewer in viewers] == [b"waiting"] * 2 and len(harness.hub._subscribers) == 2
 
 
 async def test_refusal_by_tmux_keeps_the_size_and_every_viewer(harness, reservation):
@@ -1147,10 +1160,16 @@ async def test_a_size_from_the_host_ends_old_clients_before_its_output(harness, 
     await assert_told_to_update(old)
 
 
-async def test_large_screen_comes_in_parts_that_every_client_takes(harness):
-    harness.tmux.screen = b"x" * 150_000 + b"\n"
-    viewer = await harness.hub.subscribe("viewer")
-    assert (await receive(viewer))["type"] == "size"
-    parts = [await receive(viewer) for _ in range(3)]
-    assert viewer._queue.empty() and max(map(len, parts)) <= 65536  # the limit of the terminal client
-    assert b"x" * 150_000 in b"".join(parts)
+async def test_the_largest_screen_reaches_every_viewer_in_parts_that_every_client_takes(harness):
+    """At 200 by 60, measured with tmux: 492,060 bytes with two colours in each cell, 933,925 with changing styles too."""
+    connected = await harness.hub.subscribe("connected")
+    await shown(connected)
+    harness.tmux.size = (200, 60)
+    harness.tmux.screen = b"".join(b"%078d" % cell for cell in range(200 * 60)) + b"\n"
+    await harness.hub._heartbeat()
+    for viewer in connected, await harness.hub.subscribe("new"):
+        assert await receive(viewer) == {"type": "size", "cols": 200, "rows": 60}
+        frames = [await receive(viewer) for _ in range(viewer._queue.qsize())]
+        parts = [frame for frame in frames if frame != {"type": "ping"}]
+        assert max(map(len, parts)) <= 65536  # the limit of the terminal client
+        assert harness.tmux.screen[:-1] in b"".join(parts)

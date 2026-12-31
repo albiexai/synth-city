@@ -31,7 +31,8 @@ from .pane_input import InputItem
 from .pane_tmux import BoundPane, PaneInputRefused, PaneTmux, SupervisorTmux, send_input
 from .tmux import PaneProbe
 
-SUBSCRIBER_BYTES = 256 * 1024
+# The largest screen must fit. At 200 by 60, with other colours and styles in each cell, tmux gave 933,925 bytes (#3673).
+SUBSCRIBER_BYTES = 1024 * 1024
 PING_SECONDS = 20
 PONG_TIMEOUT_SECONDS = 60
 PANE_GONE_CODE = 4404
@@ -715,6 +716,7 @@ class PaneHub:
 
     async def resize(
         self, reservation: SupervisorWriterReservation, cols: int, rows: int, *, end_old_viewers: bool,
+        authorize: Callable[[], Awaitable[bool]],
     ) -> bool:
         """Give the pane the size of the window of the person who types (#3563).
 
@@ -724,10 +726,6 @@ class PaneHub:
         async with self._lock:
             if self._closed:
                 raise PaneGone(PANE_GONE_REASON)
-            async with self._session_factory() as db:
-                if reservation.supervisor_session_id != self._pane.bound.session_id or not await writer.hold(
-                        db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow()):
-                    raise writer.WriterLost()
             size = tuple(min(max(side, least), most)
                          for side, least, most in zip((cols, rows), DEFAULT_SIZE, LARGEST_SIZE))
             try:
@@ -736,6 +734,12 @@ class PaneHub:
                 if not end_old_viewers and not all(viewer.knows_sizes for viewer in self._subscribers.values()):
                     return False
                 await self._distribute_waiting()  # drawn for the size that viewers still have
+                # The last step before the change: the right to type can end during each step above.
+                if reservation.supervisor_session_id != self._pane.bound.session_id or not await authorize():
+                    raise writer.WriterLost()
+                async with self._session_factory() as db:
+                    if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow()):
+                        raise writer.WriterLost()
                 self.last_input_at = self._resized_at = self._clock()  # as after a key, chat waits
                 with suppress(PaneGone):  # a lost pane also refuses the next command
                     await self._pane.resize(size)
