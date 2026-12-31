@@ -1,5 +1,8 @@
 """The owner's "yes" can be used once, by the Supervisor that asked (v4.7, #2754). Claims go through the real app."""
 import asyncio
+import os
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
@@ -12,7 +15,7 @@ from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, ConversationConfirmation, ConversationLink, ConversationMessage, SupervisorSession,
 )
 from app.services import factory_audit_service as audit
-from app.services.conversation import claims, intake, links
+from app.services.conversation import claims, intake, links, signals, worker
 from app.services.conversation.store import add_message
 from app.services.conversation.worker import ConversationWorker
 from tests import auth_clients as callers
@@ -24,6 +27,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 ACTION = {"action": "publish the release", "target": "v1.2.3"}
 MINUTE = timedelta(minutes=1)
+RESTARTED = ("cancelled", "controller_restart")
 MISSING = (404, "conversation_confirmation_missing")
 OPEN, CLAIMED, CANCELLED, OLD = (
     (409, f"conversation_confirmation_{code}") for code in ("open", "claimed", "cancelled", "old"))
@@ -111,12 +115,102 @@ async def test_two_claims_at_once(pane, sessions, monkeypatch):
         assert (await first).status_code == 200 and said(await second) == CLAIMED
 
 
-async def test_claim_after_controller_restart(pane, sessions):
+async def test_restart_ends_each_request_that_is_not_claimed(pane, sessions):
+    """The owner is told once, and only about the "yes". What was claimed stays claimed."""
+    used = await answered(sessions)
+    assert (await pane.post(url(used))).status_code == 200
+    unclaimed = [await answered(sessions), *[
+        await answered(sessions, state, confirmed_at=None) for state in ("sending", "open", "reserved")]]
+    for _ in range(2):
+        await restart(sessions)
+        assert [await ended(sessions, reference) for reference in unclaimed] == [RESTARTED] * 4
+        assert await ended(sessions, used) == ("claimed", None)
+        assert await told(sessions) == ["Synth City: The factory restarted"]
+    assert [said(await pane.post(url(reference))) for reference in (*unclaimed, used)] == [CANCELLED] * 4 + [CLAIMED]
+    assert (await pane.post(url(await answered(sessions)))).status_code == 200
+
+
+@pytest.mark.skipif("SYNTH_CITY_TEST_POSTGRES_URL" in os.environ, reason="It restores the file of an SQLite database.")
+async def test_yes_that_was_claimed_after_the_backup(pane, sessions, tmp_path):
+    """After the restore it is a "yes" that nobody has used."""
+    def copy(source, target):
+        with closing(sqlite3.connect(tmp_path / source)) as old, closing(sqlite3.connect(tmp_path / target)) as new:
+            old.backup(new)
+
     reference = await answered(sessions)
-    await restart(sessions)
+    copy("chat.db", "backup.db")
     assert (await pane.post(url(reference))).status_code == 200
+    await sessions.kw["bind"].dispose()
+    copy("backup.db", "chat.db")
+    assert await ended(sessions, reference) == ("confirmed", None)
     await restart(sessions)
-    assert said(await pane.post(url(reference))) == CLAIMED
+    assert said(await pane.post(url(reference))) == CANCELLED
+    assert await ended(sessions, reference) == RESTARTED
+
+
+async def test_old_requests_end_before_the_channels_start(sessions, monkeypatch):
+    """The body of the lifespan is where the caller starts them. No request of the app is answered before it."""
+    reference = await answered(sessions)
+    monkeypatch.setattr(signals, "_wake", {})
+    async with worker.conversation_lifespan(sessions, {}):
+        assert await ended(sessions, reference) == RESTARTED
+
+
+@pytest.mark.parametrize("fails", ["the look", "one request"])
+async def test_no_claim_until_every_old_request_has_ended(pane, sessions, monkeypatch, caplog, fails):
+    """The controller starts, and the sweep repeats what failed. After that, a new "yes" counts."""
+    used, first, second = [await answered(sessions, state) for state in ("claimed", "confirmed", "confirmed")]
+    name, times = {"the look": ("_unclaimed", 1), "one request": ("move", 2)}[fails]  # with its notice, and alone
+    works, calls = getattr(claims, name), []
+
+    async def fails_at_first(*args, **options):
+        calls.append(name)
+        if len(calls) <= times:
+            raise OperationalError("UPDATE", {"action": MARK}, RuntimeError(MARK))
+        return await works(*args, **options)
+
+    monkeypatch.setattr(signals, "_wake", {})
+    monkeypatch.setattr(claims, "_old_requests_left", False)
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, name, fails_at_first)
+        async with worker.conversation_lifespan(sessions, {}):
+            assert await ended(sessions, first) == ("confirmed", None)
+            assert await ended(sessions, second) == (RESTARTED if fails == "one request" else ("confirmed", None))
+            new = await answered(sessions)
+            assert [said(await pane.post(url(reference))) for reference in (first, second, new, used)] == [
+                CANCELLED] * 3 + [CLAIMED]
+    await ConversationWorker(sessions).sweep()
+    assert [await ended(sessions, reference) for reference in (first, second, new)] == [RESTARTED] * 3
+    new = await answered(sessions)
+    await ConversationWorker(sessions).sweep()
+    assert (await pane.post(url(new))).status_code == 200
+    assert "OperationalError" in caplog.text and MARK not in caplog.text
+
+
+async def test_old_requests_end_also_when_the_deliveries_do_not(sessions, monkeypatch):
+    reference, old = await answered(sessions), ConversationWorker(sessions)
+
+    async def fails(_before):
+        raise RuntimeError(MARK)
+
+    monkeypatch.setattr(old, "_end_abandoned", fails)
+    with pytest.raises(RuntimeError, match=MARK):
+        await old.recover()
+    assert await ended(sessions, reference) == RESTARTED
+
+
+async def test_failed_notice_does_not_keep_an_old_yes(pane, sessions, monkeypatch, caplog):
+    reference = await answered(sessions)
+
+    async def fails(*_args, **_options):
+        raise RuntimeError(MARK)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, "notify", fails)
+        await restart(sessions)
+    assert (await ended(sessions, reference), await told(sessions)) == (RESTARTED, [])
+    assert "RuntimeError" in caplog.text and MARK not in caplog.text
+    assert (await pane.post(url(await answered(sessions)))).status_code == 200
 
 
 async def test_claim_by_another_supervisor(app, pane, sessions):
