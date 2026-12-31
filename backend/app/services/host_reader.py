@@ -73,6 +73,7 @@ class HostReader:
     async def _run(self) -> None:
         await asyncio.sleep(FIRST_SECONDS)
         while True:
+            began = monotonic()
             try:
                 if self._process is None:
                     self._process = await asyncio.create_subprocess_exec(
@@ -80,7 +81,9 @@ class HostReader:
                         stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=2**20)
                 await self._read()
                 try:
-                    await asyncio.wait_for(self._process.wait(), INTERVAL_SECONDS)
+                    # The rest of the interval. A round that took longer leaves out the starts that it missed.
+                    await asyncio.wait_for(
+                        self._process.wait(), INTERVAL_SECONDS - (monotonic() - began) % INTERVAL_SECONDS)
                 except TimeoutError:
                     continue
                 problem = "ended"

@@ -78,7 +78,7 @@ def until(condition, seconds=15):
 @pytest.mark.parametrize("step", ["lstat", "statvfs"])
 def test_a_disk_that_hangs_blocks_only_its_own_reading(disks, step):
     bad = disks.disk("bad")
-    (disks.base / "link").symlink_to(bad)
+    (disks.base / "link").symlink_to(bad / "one")
     disks.folders.append(Folder("added", disks.base / "link"))  # on the good disk, but it leads to the bad one
     disks.folder(bad / "one"), disks.folder(bad / "two"), disks.folder(disks.base / "good")
     disks.step, disks.hangs["bad"] = step, threading.Event()
@@ -95,6 +95,23 @@ def test_a_disk_that_hangs_blocks_only_its_own_reading(disks, step):
     disks.hangs.pop("bad").set()
     until(lambda: threading.active_count() == before)
     assert {reason for reason, _ in disks.read().values()} == {None}
+
+
+def test_a_hanging_disk_does_not_stop_the_disks_mounted_below_it(disks):
+    healthy = disks.disk("healthy")
+    disks.folder(disks.base / "data", "data"), disks.folder(healthy), disks.folder(healthy / "sub")
+    (healthy / "link").symlink_to(healthy / "sub")
+    disks.folders += [Folder("added", healthy / "link"), Folder("added", healthy / ".." / "healthy")]
+    assert disks.read()["data"][0] is None
+    disks.hangs["data"] = threading.Event()
+
+    for free in (5, 4, 3):
+        disks.values |= {"healthy": {"f_bavail": free}, "sub": {"f_bavail": free}}
+        found = disks.read()
+        assert found["data"] == ("no_answer", None)
+        assert [found[name][1].free_bytes for name in ("healthy", "healthy/sub")] == [free * 4096] * 2
+        assert found["healthy/../healthy"] == ("no_answer", None)  # the mount table does not prove a way with ".."
+    assert len(disks.asked) == 1
 
 
 def test_the_number_of_waiting_reads_has_a_limit(disks):
@@ -121,7 +138,10 @@ def test_a_support_step_that_hangs_is_not_started_again(disks, monkeypatch, modu
 
 
 def test_only_proven_values_are_given(disks, monkeypatch):
-    twice, moved = disks.disk("twice"), disks.disk("moved")
+    twice, moved, door = disks.disk("twice"), disks.disk("moved"), disks.disk("door")
+    (door / "link").symlink_to(disks.base / "behind")
+    disks.folder(disks.base / "behind"), disks.folders.append(Folder("added", door / "link"))
+    disks.folders.pop(0)
     disks.folder(twice), disks.folder(disks.base / "data", "data"), disks.folder(moved)
     disks.mounts[1] = disks.mounts[1]._replace(device="8:1")  # the main disk, mounted again and read-only
     disks.folder(disks.disk("no_files")), disks.folder(disks.disk("no_size")), disks.folder(disks.disk("error"))
@@ -133,7 +153,7 @@ def test_only_proven_values_are_given(disks, monkeypatch):
         if Path(path).name == "error":
             raise PermissionError
         if Path(path).name == "moved":
-            disks.mounts = [mount for mount in disks.mounts if mount.point != str(moved)]
+            disks.mounts = [mount for mount in disks.mounts if mount.point not in (str(moved), str(door))]
         return answer(path)
 
     monkeypatch.setattr(os, "statvfs", statvfs)
@@ -141,7 +161,8 @@ def test_only_proven_values_are_given(disks, monkeypatch):
     assert disks.read() == {
         "twice": (None, (20480, 40960, 3, 9, True)), "data": (None, (20480, 40960, 3, 9, True)),
         "no_files": (None, (20480, 40960, None, None, False)), "no_size": ("cannot_read", None),
-        "error": ("cannot_read", None), "moved": ("mount_changed", None)}
+        "error": ("cannot_read", None), "moved": ("mount_changed", None),
+        "behind": ("mount_changed", None)}  # the link to it was on a mount that is gone
 
 
 # The real process, with a fake disk that hangs at `hangs`. In its first life it can fail as `failure` says.
@@ -262,6 +283,37 @@ async def test_a_new_process_that_finds_no_folders_knows_nothing(controller):
             while not reader._read_at:
                 await asyncio.sleep(0.01)
         assert reader.readings() is None
+
+
+@pytest.mark.asyncio
+async def test_a_round_starts_a_minute_after_the_start_of_the_last_one(controller, monkeypatch):
+    clock, reads, starts, waits = SimpleNamespace(now=0.0), [35, 5, 130], [], []
+
+    async def readline():
+        clock.now += reads[len(starts) - 1]
+        return b"[]"
+
+    async def wait_for(ended, seconds):
+        ended.close()
+        waits.append(seconds)
+        if len(waits) == len(reads):
+            await asyncio.Event().wait()
+        clock.now += seconds
+        raise TimeoutError
+
+    reader = controller()
+    stream = SimpleNamespace(write=lambda _: starts.append(clock.now), drain=lambda: asyncio.sleep(0), readline=readline)
+    reader._process = SimpleNamespace(stdin=stream, stdout=stream, wait=lambda: asyncio.sleep(0))
+    monkeypatch.setattr(host_reader, "INTERVAL_SECONDS", 60)
+    monkeypatch.setattr(host_reader, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    rounds = asyncio.create_task(reader._run())
+    async with asyncio.timeout(10):
+        while len(waits) < len(reads):
+            await asyncio.sleep(0.01)
+    rounds.cancel()
+
+    assert (starts, waits) == ([0, 60, 120], [25, 55, 50])
 
 
 @pytest.mark.asyncio

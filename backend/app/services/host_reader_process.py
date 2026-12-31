@@ -139,12 +139,13 @@ class Reader:
         views = self._start(AGENTS_SECONDS, lambda: host_disks.agent_views(agent), "agents")() if agent else None
         own = mounts()
         answers = [self._start(READ_SECONDS, partial(one, folder)) for folder in folders]
-        found_all = [answer() or (FolderDisk(folder.role, folder.path, None, None, "no_answer"), None)
+        found_all = [(folder, *(answer() or (FolderDisk(folder.role, folder.path, None, None, "no_answer"), None)))
                      for folder, answer in zip(folders, answers, strict=True)]
         after = mounts() or []
         spaces: dict[FolderDisk, Space | None] = {}
-        for found, space in found_all:
-            if space and host_disks._mount_of(after, str(found.path)) != host_disks._mount_of(own, str(found.path)):
+        for folder, found, space in found_all:
+            if space and any(host_disks._mount_of(after, str(path)) != host_disks._mount_of(own, str(path))
+                             for path in (folder.path, found.path)):
                 # The numbers can be those of another disk.
                 found, space = found._replace(device=None, filesystem=None, reason="mount_changed"), None
             if found is not None:

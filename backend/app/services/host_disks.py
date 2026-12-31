@@ -173,10 +173,23 @@ def _place(mounts: list[Mount], path: str) -> tuple[str, str] | None:
     return held.device, os.path.normpath(os.path.join(held.root, os.path.relpath(path, held.point)))
 
 
-def _resolve(path: Path, touch: Callable[[str], None]) -> tuple[str, list[str]]:
+def _proven(own: list[Mount] | None, parts: Sequence[str]) -> int:
+    """How many of these steps from "/" lead to a mount point.
+
+    The kernel writes its real path into the mount table. So none of them is a link, and a hung disk above the mount
+    does not have to be asked.
+    """
+    held = _mount_of(own, os.path.join("/", *parts)) if own is not None and ".." not in parts else None
+    return len(Path(held.point).parts) - 1 if held is not None else 0
+
+
+def _resolve(path: Path, own: list[Mount] | None, touch: Callable[[str], None]) -> tuple[str, list[str]]:
     """The real path, and the place of each symlink on the way to it. It calls `touch` before it asks for a step."""
     current, pending, links = "/", deque(path.absolute().parts[1:]), []
     while pending:
+        if current == "/" and (known := _proven(own, pending)):
+            current = os.path.join("/", *(pending.popleft() for _ in range(known)))
+            continue
         part = pending.popleft()
         if part == "..":
             current = os.path.dirname(current)
@@ -212,7 +225,7 @@ def locate(folder: Folder, own: list[Mount] | None, views: list[list[Mount]] | N
     if folder.path is None:
         return unknown("no_path")
     try:
-        path, links = _resolve(folder.path, touch)
+        path, links = _resolve(folder.path, own, touch)
         touch(path)
         mode = os.stat(folder.path).st_mode  # the kernel also refuses what the walk lets through, as ".." after a file
     except FileNotFoundError:
