@@ -15,6 +15,7 @@ import pytest_asyncio
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
@@ -43,16 +44,19 @@ from app.models.schemas import MailMessageCreate
 from app.services import decision_wait_service as decision_waits
 from app.services import github_dispatch_service as dispatch_module
 from app.services.agent_mail_service import MailDeliveryIntegrityError, agent_mail_service
+from app.services.factory_audit_service import derive_actor
 from app.services.github_dispatch_service import (
     AttemptState,
     GithubAuthModeUnresolved,
     GithubDispatchService,
+    HandoffExternalEffectError,
     PartiallyPreparedAttempt,
     ResumeAttemptError,
     attempt_state,
     github_dispatch_service,
 )
 from app.services.github_workspace_service import (
+    GithubWorkspaceConfigError,
     GithubWorkspaceCredentialRevokeError,
     github_workspace_service,
 )
@@ -3766,9 +3770,13 @@ async def test_two_phase_handoff(db, monkeypatch, held):
         await db.refresh(workspace)
         await db.refresh(architect)
         await db.refresh(backend)
-        assert item.handoff_state == "pending" and item.owner_slot_id == architect.id
+        await db.refresh(scope)
+        assert item.handoff_state == "queued" and item.owner_slot_id == architect.id
         assert workspace.lease_token == "lease-kept" and not revoked
         blocked = False
+        await github_dispatch_service._advance_queued_handoffs(db, scope, require_autonomy=False)
+        await db.refresh(item)
+        assert item.handoff_state == "pending"
     await github_dispatch_service.accept_handoff(
         db, item, backend.id, accepting_pane_pid=202, accepting_pane_proc_start="2002",
     )
@@ -3800,16 +3808,18 @@ async def test_two_phase_handoff(db, monkeypatch, held):
             select(MailTeamMember).where(MailTeamMember.team_slot_id == backend.id)
         )
     ).scalar_one()
-    handoff_message = (
+    handoff_messages = (
         await db.execute(
             select(MailMessage).where(
                 MailMessage.recipient_member_id == target_member.id,
                 MailMessage.subject.like("GitHub dispatch handoff:%"),
             )
         )
-    ).scalar_one()
-    assert "Do not work" in handoff_message.body_markdown
-    assert "wait for a 200 response" in handoff_message.body_markdown
+    ).scalars().all()
+    assert len(handoff_messages) == (2 if held else 1)  # the hold refused the first offer
+    for handoff_message in handoff_messages:
+        assert "Do not work" in handoff_message.body_markdown
+        assert "wait for a 200 response" in handoff_message.body_markdown
 
 
 @pytest.mark.invariant
@@ -4020,6 +4030,221 @@ async def test_handoff_config_failure_keeps_old_owner_and_identity(db, monkeypat
     assert fresh_item.dispatch_head_ref == "deck/preserved"
     assert fresh_workspace.lease_token == "lease-kept"
     assert restored is True
+
+
+class _OfferedHandoff:
+    """#3713. A pending handoff with a push credential of the old owner that is still open. ``held`` is the host hold."""
+
+    def __init__(self, db, monkeypatch):
+        self.db, self.held, self.confirms, self.steps = db, False, True, []
+        self.at = {}  # what happens at a step: "audit", "revoke" or "identity"
+        self.mail = AsyncMock()
+        monkeypatch.setattr(agent_mail_service, "send_direct_message", self.mail)
+        monkeypatch.setattr(github_dispatch_service, "_host_wait_reason",
+                            lambda **_: "queued_low_disk" if self.held else None)
+        monkeypatch.setattr(github_app_auth_service, "revoke_cached_repository_token", self._revoke)
+        monkeypatch.setattr(github_workspace_service, "snapshot_worktree_config", AsyncMock(return_value="old identity"))
+        monkeypatch.setattr(github_workspace_service, "apply_slot_identity", lambda *_, **__: self._step("identity"))
+        monkeypatch.setattr(github_workspace_service, "restore_worktree_config", lambda *_: self._step("restore"))
+        from app.services import factory_audit_service as audit
+
+        record = audit.record_event
+
+        async def recorded(*args, **kwargs):
+            await record(*args, **kwargs)
+            if kwargs["event_kind"] == "handoff_acceptance":
+                await self._step("audit")
+
+        monkeypatch.setattr(audit, "record_event", recorded)
+
+    async def create(self):
+        _, (self.owner, self.target), self.scope = await _team(self.db)
+        self.scope.github_auth_mode, self.scope.github_app_installation_id = "app", 55
+        self.item = GithubWorkItem(scope_id=self.scope.id, issue_number=45, issue_title="x", issue_url="u",
+            github_updated_at=datetime.utcnow(), dispatch_status="dispatched", owner_slot_id=self.owner.id,
+            handoff_state="pending", handoff_target_slot_id=self.target.id, dispatch_nonce="nonce")
+        self.db.add(self.item)
+        await self.db.flush()
+        self.expiry = datetime.utcnow() + timedelta(minutes=30)
+        self.workspace = await _lease_for(self.db, self.scope, self.item, push_token_expires_at=self.expiry)
+        self.ids = self.owner.id, self.target.id
+        return self
+
+    async def _step(self, name):
+        self.steps.append(name)
+        if name in self.at:
+            await self.at[name]()
+
+    async def _revoke(self, *_args, **_kwargs):
+        await self._step("revoke")
+        confirmed, self.confirms = self.confirms, False  # the token is in the cache once
+        return confirmed
+
+    async def hold(self):
+        self.held = True
+
+    async def refresh(self):
+        await self.db.rollback()
+        for row in (self.item, self.workspace, self.scope, self.owner, self.target):
+            await self.db.refresh(row)
+
+    async def accept(self):
+        try:
+            await github_dispatch_service.accept_handoff(self.db, self.item, self.ids[1], accepting_pane_pid=202,
+                accepting_pane_proc_start="2002", actor=derive_actor(actor_kind="member", member_id=1, session_id=1))
+        finally:
+            await self.refresh()
+
+    async def rounds(self):
+        for _ in range(3):
+            await dispatch_ready(self.db, self.scope, [self.owner, self.target])
+            await self.refresh()
+
+    def state(self):
+        return self.item.handoff_state, self.item.owner_slot_id, self.item.handoff_target_slot_id
+
+
+@pytest_asyncio.fixture
+async def offered(db, monkeypatch):
+    return await _OfferedHandoff(db, monkeypatch).create()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_at", ["start", "audit", "revoke", "identity"])
+async def test_a_handoff_that_a_hold_refused_is_offered_again_once(offered, hold_at):
+    """#3713. Refused by each check of the hold, in two holds. After each hold there is one new offer."""
+    owner, target = offered.ids
+    for hold in (1, 2):
+        offered.steps.clear()
+        offered.at = {hold_at: offered.hold}
+        offered.held = hold_at == "start"
+        with pytest.raises(ValueError, match="The host holds new work. The handoff is queued") as refused:
+            await offered.accept()
+        assert isinstance(refused.value, HandoffExternalEffectError) == (hold_at in ("revoke", "identity"))
+        assert offered.steps == {"start": [], "audit": ["audit"]}.get(hold_at, ["audit", "revoke", "identity", "restore"])
+        assert offered.state() == ("queued", owner, target) and offered.workspace.lease_token == "t1"
+        assert offered.workspace.leased_owner_pid is None
+        assert offered.item.handoff_expires_at == offered.item.updated_at + timedelta(minutes=30)
+        assert await github_dispatch_service.slot_is_busy(offered.db, target)
+        await offered.rounds()
+        assert offered.state() == ("queued", owner, target) and offered.mail.await_count == hold - 1
+        offered.held = False
+        await offered.rounds()
+        assert offered.state() == ("pending", owner, target) and offered.mail.await_count == hold
+    offered.at = {}
+    await offered.accept()
+    assert offered.state() == ("accepted", target, None)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["hold", "identity", "cancelled", "restore"])
+async def test_a_confirmed_revocation_outlives_the_refused_acceptance(offered, failure):
+    """#3713. The token is no longer in the cache, so only the kept fact proves the revocation to the next acceptance."""
+    async def fail():
+        raise asyncio.CancelledError if failure == "cancelled" else RuntimeError("config failed")
+
+    async def fail_restore():
+        raise GithubWorkspaceConfigError("config failed")
+
+    offered.at = {"identity": offered.hold if failure == "hold" else fail}
+    if failure == "restore":
+        offered.at["restore"] = fail_restore
+    with pytest.raises(asyncio.CancelledError if failure == "cancelled" else HandoffExternalEffectError):
+        await offered.accept()
+    assert offered.steps[-1] == "restore" and offered.workspace.push_token_expires_at is None
+    assert offered.state() == ("queued" if failure == "hold" else "pending", *offered.ids)
+    offered.at, offered.held = {}, False
+    await offered.rounds()
+    await offered.accept()
+    assert offered.state() == ("accepted", offered.ids[1], None)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unconfirmed", "new token", "new lease", "write fails"])
+async def test_only_a_confirmed_revocation_of_this_lease_is_kept(offered, monkeypatch, caplog, change):
+    """#3713. Everything else keeps the time until which a push credential can be open."""
+    later = offered.expiry + timedelta(minutes=5)
+
+    async def replaced():
+        # Another controller, after the rollback of this one.
+        rollback = offered.db.rollback
+
+        async def rolled_back():
+            monkeypatch.setattr(offered.db, "rollback", rollback)
+            await rollback()
+            await offered.db.execute(update(GithubWorkspace).where(GithubWorkspace.id == workspace_id).values(
+                {"push_token_expires_at": later} if change == "new token" else {"lease_token": "t2"}))
+            await offered.db.commit()
+
+        monkeypatch.setattr(offered.db, "rollback", rolled_back)
+        raise RuntimeError("config failed")
+
+    async def write_fails():
+        execute = offered.db.execute
+
+        async def failing(statement, *args, **kwargs):
+            if getattr(statement, "is_update", False) and statement.table.name == GithubWorkspace.__tablename__:
+                raise OperationalError("update", {}, Exception("disk full"))
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(offered.db, "execute", failing)
+        raise RuntimeError("config failed")
+
+    workspace_id = offered.workspace.id
+    if change == "unconfirmed":
+        offered.confirms = False
+        with pytest.raises(GithubWorkspaceCredentialRevokeError):
+            await offered.accept()
+    else:
+        offered.at = {"identity": write_fails if change == "write fails" else replaced}
+        with pytest.raises(HandoffExternalEffectError, match="handoff identity update failed"):
+            await offered.accept()
+    assert offered.steps[-1] == "restore"
+    assert offered.workspace.push_token_expires_at == (later if change == "new token" else offered.expiry)
+    assert ("could not be kept" in caplog.text) == (change == "write fails")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"handoff_state": None, "handoff_target_slot_id": None}, {"handoff_target_slot_id": "owner"}, {"dispatch_nonce": "new"},
+    {"retry_requested_at": datetime(2026, 1, 1)}, {"dispatch_status": "merged"}, {"escalation_reason": "review_rounds_exhausted"},
+], ids=["ended", "target", "attempt", "retry", "finished", "review stop"])
+async def test_a_refused_handoff_is_queued_only_while_the_queue_can_offer_it(offered, monkeypatch, change):
+    """#3713. A change at the same moment is not overwritten, and the answer does not promise a new offer."""
+    change = {name: offered.ids[0] if value == "owner" else value for name, value in change.items()}
+    item_id = offered.item.id
+    rollback = offered.db.rollback
+
+    async def rolled_back():
+        monkeypatch.setattr(offered.db, "rollback", rollback)
+        await rollback()
+        await offered.db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(change))
+        await offered.db.commit()
+
+    monkeypatch.setattr(offered.db, "rollback", rolled_back)
+    offered.held = True
+    with pytest.raises(ResumeAttemptError, match="^The host holds new work$"):
+        await offered.accept()
+    assert {name: getattr(offered.item, name) for name in change} == change
+    assert offered.item.handoff_state == change.get("handoff_state", "pending")
+    assert offered.item.handoff_expires_at is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_refused_handoff_that_cannot_be_queued_stays_offered(offered, monkeypatch, caplog):
+    """#3713. The write fails: nothing of it stays, the hold is still the answer, and it promises no new offer."""
+    failed = OperationalError("insert", {}, Exception("disk full"))
+    monkeypatch.setattr(github_dispatch_service, "_record_handoff_reassignment", AsyncMock(side_effect=failed))
+    offered.held = True
+    with pytest.raises(ResumeAttemptError, match="^The host holds new work$") as refused:
+        await offered.accept()
+    assert refused.value.block_code == "queued_low_disk" and "not queued after the hold" in caplog.text
+    assert offered.state() == ("pending", *offered.ids) and offered.item.handoff_expires_at is None
 
 
 @pytest.mark.invariant
