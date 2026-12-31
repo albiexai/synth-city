@@ -117,6 +117,17 @@ async def _make_team(db, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_backlog_issue_with_the_ready_label_of_another_case_is_ready(db, team):
+    """#3670: issue 8 has the label, and issue 7 has no label."""
+    team.client.issues[8]["labels"] = [{"name": team.scope.dispatch_label.upper()}]
+    await service.reconcile(db, team.scope_id, team.client)
+    row = await service.state(db, team.scope_id)
+
+    assert {entry["issue_number"]: entry["dispatch_ready"] for entry in row.snapshot["issues"]} == {7: False, 8: True}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_review_wait_does_not_stop_assessment_of_independent_unlabelled_work(db, team):
     original = (team.item.dispatch_nonce, team.item.last_verified_sha, team.lease.lease_token, team.approval.status)
     await service.reconcile(db, team.scope_id, team.client)

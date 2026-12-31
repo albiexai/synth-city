@@ -164,6 +164,29 @@ async def test_started_item_keeps_its_reservation(team, found):  # noqa: F811
         "other-team": ("pending", None, None, None), "unreadable": ("pending", None, "issue_unreadable", None)}[found]
 
 
+async def test_the_ready_label_of_another_case_starts_the_issue(team):  # noqa: F811
+    """#3670: the poll keeps the reservation, and the start check keeps it too."""
+    await team.reserve(1)
+    team.github.listed = {1: []}
+    team.github.changes[1] = labels(READY.upper(), AREA)
+    after_the_poll(team, **labels(READY.title(), AREA))
+
+    row = (await team.poll())[1]
+
+    assert (row.dispatch_status, row.pending_reason) == ("dispatched", None) and checks(team) == [ISSUE]
+
+
+async def test_begun_work_with_the_ready_label_of_another_case_goes_on(team):  # noqa: F811
+    await team.reserve(1)
+    await team.change(GithubWorkItem, (await team.seen())[1].id, first_brief_at=JANUARY)
+    team.github.listed = {1: []}
+    team.github.changes[1] = labels(READY.upper(), AREA)
+
+    row = (await team.poll())[1]
+
+    assert (row.dispatch_status, row.escalation_reason) == ("dispatched", None)
+
+
 async def test_rest_limit_of_the_start_check_ends_the_round(team):  # noqa: F811
     await team.reserve(1)
     team.github.listed = {1: [], 2: []}

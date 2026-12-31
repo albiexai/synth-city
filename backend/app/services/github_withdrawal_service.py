@@ -17,7 +17,7 @@ from app.services import factory_audit_service as audit
 from app.services import github_coordination_service
 from app.services.campaign_record_service import milestone_title
 from app.services.dependency_hold_service import load_waiting
-from app.services.ready_list_service import ReadyList
+from app.services.ready_list_service import ReadyList, has_ready_label
 from app.services.unstarted_release import Reservation, release_unstarted
 
 _NOTES = {
@@ -111,7 +111,7 @@ async def withdraw_absent(db: AsyncSession, scope: TeamGithubScope, ready: Ready
                     then=dict(dispatch_status="pending", pending_reason=None, status_note=None))
                 await db.commit()
             continue
-        elif label not in {entry["name"] for entry in issue["labels"]}:
+        elif not has_ready_label((entry["name"] for entry in issue["labels"]), label):
             reason = "label_removed"
         else:
             continue

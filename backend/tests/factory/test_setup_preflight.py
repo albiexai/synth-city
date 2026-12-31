@@ -270,7 +270,7 @@ async def test_preflight_missing_labels_blocks_and_timeout_is_unknown(client, mo
         return {"name": "synthetic-repo", "default_branch": "main"}
 
     async def labels(*_args, **_kwargs):
-        return ["dispatch"]
+        return ["Dispatch"]  # #3670: GitHub has one label for both spellings
 
     monkeypatch.setattr("app.api.v1.factory.github_client.get_repository", repository)
     monkeypatch.setattr("app.api.v1.factory.github_client.list_repo_labels", labels)

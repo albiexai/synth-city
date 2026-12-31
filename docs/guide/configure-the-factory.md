@@ -71,7 +71,7 @@ The factory reads labels. It does not read minds. A label is visible on the issu
 
 | GitHub item | Example | Effect |
 |---|---|---|
-| **Ready label** (`dispatch_label`) | `my-project-ready` | Adding it queues the issue. Removing it while the item is pending or running escalates the item. |
+| **Ready label** (`dispatch_label`) | `my-project-ready` | Adding it queues the issue. Removing it while the item is pending or running escalates the item. Upper and lower case make no difference, as on GitHub. |
 | **Design label** (`design_label`) | `my-project-design` | The issue becomes a design item. A person always reviews a design PR. |
 | **Review hold label** (`review_hold_label`) | `my-project-review-hold` | While the PR or its issue has this label, automatic merge waits. The backend only reads the label. People and agents add and remove it. |
 | **Area labels** | `area-core`, `area-ui` | Routing. Among eligible enabled builders whose capability tier allows the issue's difficulty and whose `area_labels` include one of the issue's labels, Synth City picks the first free builder without session ambiguity in roster order (falling back to the first matching builder in roster order if all matching builders are busy). The match is exact and case-sensitive. A team without area labels and expertise texts needs no label on the issue: any builder that may take the difficulty takes it, except slots with a reviewer role. As soon as one enabled builder has either, each issue needs an area label. If none matches, the issue stays pending with `no_eligible_owner` (or `difficulty_above_tier` when capability tier excludes all matches). |

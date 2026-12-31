@@ -4,7 +4,7 @@ It writes nothing and starts nothing. A list that cannot be read to its end rais
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -99,6 +99,15 @@ async def read_issue(client: GithubClient, repository: str, number: int) -> dict
         return None
 
 
+def has_ready_label(labels: Iterable[str], *ready_labels: str | None) -> bool:
+    """Whether one of an issue's labels is one of these ready labels.
+
+    GitHub does not distinguish upper and lower case in the name of a label, so this does not either.
+    """
+    wanted = {label.casefold() for label in ready_labels if label}
+    return any(label.casefold() in wanted for label in labels)
+
+
 async def read_ready_list(
     client: GithubClient, scope: TeamGithubScope, *, absent: Callable[[set[int]], Awaitable[Collection[int]]],
 ) -> ReadyList:
@@ -115,7 +124,7 @@ async def read_ready_list(
             newest[issue["number"]] = issue
     listed = {
         number: issue for number, issue in newest.items()
-        if issue["state"] == "open" and ready_label in {label["name"] for label in issue["labels"]}
+        if issue["state"] == "open" and has_ready_label((label["name"] for label in issue["labels"]), ready_label)
     }
 
     confirmed: dict[int, dict] = {}
