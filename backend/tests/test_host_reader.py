@@ -337,6 +337,8 @@ async def test_a_process_that_fails_is_replaced(controller, monkeypatch, failure
     if failure == "silent":
         monkeypatch.setattr(host_reader, "ANSWER_SECONDS", 4)
     reader = controller("" if failure == "killed" else failure)
+    rounds = []
+    reader.on_readings = rounds.append
     async with reader.running():
         async with asyncio.timeout(30):
             while reader._process is None:
@@ -350,17 +352,20 @@ async def test_a_process_that_fails_is_replaced(controller, monkeypatch, failure
                 await asyncio.sleep(0.01)
         assert reader.readings() is None
         assert first.returncode is not None
+        assert () in rounds  # the failed round is told as one without readings
         assert (await values(reader))["good"] is not None
 
 
 @pytest.mark.asyncio
 async def test_a_new_process_that_finds_no_folders_knows_nothing(controller):
     reader = controller("layout")
+    rounds = []
+    reader.on_readings = rounds.append
     async with reader.running():
         async with asyncio.timeout(30):
             while not reader._read_at:
                 await asyncio.sleep(0.01)
-        assert reader.readings() is None
+        assert reader.readings() is None and rounds[0] == ()
 
 
 @pytest.mark.asyncio

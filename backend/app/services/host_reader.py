@@ -88,8 +88,8 @@ class HostReader:
         self._latest, self._read_at = _decode(line) or None, asked_at
         if self._latest is None:
             logger.warning("Host reader process: no watched folder found. The disks are unknown.")
-        elif self.on_readings:
-            self.on_readings(self._latest)
+        if self.on_readings:
+            self.on_readings(self._latest or ())
 
     async def _run(self, first_after: float | None = None) -> None:
         await asyncio.sleep(FIRST_SECONDS if first_after is None else first_after)
@@ -111,6 +111,8 @@ class HostReader:
             except Exception as error:  # noqa: BLE001  (the next process must still start)
                 problem = type(error).__name__
             self._latest = None
+            if self.on_readings:
+                self.on_readings(())
             logger.warning("Host reader process: %s. The disks are unknown until a new one answers.", problem)
             if self._process is not None:
                 # Without a time limit: a second process beside one that cannot end would be the start of a pile.

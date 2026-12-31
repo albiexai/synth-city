@@ -4,6 +4,7 @@ The old files come from the frozen v3.1 installer, not this implementation.
 Only the external CLI edge and unrelated autonomous services are simulated.
 """
 import asyncio
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -122,6 +123,7 @@ async def startup(test_instance=False):
     from app.services import agent_mail_install_service as installer
     from app.services.cc_bridge import pty_relay
     main.settings.test_instance = test_instance
+    levels = getattr(main, "host_levels", None)  # the old release, which this also starts, has none
     installer._codex_executor = lambda: FileCLI("codex-cli")
     installer._copilot_executor = lambda: FileCLI("copilot-cli")
     installer._opencode_executor = lambda: SimpleNamespace(binary_path="/synthetic/opencode")
@@ -130,6 +132,7 @@ async def startup(test_instance=False):
             patch.object(main.test_instance_campaign_poller, "start", new=AsyncMock()), \
             patch.object(main.test_instance_campaign_poller, "shutdown", new=AsyncMock()), \
             patch.object(main.agent_bridge_attachment_service, "cleanup_expired", new=AsyncMock()), \
+            (patch.object(levels, "running", new=lambda _reader: nullcontext()) if levels else nullcontext()), \
             patch.object(pty_relay, "cleanup_orphaned_relays"), \
             patch.object(pty_relay, "close_all_relays", new=AsyncMock()):
         async with main.lifespan(main.app):

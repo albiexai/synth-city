@@ -10,10 +10,11 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import HostHold, HostLevel, HostReading
-from app.services import host_levels, host_reader
+from app.services import host_disks, host_levels, host_reader
 from app.services.host_disks import Disk, FolderDisk
 from app.services.host_reader_process import DiskReading, Space
 from tests.test_host_monitoring_storage import NOW, monitoring_db  # noqa: F401 - the fixture
+from tests.test_host_reader import disks  # noqa: F401 - the fixture
 
 pytestmark = pytest.mark.asyncio
 GIB = 1024**3
@@ -86,11 +87,11 @@ async def test_free_files_and_read_only(space, found):
 
 async def test_only_a_critical_level_holds(watch):
     watch.read(disk(**WARNING))
-    assert state(watch) == {"free_space": "warning"} and watch.holds() == set()
+    assert state(watch) == {"free_space": "warning"} and watch.holds().held == set()
     warning = ids(watch)
 
     watch.read(disk(**CRITICAL))  # worse acts at once, and is a new start
-    assert state(watch) == {"free_space": "critical"} and watch.holds() == {("8:1", "free_space")}
+    assert state(watch) == {"free_space": "critical"} and watch.holds().held == {("8:1", "free_space")}
     assert ids(watch).isdisjoint(warning)
 
 
@@ -104,7 +105,7 @@ async def test_a_level_ends_only_after_five_better_minutes(watch):
     assert state(watch) == {"free_space": "critical"} and ids(watch) == critical
 
     watch.read(disk(), seconds=1)  # the worst of those five minutes was a warning
-    assert state(watch) == {"free_space": "warning"} and watch.holds() == set()
+    assert state(watch) == {"free_space": "warning"} and watch.holds().held == set()
     assert ids(watch).isdisjoint(critical)
 
     for _ in range(5):
@@ -130,31 +131,59 @@ async def test_an_unknown_reading_starts_and_ends_no_level(watch):
     watch.read(disk(**CRITICAL))
     for _ in range(20):
         watch.read(unknown())
-    assert watch.holds() == {("8:1", "free_space")}
+    assert watch.holds().held == {("8:1", "free_space")}
 
     for rows in (disk(), unknown(), disk()):  # an unknown reading also breaks the better minutes
         for _ in range(4):
             watch.read(rows)
-    assert watch.holds() == {("8:1", "free_space")}
+    assert watch.holds().held == {("8:1", "free_space")}
 
 
-async def test_a_pause_in_the_rounds_starts_the_five_minutes_again(watch):
-    watch.read(disk(**WARNING))
-    watch.read(disk())
+async def test_a_failed_round_or_a_pause_starts_the_five_minutes_again(watch):
+    watch.read(disk(**CRITICAL))
+    for rows in [(disk(),)] * 3 + [()] + [(disk(),)] * 3:  # an empty round: nothing is known
+        watch.read(*rows)
+    assert watch.holds().held
     watch.read(disk(), seconds=600)
-    assert state(watch) == {"free_space": "warning"}
+    assert watch.holds().held
 
 
 async def test_a_disk_that_is_no_longer_watched_ends_its_level(watch):
     other = disk("8:2", "/tmp")
-    watch.read(disk(**CRITICAL), other)
+    always = unknown("/elsewhere")  # already unknown when the level was seen: it proves nothing
+    watch.read(disk(**CRITICAL), other, always)
     for _ in range(6):
-        watch.read(other, unknown("/data"))  # its own folder is unknown: it can still be there
+        watch.read(other, always, unknown("/data/nested"))  # a new unknown folder: the disk can still be there
     assert state(watch) == {"free_space": "critical"}
 
     for _ in range(6):
-        watch.read(other, unknown("/elsewhere"))
+        watch.read(other, always)
     assert state(watch) == {}
+
+
+async def test_an_unknown_workspace_below_a_mount_keeps_its_hold(watch, disks, monkeypatch):  # noqa: F811
+    mount = disks.disk("mount")
+    disks.folder(mount / "workspace", role="workspace")  # read as its parent, unknown as itself
+    disks.values["mount"] = {"f_bavail": 0}
+    watch.read(*disks.reader.read([]))
+    assert watch.holds().held
+
+    monkeypatch.setattr(host_disks, "agent_views", lambda _: None)
+    for _ in range(6):
+        watch.read(*disks.reader.read([]))
+    assert watch.holds().held
+
+
+async def test_a_read_only_mount_that_does_not_answer_stays_read_only(watch):
+    def device(*folders, read_only, **space):
+        row = disk(read_only=read_only, **space)
+        return DiskReading(row.disk._replace(folders=tuple(
+            FolderDisk("added", Path(folder), "8:1", "ext4", None) for folder in folders)), row.space)
+
+    watch.read(device("/writable", "/read-only", read_only=True, **WARNING))
+    for _ in range(6):
+        watch.read(device("/writable", read_only=False), unknown("/read-only"))
+    assert state(watch) == {"read_only": "critical"}  # the free space is the same for every mount, so it ended
 
 
 def recorded_levels(sessions, recorded):
@@ -203,12 +232,12 @@ async def stored_critical_level(clock, session, down_seconds):
 async def test_a_restart_in_the_middle_of_a_level_keeps_it(clock, monitoring_db):  # noqa: F811
     _, session, _ = monitoring_db
     first, second = await stored_critical_level(clock, session, 600)
-    assert ids(second) == ids(first) and second.holds() == {("8:1", "free_space")}
+    assert ids(second) == ids(first) and second.holds().held == {("8:1", "free_space")}
 
     for _ in range(5):  # the better minutes count from the new start
         clock.seconds += 60
         second.observe((disk(),))
-    assert second.holds() == {("8:1", "free_space")}
+    assert second.holds().held == {("8:1", "free_space")}
     clock.seconds += 60
     second.observe((disk(),))
     assert second.levels() == {}
@@ -221,38 +250,48 @@ async def test_an_old_critical_level_holds_only_when_the_reading_shows_it(
         clock, monitoring_db, reading, holds, levels):  # noqa: F811
     _, session, _ = monitoring_db
     first, second = await stored_critical_level(clock, session, 660)
-    assert second.holds() == set() and ids(second) == ids(first)
+    assert second.holds().held == set() and ids(second) == ids(first)
 
     second.observe((reading,))
-    assert bool(second.holds()) is holds and len(second.levels()) == levels
+    assert bool(second.holds().held) is holds and len(second.levels()) == levels
     if levels:
         assert ids(second) == ids(first)  # no second message
 
 
-async def test_the_hold_stays_in_memory_when_the_database_fails(clock, monitoring_db):  # noqa: F811
-    _, session, _ = monitoring_db
-    first = recorded_levels(session, [])
-    await first.restore()
-    first.observe((disk(**CRITICAL),))
-    await first.store()
-    database = SimpleNamespace(down=True)
-
+async def test_the_hold_stays_in_memory_when_the_database_fails(clock):
     def sessions():
-        if database.down:
-            raise OSError("disk full")
-        return session()
+        raise OSError("disk full")
 
     recorded = []
-    second = recorded_levels(sessions, recorded)
-    second.observe((disk(**CRITICAL),))
-    await second.store()
-    assert second.holds() == {("8:1", "free_space")}
-    assert recorded == []  # without the stored levels, a list would end them and start new ones
-
-    database.down = False
-    await second.store()
-    assert ids(second) == ids(first)
+    levels = recorded_levels(sessions, recorded)
+    levels.observe((disk(**CRITICAL),))
+    await levels.store()  # the readings are lost, the hold is not
+    assert levels.holds() == (False, {("8:1", "free_space")})
     assert [level for _, level in recorded[-1]] == ["critical"]
+
+
+async def test_a_slow_write_loses_no_round_and_no_start(clock, monitoring_db):  # noqa: F811
+    _, session, _ = monitoring_db
+    calls, release = [], asyncio.Event()
+
+    async def record(starts):
+        calls.append([start.level for start in starts])
+        await release.wait()
+
+    levels = host_levels.HostLevels(session, record=record)
+    levels.observe((disk(),))
+    writing = asyncio.create_task(levels.store())
+    async with asyncio.timeout(30):
+        while not calls:
+            await asyncio.sleep(0.01)
+    for space in (WARNING, CRITICAL):
+        clock.seconds += 60
+        levels.observe((disk(**space),))
+    release.set()
+    await writing
+    assert calls == [[], ["warning"], ["critical"]]
+    async with session() as db:
+        assert len(list(await db.scalars(select(HostReading)))) == 3
 
 
 class Reader:
@@ -274,25 +313,81 @@ async def test_the_start_waits_for_the_first_reading(monitoring_db):  # noqa: F8
     levels = recorded_levels(session, [])
     async with asyncio.timeout(10):
         async with levels.running(Reader(0.2, disk(**CRITICAL))):
-            assert levels.holds() == {("8:1", "free_space")}
+            assert levels.holds().held == {("8:1", "free_space")}
 
 
-@pytest.mark.parametrize("kept", [False, True], ids=["nothing-kept", "kept-hold"])
 async def test_a_reading_that_does_not_come_does_not_stop_the_start(
-        clock, monitoring_db, monkeypatch, kept):  # noqa: F811
+        clock, monitoring_db, monkeypatch):  # noqa: F811
     _, session, _ = monitoring_db
     monkeypatch.setattr(host_levels, "FIRST_READ_SECONDS", 0.2)
-    if kept:
-        before = recorded_levels(session, [])
-        await before.restore()
-        before.observe((disk(**CRITICAL),))
-        await before.store()
-        clock.seconds += 600
+    await stored_critical_level(clock, session, 0)
+    clock.seconds += 600
     levels = recorded_levels(session, [])
     async with asyncio.timeout(10):
-        async with levels.running(Reader()):  # without a reading: nothing new, and a kept hold stays
-            assert levels.holds() == ({("8:1", "free_space")} if kept else set())
-            assert len(levels.levels()) == kept
+        async with levels.running(Reader()):  # nothing new, and the kept hold stays
+            assert levels.holds() == (False, {("8:1", "free_space")})
+
+
+def slow_restore(monkeypatch, fails=False):
+    """The restore waits for `release`; then it goes on, or fails."""
+    release, prepare = asyncio.Event(), host_levels.prepare_host_monitoring_start
+
+    async def waiting(db, *, now):
+        await release.wait()
+        if fails:
+            raise OSError("database")
+        return await prepare(db, now=now)
+
+    monkeypatch.setattr(host_levels, "prepare_host_monitoring_start", waiting)
+    return release
+
+
+async def until(condition):
+    async with asyncio.timeout(30):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("reading", [{}, WARNING, CRITICAL], ids=["fast-disk", "weaker-reading", "critical-reading"])
+async def test_a_kept_hold_counts_when_a_slow_restore_ends(clock, monitoring_db, monkeypatch, reading):  # noqa: F811
+    _, session, _ = monitoring_db
+    first, _ = await stored_critical_level(clock, session, 0)
+    clock.seconds += 540  # 9 minutes after the last reading: the hold is kept
+    monkeypatch.setattr(host_levels, "FIRST_READ_SECONDS", 0.2)
+    release, recorded = slow_restore(monkeypatch), []
+    levels = recorded_levels(session, recorded)
+    async with asyncio.timeout(30):
+        async with levels.running(Reader(0, disk(**reading))):
+            assert levels.holds().restoring and recorded == []  # nothing is replaced or told yet
+            clock.seconds += 600  # the age of the hold counts to the start, not to the end of the restore
+            release.set()
+            await until(lambda: recorded)
+            assert levels.holds() == (False, {("8:1", "free_space")}) and ids(levels) == ids(first)
+            assert state(levels) == {"free_space": "critical"}
+
+
+@pytest.mark.parametrize("ending", ["error", "time-limit"])
+async def test_a_restore_that_fails_or_takes_too_long_keeps_no_hold(
+        clock, monitoring_db, monkeypatch, caplog, ending):  # noqa: F811
+    _, session, _ = monitoring_db
+    first, _ = await stored_critical_level(clock, session, 0)
+    monkeypatch.setattr(host_levels, "FIRST_READ_SECONDS", 0.2)
+    if ending == "time-limit":
+        monkeypatch.setattr(host_levels, "RESTORE_LIMIT_SECONDS", 0.4)
+    release, recorded = slow_restore(monkeypatch, fails=ending == "error"), []
+    levels = recorded_levels(session, recorded)
+    async with asyncio.timeout(30):
+        async with levels.running(Reader(0, disk(**WARNING))):
+            assert levels.holds() == (True, set())
+            if ending == "error":
+                release.set()
+            await until(lambda: recorded)
+            assert levels.holds() == (False, set()) and state(levels) == {"free_space": "warning"}
+            release.set()  # a late end changes nothing
+            await asyncio.sleep(0.2)
+            assert levels.holds() == (False, set()) and ids(levels).isdisjoint(ids(first))
+    assert [record.message for record in caplog.records if "not restored" in record.message] == [
+        "Host levels: the kept holds are not restored: " + ("OSError" if ending == "error" else "no answer")]
 
 
 ONE_ROUND = """
@@ -311,5 +406,8 @@ async def test_the_reader_gives_its_first_round_to_the_levels(monitoring_db):  #
     started = asyncio.get_running_loop().time()
     async with asyncio.timeout(30):
         async with levels.running(reader):
-            assert ("8:1", "free_space") in levels.holds()
+            assert ("8:1", "free_space") in levels.holds().held
             assert asyncio.get_running_loop().time() - started < host_reader.FIRST_SECONDS
+            async with session() as db:  # and the reading is stored, beside the reader
+                while not list(await db.scalars(select(HostReading))):
+                    await asyncio.sleep(0.01)
