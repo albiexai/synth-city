@@ -1,21 +1,21 @@
 """Operations findings: stuck states and silent background failures the factory found in itself (#941)."""
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_operator, require_route_authority
 from app.database import get_db
-from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldException, HostLevel
+from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldException, HostLevel, HostReading
 from app.models.schemas import GithubRateLimitStatus
 from app.services import host_settings, host_sign_of_life
 from app.services.host_levels import host_levels
 from app.services.host_monitoring_storage import (REPORT_GAP_TEAMS, REPORT_GAPS, REPORT_ROWS, REPORT_SERIES,
                                                   REPORT_STEP_SECONDS, report_readings, take_folders)
-from app.services.host_reader import host_reader
+from app.services.host_reader import STALE_SECONDS, host_reader
 from app.services.instance_identity import read_factory_instance_id
 from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
@@ -51,11 +51,17 @@ class OperationsFindingResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class HostProblemResponse(BaseModel):
+    level: Literal["warning", "critical"]
+    holding: bool
+
+
 class OperationsFindingsResponse(BaseModel):
     health: str
     reasons: list[str]
     open_findings: Optional[int] = None
     github_rate_limit: GithubRateLimitStatus | None = None
+    host_problem: HostProblemResponse | None = None
     findings: list[OperationsFindingResponse]
 
 
@@ -125,12 +131,15 @@ async def test_sign_of_life(response: Response):
 
 
 @router.get("/host")
-async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)):
+async def get_host_report(response: Response, db: AsyncSession = Depends(get_db), summary: bool = False):
     response.headers["Cache-Control"] = "no-store"
     factory_id = await read_factory_instance_id(db)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     current = host_reader.readings()
     main_disk = next((row.disk.device for row in current or () if row.disk.main), None)
+    if summary:
+        readings, left_out = await _recent_host_readings(db, factory_id, now, main_disk)
+        return _current_host_report({"readings": readings, "observed_at": now}, current, left_out)
     report = {"step_seconds": REPORT_STEP_SECONDS}
     report["readings"], left_out = await report_readings(db, factory_id, now=now, main_disk=main_disk)
     # What holds or still counts comes first, then the newest.
@@ -156,6 +165,35 @@ async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)
     report["gap_teams"] = list(teams.mappings())
     left_out["gap_teams"] = await db.scalar(select(func.count()).select_from(HostGapTeam).join(HostGap)
                                             .where(HostGap.factory_id == factory_id)) - len(report["gap_teams"])
+    return _current_host_report(report, current, left_out)
+
+
+async def _recent_host_readings(db, factory_id, now: datetime, main_disk: str | None) -> tuple[list[dict], dict]:
+    """Only the newest stored sample of recent disk, memory and swap series for the Overview."""
+    recent = (select(HostReading.source_key, HostReading.kind, HostReading.observed_at, HostReading.values, HostReading.id,
+                     func.row_number().over(partition_by=(HostReading.kind, HostReading.source_key),
+                                            order_by=HostReading.id.desc()).label("rank"))
+              .where(HostReading.factory_id == factory_id, HostReading.kind.in_(("disk", "memory", "swap")),
+                     HostReading.observed_at >= now - timedelta(seconds=STALE_SECONDS)).subquery())
+    priority = case((recent.c.kind == "memory", 0), (recent.c.kind == "swap", 1),
+                    (recent.c.source_key == main_disk, 2), else_=3)
+    rows = (await db.execute(select(recent.c.source_key, recent.c.kind, recent.c.observed_at, recent.c["values"],
+                                    func.count().over().label("all_series"))
+                             .where(recent.c.rank == 1).order_by(priority, recent.c.id.desc()).limit(REPORT_SERIES)
+                             )).mappings().all()
+    readings, room, folders_left_out = [], REPORT_ROWS, 0
+    for row in rows:
+        values = row["values"] if row["observed_at"] <= now else None
+        if values and "folders" in values:
+            folders, room, more = take_folders(values["folders"], room)
+            values, folders_left_out = values | {"folders": folders}, folders_left_out + more
+        readings.append({"source_key": row["source_key"], "kind": row["kind"], "observed_at": row["observed_at"],
+                         "values": values})
+    all_series = rows[0]["all_series"] if rows else 0
+    return readings, {"series": all_series - len(readings), "folders": folders_left_out}
+
+
+def _current_host_report(report: dict, current, left_out: dict) -> dict:
     # The in-memory levels and holds are authoritative if a recent persistence attempt failed.
     levels = sorted(host_levels.levels().items(), key=lambda item: item[1].started_at, reverse=True)
     levels.sort(key=lambda item: item[1].level != "critical")

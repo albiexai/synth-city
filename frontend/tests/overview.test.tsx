@@ -12,12 +12,20 @@ import repositories from './fixtures/factory/v1-p04/repositories.json'
 import work from './fixtures/factory/v1-p04/work-items.json'
 import { fixtureFetch, jsonResponse, renderRoute, settle } from './helpers/factory'
 
+const hostRole = vi.hoisted(() => ({ role: null as 'admin' | 'member' | null, rolePending: false }))
+vi.mock('@/features/auth/usePermissions', async (original) => {
+  const actual = await original<typeof import('@/features/auth/usePermissions')>()
+  return { ...actual, usePermissions: () => ({ ...actual.OUTSIDE_PROVIDER, ...hostRole }) }
+})
+
 // #508: the Overview answers "Do I need to act? Is anyone watching? What remains?".
 vi.mock('../src/features/agent-teams/WorkPublicationPanel', () => ({ WorkPublicationPanel: () => null }))
 
 beforeEach(() => resetFactoryReads())
 afterEach(() => {
   cleanup()
+  hostRole.role = null
+  hostRole.rolePending = false
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
@@ -69,6 +77,151 @@ async function open(path = '/') {
   await settle()
   await settle()
 }
+
+describe('Host problem on Overview', () => {
+  const now = new Date().toISOString()
+  const gib = 1024 ** 3
+  const problem = { level: 'critical', holding: true }
+  const space = { free_bytes: gib, total_bytes: 10 * gib, free_files: null, total_files: null, read_only: false }
+  const report = {
+    observed_at: now,
+    readings: [{ source_key: '8:1', kind: 'disk', observed_at: now, values: space }],
+    current_readings: [{ source_key: '8:1', main: false, folders: [['system', '/private/tmp']], values: space }],
+    current_levels: [{ source_key: '8:1', reason: 'free_space', level: 'critical', started_at: now }],
+    current_holds: { restoring: false, held: [['8:1', 'free_space']] },
+    left_out: {},
+  }
+  const finding = { id: 1, kind: 'host_critical', subject: 'host:1', detail: 'Existing generic host finding', status: 'open', occurrences: 1, first_seen_at: now, last_seen_at: now }
+  function serveHost(health: unknown, detail: unknown = report, status = 200) {
+    return fixtureFetch((path) => {
+      if (path === 'factory/overview') return jsonResponse(overviewWith({}))
+      if (path === 'agent-teams/presets') return jsonResponse({ presets: [] })
+      if (path === 'health/host') {
+        if (detail instanceof Promise) return detail
+        const response = jsonResponse(detail, status)
+        response.headers.set('Date', new Date(now).toUTCString())
+        return response
+      }
+      if (path === 'health/findings') return jsonResponse({ ...(health as Record<string, unknown>), findings: [finding, { ...finding, id: 2, kind: 'poll_rolled_back', detail: 'Existing nonhost finding' }] })
+      return jsonResponse({ repositories: [], items: [], has_more: false })
+    })
+  }
+  const card = () => screen.getByRole('region', { name: 'Host problem' })
+
+  it('shows no host card or admin request without a confirmed problem', async () => {
+    hostRole.role = 'admin'
+    const { requests } = serveHost({ health: 'ok', reasons: [] })
+    await open()
+    expect(screen.queryByRole('region', { name: 'Host problem' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Existing generic host finding')).not.toBeInTheDocument()
+    expect(requests.some(({ path }) => path === 'health/host')).toBe(false)
+    expect(requests.some(({ path }) => path === 'health')).toBe(false)
+  })
+
+  it('shows the admin current numbers and Host link using only the compact report, preserving nonhost findings', async () => {
+    hostRole.role = 'admin'
+    const { requests } = serveHost({ health: 'degraded', host_problem: problem })
+    await open()
+    expect(within(card()).getByText(/1 GiB free/)).toHaveTextContent('/private/tmp')
+    expect(within(card()).getByRole('link', { name: 'Open Host' })).toHaveAttribute('href', '/host')
+    expect(screen.getByText('Existing nonhost finding')).toBeInTheDocument()
+    expect(screen.queryByText('Existing generic host finding')).not.toBeInTheDocument()
+    const adminReads = requests.filter(({ path }) => path === 'health/host')
+    expect(adminReads.length).toBeGreaterThan(0)
+    expect(adminReads.every(({ query }) => query.get('summary') === 'true')).toBe(true)
+    expect(requests.some(({ path }) => path === 'health')).toBe(false)
+  })
+
+  it.each(['warning', 'critical'] as const)('shows admin %s without a hold when only raw memory is held', async (level) => {
+    hostRole.role = 'admin'
+    serveHost({ health: 'degraded', host_problem: { level, holding: false } }, {
+      ...report, current_levels: [{ ...report.current_levels[0], level }],
+      current_holds: { restoring: false, held: [['memory', 'memory']] },
+    })
+    await open()
+    expect(card()).not.toHaveTextContent(/new work is on hold/i)
+    expect(card()).toHaveTextContent(/1 GiB free/)
+    expect(card()).toHaveTextContent(/new work continues|does not hold new work/i)
+  })
+
+  it('uses the server clock even when the browser clock is far ahead', async () => {
+    hostRole.role = 'admin'
+    vi.setSystemTime(new Date(Date.parse(now) + 10 * 3600_000))
+    serveHost({ health: 'degraded', host_problem: problem })
+    await open()
+    expect(card()).toHaveTextContent(/1 GiB free/)
+    expect(card()).not.toHaveTextContent(/out of date|details are unavailable/i)
+  })
+
+  it.each([{ reason: 'memory', free: 2 * gib, total: 16 * gib, text: /2048 MiB available|2,048 MiB available/ },
+    { reason: 'swap', free: gib, total: 10 * gib, text: /90% used/ }])('shows known admin $reason numbers', async ({ reason, free, total, text }) => {
+    hostRole.role = 'admin'
+    const level = reason === 'memory' ? 'critical' : 'warning'
+    const held = reason === 'memory' ? [[reason, reason]] : []
+    serveHost({ health: 'degraded', host_problem: { level, holding: held.length > 0 } }, {
+      ...report, readings: [...report.readings, { source_key: reason, kind: reason, observed_at: now,
+        values: { free_bytes: free, total_bytes: total } }],
+      current_levels: [{ source_key: reason, reason, level, started_at: now }], current_holds: { restoring: false, held },
+    })
+    await open()
+    expect(card()).toHaveTextContent(text)
+  })
+
+  it.each(['member', null] as const)('shows a neutral hold for %s without fetching admin detail', async (role) => {
+    hostRole.role = role
+    hostRole.rolePending = role === null
+    const { requests } = serveHost({ health: 'degraded', host_problem: problem })
+    await open()
+    expect(card()).toHaveTextContent(/new work is on hold/i)
+    expect(card()).not.toHaveTextContent(/GiB|private|8:1/i)
+    expect(within(card()).queryByRole('link')).not.toBeInTheDocument()
+    expect(requests.some(({ path }) => path === 'health/host')).toBe(false)
+  })
+
+  it.each(['warning', 'critical'] as const)('does not claim work waits for a member %s without an effective hold', async (level) => {
+    hostRole.role = 'member'
+    const { requests } = serveHost({ health: 'degraded', host_problem: { level, holding: false } })
+    await open()
+    expect(card()).toHaveTextContent(/computer.*problem/i)
+    expect(card()).not.toHaveTextContent(/new work is on hold|work waits/i)
+    expect(requests.some(({ path }) => path === 'health/host')).toBe(false)
+  })
+
+  it('counts time waiting for a compact response before presenting its numbers', async () => {
+    hostRole.role = 'admin'
+    vi.setSystemTime(new Date(now))
+    let answer!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { answer = resolve })
+    serveHost({ health: 'degraded', host_problem: problem }, pending)
+    await open()
+    expect(card()).toHaveTextContent(/reading current host details/i)
+    vi.setSystemTime(new Date(Date.parse(now) + 180_000))
+    const response = jsonResponse(report)
+    response.headers.set('Date', new Date(now).toUTCString())
+    await act(async () => { answer(response); await Promise.resolve() })
+    await settle()
+    expect(card()).toHaveTextContent(/details are unavailable/i)
+    expect(card()).not.toHaveTextContent(/GiB|private/i)
+  })
+
+  it('labels an old compact report without treating its numbers as current', async () => {
+    hostRole.role = 'admin'
+    serveHost({ health: 'degraded', host_problem: problem }, { ...report,
+      observed_at: new Date(Date.now() - 300_000).toISOString() })
+    await open()
+    expect(card()).toHaveTextContent(/out of date|details.*unavailable|cannot be read/i)
+    expect(card()).not.toHaveTextContent(/healthy|GiB|private/i)
+  })
+
+  it('keeps the problem neutral and labels unavailable admin details without inventing numbers', async () => {
+    hostRole.role = 'admin'
+    serveHost({ health: 'degraded', host_problem: problem }, { detail: 'unavailable' }, 503)
+    await open()
+    expect(card()).toHaveTextContent(/details.*unavailable|cannot be read/i)
+    expect(card()).not.toHaveTextContent(/healthy|GiB|private/i)
+    expect(within(card()).getByRole('link', { name: 'Open Host' })).toHaveAttribute('href', '/host')
+  })
+})
 
 describe('Needs you', () => { // invariant
   it('shows one Director row for each maintainer message alert', async () => {

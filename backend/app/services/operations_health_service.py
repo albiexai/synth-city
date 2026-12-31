@@ -96,6 +96,7 @@ _SUMMARY_WINDOW = 300
 _SUMMARY_FAILURE_THRESHOLD = 10
 _SUMMARY_RECOVERY = 600
 _SUMMARY_SWEEP_INTERVAL = 15
+HEALTH_READ_SECONDS = 1.0
 _SUMMARY_ENDPOINTS = {
     "team": "team summary",
     "filtered": "repository/harness summary",
@@ -260,6 +261,8 @@ class OperationsHealthService:
         self._summary_clock = monotonic
         self._summary_sweep_after = 0.0
         self._summary_sweep = asyncio.Lock()
+        self._health_task: asyncio.Task[dict] | None = None
+        self._last_findings_reasons: tuple[str, ...] = ()
         self._host_unsent: dict[tuple[str, str], tuple[str, str]] = {}  # kind and subject -> level and time
         self._sweep_cursor: dict[int, int] = {}           # scope id -> last work item id the merged sweep read
         # Every write uses a session of its own, never the caller's: detection cannot discard the poll's pending
@@ -1035,8 +1038,16 @@ class OperationsHealthService:
         """health, reasons and open_findings for /health. Unreadable findings are themselves degraded."""
         from app.services.installation.runner import installation_runner
 
-        await self._sweep_team_summary_failures()
-        result = await self._findings_health()
+        from app.services.host_levels import host_levels
+
+        result = await self._bounded_findings_health()
+        levels = host_levels.levels()
+        if levels:
+            critical = {key for key, level in levels.items() if level.level == "critical"}
+            level = "critical" if critical else "warning"
+            result["host_problem"] = {"level": level, "holding": bool(critical & host_levels.holds().held)}
+            result["health"] = "degraded"
+            result["reasons"] = sorted(set(result["reasons"]) | {_HOST_KINDS[item.level] for item in levels.values()})
         if installation_runner.contributes_health():
             state, checks = installation_runner.cached_checks()
             required = [check for check in checks if check.severity == "required"]
@@ -1055,6 +1066,26 @@ class OperationsHealthService:
                 result["health"] = "degraded"
                 result["reasons"] = sorted({*result["reasons"], quota["reason"]})
         return result
+
+    async def _refresh_findings_health(self) -> dict:
+        await self._sweep_team_summary_failures()
+        result = await self._findings_health()
+        if result["open_findings"] is not None:
+            self._last_findings_reasons = tuple(reason for reason in result["reasons"] if reason in KINDS)
+        return result
+
+    async def _bounded_findings_health(self) -> dict:
+        # A stuck database operation can also block cancellation. Share the one outstanding operation
+        # between callers and let it finish without making a health request wait for its cleanup.
+        if self._health_task is None or self._health_task.done():
+            self._health_task = asyncio.create_task(self._refresh_findings_health())
+        task = self._health_task
+        if (await asyncio.wait({task}, timeout=HEALTH_READ_SECONDS))[0]:
+            result = task.result()
+            if result["open_findings"] is not None:
+                return dict(result)
+        return {"health": "degraded", "reasons": sorted({"findings_unreadable", *self._last_findings_reasons}),
+                "open_findings": None}
 
     async def _findings_health(self) -> dict:
         try:
