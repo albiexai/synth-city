@@ -19,8 +19,10 @@ from app.services import maintainer_messages as messages
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services.conversation.worker import ConversationWorker
+from app.services.factory_audit_service import derive_actor
 from app.services.maintainer_caller import MAINTAINER_TOKEN_HEADER
 from app.services.user_sessions import USER_SESSION_HEADER
+from tests import auth_clients as callers
 from tests.users.test_supervisor_caller import HEADERS as PANE
 from tests.users.test_supervisor_caller import MAIL
 from tests.users.test_supervisor_caller import client as client
@@ -28,7 +30,7 @@ from tests.users.test_supervisor_caller import signin_config as signin_config
 from tests.users.test_supervisor_caller import supervisor as supervisor
 from tests.users.test_supervisor_writes_and_mail import teams as teams
 from tests.users.test_user_sessions import issue_session
-from tests.users.test_users_api import OPERATOR, refusal
+from tests.users.test_users_api import refusal
 from tests.users.test_users_api import user_store as user_store
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
@@ -86,41 +88,51 @@ async def unread(client, path, headers, **params):
     return [message["text"] for message in answer.json()["messages"]]
 
 
-async def test_history_filters_before_paging_and_leaves_messages_unread(client, store):
+async def test_history_filters_before_paging_and_leaves_messages_unread(store):
     now = datetime.utcnow()
     await add(store, maintainer("old-fixture", id=2, ended_at=now),
               row(id=1, maintainer_id=2, read_at=now),
               *(row(id=n, text="<script>literal</script>") for n in range(2, 53)),
               row(id=53, maintainer_id=2, text="withdrawn"),
               *(row(id=n, team=12) for n in range(54, 59)))
-    director_id, _, director = await issue_session(store, "history-director")
-    _, _, admin = await issue_session(store, "history-admin", role="admin")
-    _, _, member = await issue_session(store, "history-member")
-    await add(store, TeamDirector(preset_id=11, user_id=director_id))
-    for headers in ({}, member, KEY, BEARER, PANE, OPERATOR):
-        assert (await client.get(HISTORY, headers=headers)).status_code in (401, 403)
-    first = await client.get(HISTORY, headers=director)
-    assert (first.status_code, first.headers["cache-control"]) == (200, "no-store")
-    page = first.json()
-    assert [item["id"] for item in page["messages"]] == list(range(52, 2, -1))
-    assert page["messages"][0]["text"] == "<script>literal</script>"
-    assert page["messages"][0]["read_at"] is None
-    assert "idempotency_key" not in page["messages"][0]
-    later = (await client.get(HISTORY, headers=director, params={"before": page["next_before"]})).json()
-    assert [item["id"] for item in later["messages"]] == [2, 1] and later["next_before"] is None
-    admin_rows = (await client.get(HISTORY, headers=admin)).json()["messages"]
-    assert {item["team_id"] for item in admin_rows} == {11, 12}
-    assert 53 not in {item["id"] for item in admin_rows}
-    assert (await rows(store))[1].read_at is None
-    async with store.begin() as db:
-        await db.execute(delete(TeamDirector).where(TeamDirector.user_id == director_id))
-    assert (await client.get(HISTORY, headers=director)).status_code == 403
+    with callers.gated_app(store) as app:
+        async with (
+            store() as db, callers.director(app, db, 11) as director, callers.admin(app, db) as admin,
+            callers.member(app, db) as member, callers.anonymous(app) as anon,
+            callers.supervisor(app, db, session_id=101) as sup, callers.emergency_key(app) as emergency,
+        ):
+            for refused in (anon, member, sup, emergency):
+                assert (await refused.get(HISTORY)).status_code in (401, 403)
+            for headers in (KEY, BEARER):
+                assert (await anon.get(HISTORY, headers=headers)).status_code in (401, 403)
+            first = await director.get(HISTORY)
+            assert (first.status_code, first.headers["cache-control"]) == (200, "no-store")
+            page = first.json()
+            assert [item["id"] for item in page["messages"]] == list(range(52, 2, -1))
+            assert page["messages"][0]["text"] == "<script>literal</script>"
+            assert page["messages"][0]["read_at"] is None
+            assert "idempotency_key" not in page["messages"][0]
+            later = (await director.get(HISTORY, params={"before": page["next_before"]})).json()
+            assert [item["id"] for item in later["messages"]] == [2, 1] and later["next_before"] is None
+            admin_rows = (await admin.get(HISTORY)).json()["messages"]
+            assert {item["team_id"] for item in admin_rows} == {11, 12}
+            assert 53 not in {item["id"] for item in admin_rows}
+            assert (await rows(store))[1].read_at is None
+            await db.execute(delete(TeamDirector).where(TeamDirector.preset_id == 11, TeamDirector.user_id != 31))
+            await db.commit()
+            assert (await director.get(HISTORY)).status_code == 403
 
 
-async def test_message_audit_contains_only_sender_and_recipient_metadata(client, store):
-    for path, credential in ((ONE, KEY), (OTHER, BEARER)):
-        for _ in range(2):
-            assert (await send(client, path, credential, "Private fixture text", key="private-fixture-key")).status_code == 201
+async def test_message_audit_contains_only_sender_and_recipient_metadata(store):
+    for fields in ({}, {"maintainer_id": 1, "member_id": 1}, {"maintainer_id": 1, "session_id": 1},
+                   {"maintainer_id": 1, "external_actor_id": 1}):
+        with pytest.raises(ValueError, match="maintainer_requires_registration_id_only"):
+            derive_actor(actor_kind="maintainer", **fields)
+    with callers.gated_app(store) as app:
+        async with store() as db, callers.anonymous(app) as anon, callers.supervisor(app, db, session_id=101) as sup:
+            for client, path, headers in ((anon, ONE, KEY), (sup, OTHER, {})):
+                for _ in range(2):
+                    assert (await send(client, path, headers, "Private fixture text", key="private-fixture-key")).status_code == 201
     async with store() as db:
         events = (await db.scalars(select(FactoryAuditEvent).where(
             FactoryAuditEvent.event_kind == "maintainer_message_sent").order_by(FactoryAuditEvent.id))).all()

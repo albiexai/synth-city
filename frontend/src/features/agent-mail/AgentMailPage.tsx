@@ -494,7 +494,7 @@ export function AgentMailPage() {
       />
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList className={canReadMaintainer ? "grid h-auto w-full grid-cols-3 md:w-[540px]" : "grid h-auto w-full grid-cols-2 md:w-[360px]"}>
+        <TabsList className={canReadMaintainer ? "grid h-auto w-full grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)_minmax(0,1fr)] [&>button]:min-w-0 [&>button]:px-1 [&>button]:gap-1 [&>button]:whitespace-normal md:w-[540px] md:grid-cols-3" : "grid h-auto w-full grid-cols-2 md:w-[360px]"}>
           <TabsTrigger value="team" className="gap-2">
             <Users className="h-4 w-4" />
             Team

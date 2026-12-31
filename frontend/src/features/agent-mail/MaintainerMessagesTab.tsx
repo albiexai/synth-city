@@ -36,8 +36,8 @@ export function MaintainerMessagesTab() {
       {page?.messages.map(message => (
         <article key={message.id} className="space-y-2 rounded-lg border p-3">
           <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="font-medium">{message.team_name}</span>
-            <span className="text-muted-foreground">{message.direction === 'to_supervisor'
+            <span className="min-w-0 wrap-anywhere font-medium">{message.team_name}</span>
+            <span className="min-w-0 wrap-anywhere text-muted-foreground">{message.direction === 'to_supervisor'
               ? `${message.maintainer_name} → Supervisor` : `Supervisor → ${message.maintainer_name}`}</span>
             <Badge variant="outline">{message.read_at ? 'Read' : 'Unread'}</Badge>
             {message.urgent && <Badge variant="secondary">Urgent</Badge>}
