@@ -53,7 +53,6 @@ RESUBMIT_DELAYS_SECONDS = (2, 5, 14)
 RESUBMIT_CUTOFF_SECONDS = 15
 
 SUPPORTED_PROVIDERS = {"claude-code", "codex-cli"}
-MAX_SCREEN_CHARS = 65536
 # The pause between the two captures. Text that is still there after it is not being typed right now.
 RECHECK_DELAY_SECONDS = 0.25
 # Before the wake's Enter: how long to wait for the typed text, how often to look, and the short moment after.
@@ -145,7 +144,7 @@ def read_box(provider: str, screen: str) -> tuple[str, str, int]:
     box is recognised). The styles matter: a dimmed hint in an empty box is not text.
     """
     unknown = ("unknown", "", 0)
-    if provider not in SUPPORTED_PROVIDERS or not screen or len(screen) > MAX_SCREEN_CHARS:
+    if provider not in SUPPORTED_PROVIDERS or not screen or len(screen) > chat_screen.MAX_SCREEN_CHARS:
         return unknown
     rows = chat_screen._rows(screen)
     lines = ["".join(cell.char for cell in row).rstrip() for row in rows]
@@ -207,7 +206,7 @@ def unsent_wake_prompt_visible(
 
     ``typed`` also admits the standard inbox text and the texts remembered for the pane.
     """
-    if provider not in SUPPORTED_PROVIDERS or not screen or len(screen) > MAX_SCREEN_CHARS:
+    if provider not in SUPPORTED_PROVIDERS or not screen or len(screen) > chat_screen.MAX_SCREEN_CHARS:
         return False
     lines = _plain_lines(screen)
     # A second Enter needs the strict box shape also where the wider reader below knows one.

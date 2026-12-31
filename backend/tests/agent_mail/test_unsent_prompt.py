@@ -6,6 +6,7 @@ wrapped as the real box wraps. They are not live captures of an unsent prompt. T
 the bottom of a live capture with the wake text typed and not sent (#2725), in a session that reached no model.
 """
 import inspect
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 
 from app.services import unsent_prompt_service as unsent
+from app.services.agent_mail_service import INBOX_CHECK_PROMPT, MailWakeError, agent_mail_service
+from app.services.supervisor_sessions.chat_screen import MAX_SCREEN_CHARS, MEASURED_VERSIONS
 from app.services.unsent_prompt_service import submit_unsent_wake_prompt, unsent_wake_prompt_visible
 
 SCREENS = Path(__file__).resolve().parents[1] / "fixtures/native_screens"
@@ -128,7 +131,7 @@ def test_a_paste_placeholder_is_not_detected():
     assert unsent_wake_prompt_visible("claude-code", placeholder) is False
 
 
-@pytest.mark.parametrize("text", ["", "   \n\n", "Unrecognized screen.", "x" * 70000])
+@pytest.mark.parametrize("text", ["", "   \n\n", "Unrecognized screen.", "x" * (MAX_SCREEN_CHARS + 1)])
 @pytest.mark.invariant
 def test_empty_unknown_and_oversized_screens_are_not_detected(text):
     assert unsent_wake_prompt_visible("claude-code", text) is False
@@ -492,3 +495,92 @@ def test_the_box_of_a_measured_screen(provider, version, name, kind):
     if not path.exists():
         pytest.skip("this harness has no such screen")
     assert unsent.read_box(provider, path.read_text(encoding="utf-8"))[0] == kind
+
+
+# ---- a screen of many colours (#3746) --------------------------------------
+
+def colourful(shown: str) -> str:
+    """The capture below 56 rows of blocks, each cell with two colours of its own: about 370,000 characters."""
+    row = "".join(f"\x1b[38;2;{column};9;9m\x1b[48;2;9;9;{column}m▀" for column in range(200))
+    return (row + "\x1b[0m\n") * 56 + shown
+
+
+def styled_idle(provider: str) -> str:
+    """A capture with its styles: an empty input line, with a dimmed hint on Codex."""
+    version = SCREENS.parent / "chat_screens" / provider / MEASURED_VERSIONS[provider]
+    return (version / "idle-200x50.ansi").read_bytes().decode()
+
+
+def busy(shown: str) -> str:
+    lines = shown.split("\n")
+    box = max(i for i, line in enumerate(lines) if re.match(r"(\x1b\[[0-9;]*m)*[❯›]", line))
+    return "\n".join(lines[:box - 1] + ["• Working (3s • esc to interrupt)"] + lines[box - 1:])
+
+
+BOTH_HARNESSES = pytest.mark.parametrize("provider,waiting", [
+    ("claude-code", CLAUDE_UNSENT), ("codex-cli", CODEX_UNSENT)], ids=["claude", "codex"])
+
+
+@BOTH_HARNESSES
+@pytest.mark.invariant
+def test_a_colourful_screen_is_read_as_the_plain_one(monkeypatch, provider, waiting):
+    idle = styled_idle(provider)
+    own = append_to_prompt(waiting, " and my own words")
+    pane = FakePane(monkeypatch, [colourful(idle)])
+    assert unsent.look_before_typing(provider, "%8", None) == "empty"
+
+    pane.screens = [colourful(own)]
+    with pytest.raises(MailWakeError, match="wake_input_not_clear"):
+        unsent.look_before_typing(provider, "%8", None)
+    with pytest.raises(MailWakeError, match="wake_text_unsent"):
+        unsent.require_safe_enter(provider, "%8", INBOX_CHECK_PROMPT, "empty", None, short_by=0)
+
+    assert unsent_wake_prompt_visible(provider, colourful(waiting)) is True
+    assert unsent_wake_prompt_visible(provider, colourful(busy(waiting))) is False
+    for shown in (idle, own, busy(idle), busy(waiting)):
+        assert unsent.read_box(provider, colourful(shown))[:2] == unsent.read_box(provider, shown)[:2]
+    assert unsent.read_box(provider, colourful(own) + " " * MAX_SCREEN_CHARS)[0] == "unknown"
+    assert unsent_wake_prompt_visible(provider, colourful(waiting) + " " * MAX_SCREEN_CHARS) is False
+
+
+class NoAttempt:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *error):
+        pass
+
+    async def get(self, *key):
+        return None
+
+
+@pytest.mark.parametrize("read_seconds,enters", [(1, 1), (16, 0)], ids=["in time", "past the cutoff"])
+@BOTH_HARNESSES
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_large_read_that_crosses_the_cutoff_gets_no_enter(
+    monkeypatch, provider, waiting, read_seconds, enters,
+):
+    now = [0.0]
+    pane = FakePane(monkeypatch, [colourful(waiting)])
+    pane.after_capture[2] = lambda: now.__setitem__(0, now[0] + read_seconds)  # the last read before the Enter
+
+    async def wanted(db, wake):
+        return True
+
+    async def nothing(*args):
+        pass
+
+    async def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(unsent, "_still_wanted", wanted)
+    monkeypatch.setattr(unsent, "_record_if_unsent", nothing)
+    monkeypatch.setattr(unsent, "hold_code", lambda: None)
+    wake = unsent.SentWake(1, 1, provider, "%8", 41000, "27", INBOX_CHECK_PROMPT,
+                           agent_mail_service.wake_generation("%8"), entered_at=0.0)
+
+    pressed = await unsent.follow_up_wake(wake, session_factory=NoAttempt, sleep=sleep, clock=lambda: now[0])
+
+    assert pane.captures == 2
+    assert (pressed, len(pane.keys)) == (bool(enters), enters)
