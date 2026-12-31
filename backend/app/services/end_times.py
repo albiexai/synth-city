@@ -25,9 +25,9 @@ def gap_waits() -> bool:
     return reader is not None and reader.gap_waits()
 
 
-def ended(end: datetime | None, now: datetime | None = None) -> bool:
+def ended(end: datetime | None, now: datetime) -> bool:
     """For a request about something with an end time. Refused for the moment when a gap can still move that end."""
-    if end is None or end > (now or datetime.utcnow()):
+    if end is None or end > now:
         return False
     if gap_waits():
         raise HTTPException(503, "database_busy", headers={"Retry-After": "1"})

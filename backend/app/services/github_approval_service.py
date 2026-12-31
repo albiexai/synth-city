@@ -1201,7 +1201,7 @@ class GithubApprovalService:
         if (request.owner_member_id != owner.id or request.approval_round != item.approval_round_count
                 or item.active_scope_revision != revision.previous_scope_revision
                 or revision.status != "proposed" or request.status != "pending"
-                or end_times.ended(revision.expires_at)
+                or end_times.ended(revision.expires_at, datetime.utcnow())
                 or revision.expected_workspace_id != workspace.id
                 or not self.lease_token_matches(workspace.lease_token, revision.expected_lease_token_hash)):
             raise GithubApprovalError("stale_amendment_context")
@@ -1217,7 +1217,7 @@ class GithubApprovalService:
         if decision == "approved":
             await self.validate_amendment_budget(db, item, scope, revision)
         now = datetime.utcnow()
-        if end_times.ended(revision.expires_at):
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             raise GithubApprovalError("continuation_request_expired")
         request_result = await db.execute(update(GithubApprovalRequest).where(
             GithubApprovalRequest.id == request.id, GithubApprovalRequest.status == "pending",
@@ -1244,7 +1244,7 @@ class GithubApprovalService:
         if decision == "rejected" and await self._restore_earlier_ack(db, request, revision):
             context["ack_received_at"] = revision.previous_initial_ack_at
         await self.claim_healthy_scope_context(db, context)
-        if end_times.ended(revision.expires_at):
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             await db.rollback()
             raise GithubApprovalError("continuation_request_expired")
         await db.commit()
@@ -2369,7 +2369,7 @@ class GithubApprovalService:
             raise GithubApprovalError("approval_revision_link_mismatch")
         if revision.approval_request_id != request.id or revision.status != "approved":
             raise GithubApprovalError("continuation_not_approved")
-        if end_times.ended(revision.expires_at):
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             raise GithubApprovalError("continuation_request_expired")
         owner, _leader = await self._current_participants(db, item)
         if (
@@ -3163,7 +3163,7 @@ class GithubApprovalService:
         if revision.status != "proposed":
             raise GithubApprovalError("request_not_pending")
         now = datetime.utcnow()
-        if end_times.ended(revision.expires_at):
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             raise GithubApprovalError("continuation_request_expired")
         policy_conditions = []
         if decision == "approved":

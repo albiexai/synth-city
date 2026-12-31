@@ -589,7 +589,7 @@ class GithubDispatchService:
         if revision.status == "active" and item.active_scope_revision == revision.revision and item.ack_received_at:
             return False
         if (revision.status != "approved" or not revision.delivery_message_id or not revision.delivered_at
-                or not request.decision_message_id or end_times.ended(revision.expires_at)
+                or not request.decision_message_id or end_times.ended(revision.expires_at, datetime.utcnow())
                 or item.active_scope_revision != revision.previous_scope_revision):
             raise ValueError("continuation_not_approved")
         delivery = await db.get(MailMessage, revision.delivery_message_id)
@@ -615,7 +615,7 @@ class GithubDispatchService:
             raise ValueError("amendment_head_changed")
         await github_approval_service.claim_healthy_scope_context(db, context)
         await github_approval_service.validate_amendment_budget(db, item, scope, revision)
-        if end_times.ended(revision.expires_at):
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             await db.rollback()
             raise ValueError("continuation_request_expired")
         if previous is not None:
@@ -680,7 +680,7 @@ class GithubDispatchService:
         final_context = dict(context)
         final_context.update({key: value for key, value in values.items() if key in context})
         await github_approval_service.claim_healthy_scope_context(db, final_context)
-        if end_times.ended(revision.expires_at):
+        if end_times.ended(revision.expires_at, datetime.utcnow()):
             await db.rollback()
             raise ValueError("continuation_request_expired")
         await db.commit()
