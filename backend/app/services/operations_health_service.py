@@ -902,17 +902,19 @@ class OperationsHealthService:
     async def record_host_levels(self, levels: Collection[HostStart]) -> None:
         """Keep one finding for each level of the host, and tell the Supervisor of each team once when it starts.
 
-        ``levels`` is the complete list of present levels: a level that is not in it has ended. A start that could
+        ``levels`` is the complete list of present levels: a level that is not in it, or is ``normal``, has
+        ended. A list with a wrong entry, such as an unknown level, is logged and changes nothing. A start that could
         not be stored is kept in memory, also after its end, until a later call can store it.
         """
         try:
-            present = set()
+            present = {}
             for start_id, level, started_at in levels:
-                if (kind := _HOST_KINDS.get(level)) is None:
-                    continue
-                start = (kind, f"host:{UUID(str(start_id))}")
-                self._host_unsent[start] = (level, f"{_utc_for_storage(started_at):%Y-%m-%d %H:%M} UTC")
-                present.add(start)
+                if level != "normal" and level not in _HOST_KINDS:
+                    raise ValueError("a level of the host has an unknown name")
+                subject, started = f"host:{UUID(str(start_id))}", f"{_utc_for_storage(started_at):%Y-%m-%d %H:%M} UTC"
+                if level != "normal":
+                    present[_HOST_KINDS[level], subject] = (level, started)
+            self._host_unsent.update(present)  # only now: a wrong list must not change anything
             async with self._session() as db:
                 for start, (level, started) in tuple(self._host_unsent.items()):
                     detail = f"The computer of the factory has a problem at the level {level} since {started}. "

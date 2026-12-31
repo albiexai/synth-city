@@ -1202,19 +1202,34 @@ async def test_a_new_controller_during_a_host_level_sends_nothing_again(ops):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrong", [_level()._replace(start_id=None), _level()._replace(started_at=None), HostLevel()])
-async def test_a_wrong_host_level_does_not_reach_the_caller(ops, wrong, caplog):
+@pytest.mark.parametrize("wrong", [
+    HostLevel(), *(_level(start=8)._replace(**{field: value}) for field, value in [
+        ("start_id", None), ("start_id", "wrong-4711"), ("started_at", None),
+        ("level", None), ("level", "unknown"), ("level", "critcal-4711")])])
+@pytest.mark.parametrize("end", [[], [_level("normal", 8)]])
+async def test_a_wrong_host_level_does_not_reach_the_caller(ops, wrong, end, caplog, monkeypatch):
     await _teams(ops, 6)
-    await ops.service.record_host_levels([_level(start=8)])
+    failing = []
+    _failing_commits(ops, monkeypatch, failing)
+    await ops.service.record_host_levels([_level("critical", 8)])
+    failing.append(True)
+    await ops.service.record_host_levels([_level("critical", 8), _level(start=9)])  # 9 waits for the database
+    failing.clear()
+    caplog.clear()
 
-    await ops.service.record_host_levels([_level("critical", 9), wrong])
-    assert "operations detection failed (levels of the host)" in caplog.text
-    assert [row.status for row in await _findings(ops)] == ["open"]  # nothing is closed
+    for levels in ([wrong], [_level(start=10), wrong]):
+        await ops.service.record_host_levels(levels)
+        assert [(row.kind, row.status) for row in await _findings(ops)] == [("host_critical", "open")]
+        assert (await ops.service.health())["health"] == "degraded" and len(await _notices(ops)) == 1
+    assert caplog.text.count("operations detection failed (levels of the host)") == 2
+    assert "4711" not in caplog.text and "unknown'" not in caplog.text
 
-    await ops.service.record_host_levels([_level("critical", 9)])
+    await ops.service.record_host_levels([_level("critical", 8)])  # 9 is told now, 10 was never accepted
     assert [(row.kind, row.status) for row in await _findings(ops)] == [
-        ("host_warning", "resolved"), ("host_critical", "open")]
+        ("host_critical", "open"), ("host_warning", "resolved")]
     assert len(await _notices(ops)) == 2
+    await ops.service.record_host_levels(end)
+    assert (await ops.service.health())["health"] == "ok" and len(await _notices(ops)) == 2
 
 
 @pytest.mark.invariant
