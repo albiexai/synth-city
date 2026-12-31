@@ -3679,7 +3679,8 @@ async def test_escalation_state_persists_when_notification_fails(db, monkeypatch
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_two_phase_handoff(db, monkeypatch):
+@pytest.mark.parametrize("held", [False, True])
+async def test_two_phase_handoff(db, monkeypatch, held):
     config_calls = []
     revoked = []
 
@@ -3728,14 +3729,19 @@ async def test_two_phase_handoff(db, monkeypatch):
     db.add(workspace)
     await db.commit()
 
+    blocked = held
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: "queued_low_disk" if blocked else None)
     await github_dispatch_service.initiate_handoff(
-        db,
-        item,
-        scope,
-        initiating_slot_id=architect.id,
-        target_slot_id=backend.id,
+        db, item, scope, initiating_slot_id=architect.id, target_slot_id=backend.id,
     )
     await db.refresh(item)
+    if held:
+        assert item.handoff_state == "queued" and item.owner_slot_id == architect.id
+        await github_dispatch_service._advance_queued_handoffs(db, scope, require_autonomy=False)
+        assert item.handoff_state == "queued"
+        blocked = False
+        await github_dispatch_service._advance_queued_handoffs(db, scope, require_autonomy=False)
+        await db.refresh(item)
     assert item.handoff_state == "pending"
     assert item.handoff_target_slot_id == backend.id
     assert item.owner_slot_id == architect.id
@@ -3749,12 +3755,22 @@ async def test_two_phase_handoff(db, monkeypatch):
             accepting_pane_proc_start="1001",
         )
 
+    if held:
+        blocked = True
+        with pytest.raises(ResumeAttemptError) as refusal:
+            await github_dispatch_service.accept_handoff(db, item, backend.id,
+                accepting_pane_pid=202, accepting_pane_proc_start="2002")
+        assert refusal.value.block_code == "queued_low_disk"
+        await db.rollback()
+        await db.refresh(item)
+        await db.refresh(workspace)
+        await db.refresh(architect)
+        await db.refresh(backend)
+        assert item.handoff_state == "pending" and item.owner_slot_id == architect.id
+        assert workspace.lease_token == "lease-kept" and not revoked
+        blocked = False
     await github_dispatch_service.accept_handoff(
-        db,
-        item,
-        backend.id,
-        accepting_pane_pid=202,
-        accepting_pane_proc_start="2002",
+        db, item, backend.id, accepting_pane_pid=202, accepting_pane_proc_start="2002",
     )
     await db.refresh(item)
     assert item.owner_slot_id == backend.id
@@ -10636,3 +10652,28 @@ async def test_review_round_stop_refuses_handoff(db, monkeypatch, handoff_state)
     assert item.owner_slot_id == owner.id and item.handoff_state == handoff_state
     assert workspace.leased_item_id == item.id
     notify.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True])
+async def test_host_hold_queues_leader_reroute(db, monkeypatch, late):
+    _, (owner, target), scope = await _team(db)
+    item = GithubWorkItem(scope_id=scope.id, issue_number=9022, issue_title="Reroute", issue_url="u",
+        github_updated_at=datetime.utcnow(), dispatch_status="dispatched", owner_slot_id=owner.id,
+        approval_round_count=1)
+    db.add(item)
+    await db.flush()
+    await _lease_for(db, scope, item)
+    await db.commit()
+    blocked = not late
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: "queued_low_disk" if blocked else None)
+
+    async def record(*_args, **_kwargs):
+        nonlocal blocked
+        blocked = True
+        return None
+
+    monkeypatch.setattr(github_dispatch_service, "_record_handoff_reassignment", record)
+    notice = await github_dispatch_service.stage_plan_reroute(db, item, scope, target.id, actor={}, request_id=1)
+    assert notice is None and item.handoff_state == "queued" and item.owner_slot_id == owner.id

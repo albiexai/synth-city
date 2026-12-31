@@ -91,6 +91,8 @@ class Host:
 @pytest.fixture
 def host(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "BOOT_ID", tmp_path / "missing")
+    from app.services.github_dispatch_service import github_dispatch_service
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 999_999)
     return Host()
 
 
@@ -1020,3 +1022,65 @@ async def test_no_gap_waits_without_the_boot_id(away_db, host):
     for _ in range(2):
         assert not controller.gap_waits()
         await controller.check()
+
+
+@pytest.mark.parametrize("outage, fail", [(False, False), (True, False), (False, True)])
+async def test_host_hold_credits_only_live_remaining_time_once(away_db, host, monkeypatch, outage, fail):
+    from app.services.github_dispatch_service import github_dispatch_service
+
+    session, _ = away_db
+    held = True
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: "queued_low_disk" if held else None)
+    controller = await run(session, host)
+    item = await add_end_times(session, host.now.wall)
+    before = await end_times_of(session)
+    host.run(10)
+    async with session.begin() as db:
+        db.add(revision_row(item, 20, "new", status="proposed", expires_at=host.now.wall + timedelta(hours=1)))
+    new = (await end_times_of(session))["new"]
+    host.run(20)
+    if fail:
+        with monkeypatch.context() as patch:
+            stores_fail(patch)
+            await controller.check()
+        assert (await end_times_of(session))["approved"] == before["approved"]
+    await controller.check()
+    if outage:
+        host.sleep(600)
+        await controller.check()
+    held = False
+    await controller.check()
+    await controller.check()
+    after = await end_times_of(session)
+    credit = timedelta(seconds=30 + (600 if outage else 0))
+    for key in ("proposed", "approved", "queued"):
+        assert after[key] == before[key] + credit
+    for key in ("ended", "ended, still approved", "queue ended", "acknowledged", "rejected", "pending"):
+        assert after[key] == before[key]
+    assert after["in doubt"] == before["in doubt"] + timedelta(seconds=30)
+    assert after["new"] == new + timedelta(seconds=20 + (600 if outage else 0))
+
+
+async def test_host_deadlines_wait_for_unstored_credit_and_do_not_repeat_it(away_db, host, monkeypatch):
+    from app.services.github_dispatch_service import github_dispatch_service
+
+    session, _ = away_db
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: "queued_low_disk")
+    controller = await run(session, host)
+    monkeypatch.setattr(end_times, "reader", controller)
+    await add_end_times(session, host.now.wall)
+    before = await end_times_of(session)
+    previous = host.now
+    host.run(30)
+    with monkeypatch.context() as patch:
+        stores_fail(patch)
+        await controller.check()
+        assert not await end_times.all_stored(host_credit=True)
+        assert end_times.ended(previous.wall - timedelta(seconds=1), host.now.wall)
+        with pytest.raises(HTTPException, match="database_busy"):
+            end_times.ended(previous.wall + timedelta(seconds=10), host.now.wall)
+    await controller.check()
+    assert (await end_times_of(session))["approved"] == before["approved"] + timedelta(seconds=30)
+    controller._host_pending.append((previous, host.now))  # retry after the commit succeeded but its result was lost
+    await controller.check()
+    assert (await end_times_of(session))["approved"] == before["approved"] + timedelta(seconds=30)

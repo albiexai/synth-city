@@ -21,10 +21,9 @@ from uuid import UUID
 
 from sqlalchemy import LargeBinary, cast, func, select, update
 
-from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision, GithubWorkItem, HostGap, HostGapTeam, HostReading,
+    AgentTeamPreset, AgentTeamSlot, GithubWorkItem, HostGap, HostGapTeam, HostReading,
     MailAgentSession, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.services import end_times
@@ -132,6 +131,9 @@ class TimeAway:
         self._timer_until = 0.0
         self._team_timer_until: dict[int, float] = {}
         self._waiting_teams: set[int] = set()
+        self._host_open: Clocks | None = None
+        self._host_intervals: list[tuple[Clocks, Clocks]] = []
+        self._host_pending: list[tuple[Clocks, Clocks]] = []
 
     def timers_wait(self, preset_id: int) -> bool:
         """The scheduler can wake from sleep before the clock reader. Check the clocks here too."""
@@ -182,13 +184,52 @@ class TimeAway:
             return False
         return self._first is not None or bool(self._unstored) or clocks.boot - last.boot >= RECORD_SECONDS
 
+    def observe_host_hold(self, held: bool, now: Clocks | None = None) -> None:
+        now = now or self._clocks()
+        if self._host_open is None and held:
+            self._host_open = now
+        elif self._host_open is not None and not held:
+            self._host_intervals.append((self._host_open, now))
+            self._host_open = None
+
+    def host_floor(self) -> datetime | None:
+        starts = [start.wall for start, _ in self._host_pending + self._host_intervals]
+        if self._host_open is not None:
+            starts.append(self._host_open.wall)
+        return min(starts, default=None)
+
+    def host_credit_pending(self) -> bool:
+        return bool(self._host_pending or self._host_intervals)
+
+    def _prove_host_intervals(self, now: Clocks) -> None:
+        if self._host_open is not None:
+            self._host_intervals.append((self._host_open, now))
+            self._host_open = now
+        last = self._last
+        # All of a gap is handled by the gap transaction. Do not also credit any of that check's host time.
+        if last is not None and last.boot_id is not None and last.boot_id == now.boot_id:
+            boot, awake = now.boot - last.boot, now.awake - last.awake
+            wall = (now.wall - last.wall).total_seconds()
+            if 0 < boot < RECORD_SECONDS and abs(boot - awake) < 0.1 and abs(wall - awake) < 0.1:
+                for start, end in self._host_intervals:
+                    if not (last.boot <= start.boot < end.boot <= now.boot and last.wall <= start.wall < end.wall <= now.wall):
+                        continue
+                    self._host_pending.append((start, end))
+        self._host_intervals.clear()
+
     async def check(self) -> None:
         """Note the clocks and store each gap once. A failure is logged, and the next check stores what is missing."""
         async with self._lock:  # a pass can ask for a check while the reader makes one
             await self._check()
 
     async def _check(self) -> None:
+        from app.services.github_dispatch_service import github_dispatch_service
+
+        # Guard reads record transitions; the clock pass also samples memory when dispatch is idle.
+        held = bool(github_dispatch_service._host_wait_reason(observe=False))
         now = self._clocks()
+        self.observe_host_hold(held, now)
+        self._prove_host_intervals(now)
         if self._last is None:
             self._first = now
         else:  # the boot ID cannot change while this controller runs
@@ -245,7 +286,18 @@ class TimeAway:
                 self._first = None
                 if not (self._unstored or damaged or self._marked):  # a new note removes the mark at once (#3659)
                     return  # a start without a gap changes nothing in the database (T-G2)
+            row = last_credit = None
+            if self._host_pending:
+                row = (await db.execute(select(*_note_columns(db.get_bind().dialect.name)).where(*note))).first()
+                last_credit = row and _read_note(*row)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
+            if row is None or last_credit:
+                # The note and credits commit together. On ambiguous commit/replay, grant nothing before the note.
+                stored_clock = last_credit[1] if last_credit else None
+                for start, end in self._host_pending:
+                    if stored_clock is None or (start.boot_id == stored_clock.boot_id and start.boot >= stored_clock.boot):
+                        lost = min(end.wall - start.wall, timedelta(seconds=end.awake - start.awake))
+                        await end_times.credit_open_end_times(db, start.wall, end.wall, lost, during_hold=True)
             elapsed = self._earlier + now.boot
             timer_until = self._timer_until
             team_until = {team: until for team, until in self._team_timer_until.items() if until > elapsed}
@@ -268,6 +320,7 @@ class TimeAway:
             self._timer_until, self._team_timer_until = timer_until, team_until
             self._waiting_teams = waiting
         self._unstored = []
+        self._host_pending.clear()
 
     @staticmethod
     async def _answers_until_now(db) -> tuple[list, list]:
@@ -301,26 +354,13 @@ class TimeAway:
     async def _add_to_end_times(db, gap: Gap) -> None:
         """Open end times get the gap in the transaction that stores it, so only once. In doubt they get nothing:
         when one can have ended before the gap, or can have been set after it, while nobody had noticed the gap."""
-        from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL
-
         if not gap.start_proven:
             return
         lost = timedelta(seconds=gap.seconds)
         doubt = timedelta(seconds=DOUBT_SECONDS)
         began = max(gap.before.wall, gap.after.wall - lost) + doubt
         newest = min(gap.before.wall, gap.after.wall - doubt)  # the wall clock can have gone back at the wake
-        item, revision = GithubWorkItem, GithubAttemptScopeRevision
-        for queued in await db.scalars(select(item).where(
-                item.handoff_state == "queued", item.handoff_expires_at > began,
-                item.handoff_expires_at <= newest + HANDOFF_QUEUE_TTL).order_by(item.id).with_for_update()):
-            queued.handoff_expires_at += lost
-        lifetime = timedelta(seconds=settings.github_continuation_proposal_expiry_seconds)
-        for waiting in await db.scalars(select(revision).where(
-                revision.status.in_(("proposed", "approved")), revision.acknowledged_at.is_(None),
-                revision.expires_at > began, revision.expires_at <= newest + lifetime,
-        ).order_by(revision.id).with_for_update()):
-            waiting.expires_at += lost
-        await db.flush()
+        await end_times.credit_open_end_times(db, began, newest, lost)
 
     async def _follow_teams(self, db, factory_id: UUID, now: Clocks) -> tuple[set[int], set[int]]:
         """Note which teams are started after a restart of the computer. After 24 hours, remind once of the others."""
