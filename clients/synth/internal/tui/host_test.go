@@ -218,23 +218,25 @@ func TestHostOldOrFailedReportShowsOneLine(t *testing.T) {
 }
 
 func TestHostIsForAdminsAndSaysWhenTheControllerHasNoReport(t *testing.T) {
-	for err, want := range map[error]string{
-		factory.ErrHostHidden:      "",
-		factory.ErrHostUnconfirmed: "",
-		factory.ErrHostMissing:     "This controller does not report the host. Update it to v4.8.",
+	for err, want := range map[error]struct {
+		text  string
+		reads int
+	}{
+		factory.ErrHostHidden:      {"", 1},
+		factory.ErrHostUnconfirmed: {"", 2},
+		factory.ErrHostMissing:     {"This controller does not report the host. Update it to v4.8.", 1},
 	} {
 		m, c := newHostModel(t, factory.Host{})
 		c.hostErr = err
 		readAll(t, m, m.key("H", epoch), epoch)
-		if got := hostView(m, epoch); got != want {
+		if got := hostView(m, epoch); got != want.text {
 			t.Errorf("%v: %q", err, got)
 		}
-		if view := show(m, epoch); want == "" && strings.Contains(view, "Host") {
+		if view := show(m, epoch); want.text == "" && strings.Contains(view, "Host") {
 			t.Errorf("%v: a Host section is shown:\n%s", err, view)
 		}
-		// Without a report to refresh, the client asks once for each opening.
 		readAll(t, m, m.readOverview(), epoch.Add(5*time.Minute))
-		if c.hostReads != 1 {
+		if c.hostReads != want.reads {
 			t.Errorf("%v: %d reads", err, c.hostReads)
 		}
 	}
@@ -264,6 +266,58 @@ func TestHostReadsABoundedReportAtMostOnceAMinute(t *testing.T) {
 	readAll(t, m, m.readOverview(), epoch.Add(time.Hour))
 	if c.hostReads != 1 {
 		t.Errorf("an unbounded report was read %d times", c.hostReads)
+	}
+}
+
+// The controller sends no disk key for a folder that it cannot see.
+func TestHostNamesEachFolderWithoutADiskKey(t *testing.T) {
+	h := healthyHost()
+	h.Disks = nil
+	for _, d := range []factory.HostDisk{{Main: true, Folders: []string{"/srv/data"}}, {Folders: []string{"/srv/db"}},
+		{Folders: []string{"/home/agent"}}, {System: true, Folders: []string{"/tmp"}},
+		{System: true, Folders: []string{"/var/tmp"}}} {
+		d.Current, d.Unreadable = true, true
+		h.Disks = append(h.Disks, d)
+	}
+	want := strings.Join([]string{"Main disk cannot be read", "/srv/db cannot be read", "/home/agent cannot be read",
+		"Temporary files (/tmp) cannot be read", "Temporary files (/var/tmp) cannot be read"}, "\n")
+	if got := openedHost(t, h); got != want {
+		t.Fatalf("got:\n%s", got)
+	}
+}
+
+func TestHostReadsAgainAMinuteAfterAFailedFirstRead(t *testing.T) {
+	for _, failure := range []error{errors.New("offline"), factory.ErrHostUnconfirmed} {
+		m, c := newHostModel(t, healthyHost())
+		c.hostErr = failure
+		readAll(t, m, m.key("H", epoch), epoch)
+		c.hostErr = nil
+		readAll(t, m, m.readOverview(), epoch.Add(59*time.Second))
+		if c.hostReads != 1 {
+			t.Fatalf("%v: %d reads within a minute", failure, c.hostReads)
+		}
+		readAll(t, m, m.readOverview(), epoch.Add(time.Minute))
+		if got := hostView(m, epoch.Add(time.Minute)); got != "Host healthy" {
+			t.Errorf("%v: after a minute %q", failure, got)
+		}
+	}
+}
+
+// The user can change on the board. The report of an admin does not stay for the next user.
+func TestHostForgetsTheReportOnReturnFromACount(t *testing.T) {
+	h := healthyHost()
+	h.Disks[0].Unreadable = true
+	m, c := newHostModel(t, h)
+	readAll(t, m, m.key("H", epoch), epoch)
+	m.key("enter", epoch)
+	c.hostErr = factory.ErrHostHidden // a member signed in
+	back := m.key("esc", epoch)
+	if view := show(m, epoch); m.overview == nil || strings.Contains(view, "Host") || strings.Contains(view, "Main disk") {
+		t.Fatalf("on return:\n%s", view)
+	}
+	readAll(t, m, back, epoch)
+	if got := hostView(m, epoch); got != "" || c.hostReads != 2 {
+		t.Errorf("after %d reads: %q", c.hostReads, got)
 	}
 }
 

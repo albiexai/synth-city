@@ -33,13 +33,15 @@ type hostResult struct {
 	sent  time.Time
 }
 
-// readHost follows an Overview refresh. Only a bounded report is read again by itself, at most once a minute.
+// readHost follows an Overview refresh, at most once a minute. A member, a controller without the report and an
+// unbounded report are not read again by themselves. A failed read is.
 func (m *model) readHost(now time.Time) tea.Cmd {
 	p := m.overview
 	if p == nil || m.hoster == nil || p.hostCancel != nil {
 		return nil
 	}
-	if !p.hostTried.IsZero() && (p.host == nil || !p.host.Bounded || now.Sub(p.hostTried) < hostPace) {
+	if !p.hostTried.IsZero() && (now.Sub(p.hostTried) < hostPace || p.host != nil && !p.host.Bounded ||
+		errors.Is(p.hostErr, factory.ErrHostHidden) || errors.Is(p.hostErr, factory.ErrHostMissing)) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
@@ -60,6 +62,12 @@ func (m *model) receiveHost(msg hostResult) {
 	p.hostCancel, p.hostErr = nil, msg.err
 	switch {
 	case msg.err == nil:
+		// A folder that the controller cannot see has no disk key. Its folder tells it apart, as on Android.
+		for i, d := range msg.data.Disks {
+			if d.Key == "" && len(d.Folders) > 0 {
+				msg.data.Disks[i].Key = "folder:" + d.Folders[0]
+			}
+		}
 		p.host, p.hostSent = &msg.data, msg.sent
 	case errors.Is(msg.err, factory.ErrHostHidden), errors.Is(msg.err, factory.ErrHostMissing):
 		p.host = nil

@@ -228,6 +228,7 @@ func (m *model) returnToOverview() tea.Cmd {
 	back := *m.overviewBack
 	m.overviewBack = nil
 	back.ctx, back.cancel, back.follow = nil, nil, true
+	back.host, back.hostErr, back.hostTried = nil, nil, time.Time{} // another user can be signed in now
 	m.overview = &back
 	return m.readOverview()
 }
