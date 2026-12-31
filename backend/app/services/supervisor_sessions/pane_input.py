@@ -23,6 +23,8 @@ BATCH_SECONDS = 0.001
 INPUT_IDLE_SECONDS = 0.050
 
 _ASCII_TEXT = re.compile(rb"[ -~]+")
+_RAW_KEY = re.compile(rb"[\x00-\x1f\x7f]")
+_ESC_INTRODUCERS = frozenset(b"[O]PX^_") | frozenset(range(0x20, 0x30))
 _CSI_FINAL = re.compile(rb"[@-~]")
 _ESC_FINAL = re.compile(rb"[0-~]")
 _STRING_END = re.compile(rb"\x1b\\")
@@ -88,9 +90,13 @@ class InputDecoder:
         return None
 
     def feed(self, data: bytes) -> list[InputItem]:
+        independent_enter = data == b"\r"
+        separate_escape = self._pending == b"\x1b"
         data = self._pending + data
         self._pending = b""
         position = 0
+        items: list[InputItem] = []
+        ambiguous = False
         if self._discard is not None:
             match = self._discard.search(data)
             if not match:
@@ -98,8 +104,36 @@ class InputDecoder:
                 return []
             position = match.end()
             self._discard = None
-
-        items: list[InputItem] = []
+        else:
+            if separate_escape and independent_enter:
+                return [("key", "Escape"), ("key", "Enter")]
+            escaped = data.startswith(b"\x1b")
+            submit = data.endswith(b"\r") and not independent_enter
+            start = 1 if escaped else 0
+            end = -1 if submit else len(data)
+            literal = data[start:end]
+            if (escaped or submit) and literal and not _RAW_KEY.search(literal):
+                ambiguous = escaped and literal[0] in _ESC_INTRODUCERS
+                whole_or_split_text = submit or separate_escape or len(literal) > 1 or literal[0] >= 0x80
+                if not ambiguous and whole_or_split_text:
+                    try:
+                        text = literal.decode("utf-8")
+                    except UnicodeDecodeError as error:
+                        # A plain stream can still finish a character in its next read. A submit
+                        # frame cannot wait for the missing part after its Enter.
+                        if submit or error.reason != "unexpected end of data":
+                            return []
+                        items.append(("key", "Escape"))
+                        position = start
+                    else:
+                        if not text.isprintable():
+                            return []
+                        if escaped:
+                            items.append(("key", "Escape"))
+                        items.append(("text", text))
+                        if submit:
+                            items.append(("key", "Enter"))
+                        return items
         while position < len(data):
             byte = data[position]
             if byte == 0x1B:
@@ -132,6 +166,10 @@ class InputDecoder:
                     if character.isprintable():
                         items.append(("text", character))
                 position += length or 1
+        if ambiguous:
+            # A control introducer is also a possible start of typed text. Keep recognized
+            # keys, but never send a shortened text or its same-frame Enter.
+            return [item for item in items if item[0] == "key" and item[1] != "Enter"]
         return list(coalesce_text(items))
 
 
