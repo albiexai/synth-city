@@ -222,7 +222,7 @@ async def test_queued_work_is_ready_only_with_its_label_and_before_its_start(fac
               work(scope, 5, attention_disposition=waiting),
               work(scope, 6, "cancelled", first_brief_at=started))  # withdrawn: it is not started work
     await reading(factory_store, one=[
-        listed(1, LABEL), listed(2), listed(3), listed(4, LABEL), listed(5, LABEL), listed(6, LABEL)])
+        listed(1, LABEL.upper()), listed(2), listed(3), listed(4, LABEL), listed(5, LABEL), listed(6, LABEL)])
     await linked(factory_store, {number: [] for number in (1, 2, 4, 5, 6)} | {3: [blocker(1)]})
     await shown(factory_store, scope, *(decided(number) for number in (1, 2, 4, 5, 6)), decided(3, blocker(1)))
 

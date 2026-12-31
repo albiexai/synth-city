@@ -21,6 +21,7 @@ from app.services.dependency_projection import Reader, project, project_cycle, p
 from app.services.dependency_rules import Evaluation, _same_repository, from_json
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.issue_links_service import Blocker
+from app.services.ready_list_service import has_ready_label
 from app.services.work_item_states import FINISHED_STATUSES, disposition_kind
 
 
@@ -117,7 +118,7 @@ def _unlabelled(
     worked = {(_repository(scopes[item.scope_id]), item.issue_number) for item in items}  # by any team
 
     def is_ready(key: tuple[int, int]) -> bool:
-        return scopes[key[0]].dispatch_label in (labels.get(key) or ())
+        return has_ready_label(labels.get(key) or (), scopes[key[0]].dispatch_label)
 
     waiting = [replace(decision, started=False) for key, decision in decisions.items()
                if decision.issue not in worked and is_ready(key)]
@@ -140,7 +141,7 @@ def _unlabelled(
         decision = decisions.get(key)
         if (names is None or decision is None or decision.issue in worked
                 or replace(decision, started=False).hold is not None
-                or names & {scopes[key[0]].dispatch_label, scopes[key[0]].design_label}):
+                or has_ready_label(names, scopes[key[0]].dispatch_label) or scopes[key[0]].design_label in names):
             continue
         if issues := {issue for blocker, issue in waits[key[1]] if _same_repository(blocker, decision.target) is True}:
             found[key] = issues

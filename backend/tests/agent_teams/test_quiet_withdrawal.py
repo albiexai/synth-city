@@ -91,6 +91,14 @@ async def test_label_removed_withdraws_without_an_alarm(team):
     assert await team.rows(MailMessage) == await team.rows(OperationsFinding) == []
 
 
+async def test_label_of_another_case_withdraws_nothing(team):
+    item = await team.add()
+    team.answer(labels=(READY[0].upper(),))
+    before = await team.seen(item)
+
+    assert await team.withdraw(item) == before and await team.withdrawn() == []
+
+
 async def test_closed_issue_is_withdrawn(team):
     """The label of a closed issue does not matter, and its milestone neither."""
     item = await team.add()

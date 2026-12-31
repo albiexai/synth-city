@@ -40,7 +40,7 @@ from app.services.github_withdrawal_service import reading_is_newer, withdraw_ab
 from app.services.issue_links_service import IssueLinks
 from app.services.operations_health_service import is_redirect, operations_health_service, record_uncovered_notice
 from app.services.other_factory_label_service import OTHER_FACTORY_LABEL, tell_leader_of_begun_work
-from app.services.ready_list_service import ReadyList
+from app.services.ready_list_service import ReadyList, has_ready_label
 from app.services.repository_identity import refresh_names
 from app.services.session_recovery import recover_session
 
@@ -314,9 +314,10 @@ async def _reconcile_milestone_waits(db, scope, routes, observed, confirmed, adm
         waiting_scopes = set()
         source = repository_scopes[previous.scope_id] if previous is not None else None
         fallback_admitted = (source is not None and not routes.get(source.preset_id)
-                             and source.dispatch_label in labels and previous.dispatch_status not in TERMINAL_ITEMS)
+                             and has_ready_label(labels, source.dispatch_label)
+                             and previous.dispatch_status not in TERMINAL_ITEMS)
         if (number not in admitted and not fallback_admitted
-                and issue.get("state") == "open" and title and labels & ready_labels
+                and issue.get("state") == "open" and title and has_ready_label(labels, *ready_labels)
                 and (previous is None or previous.dispatch_status != "merged")):
             if title not in routed_titles:
                 waiting_scopes = {previous.scope_id} if previous is not None else set(repository_scopes)
@@ -436,7 +437,7 @@ async def _confirm_same_second_returns(
         number for number, issue in current.items()
         if milestone_title(issue) == milestone_title(labeled[number])
         and _parse_gh_ts(issue["updated_at"]) >= deferrals[number].current_updated_at
-        and scope.dispatch_label in {label["name"] for label in issue.get("labels", [])}
+        and has_ready_label((label["name"] for label in issue.get("labels", [])), scope.dispatch_label)
     }
 
 
@@ -764,8 +765,8 @@ class GithubWatcherService:
         if issue is not None and milestone and milestone_title(issue) != milestone:
             await _notify_milestone_exit(db, scope, item, milestone_title(issue))
             return
-        still_labeled = issue is not None and any(
-            label["name"] == scope.dispatch_label for label in issue.get("labels", [])
+        still_labeled = issue is not None and has_ready_label(
+            (label["name"] for label in issue.get("labels", [])), scope.dispatch_label
         )
         if not still_labeled:
             await github_dispatch_service.escalate(

@@ -14,7 +14,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import GithubWorkItem, MailMessage, TeamGithubScope
-from app.services.ready_list_service import ReadyList
+from app.services.ready_list_service import ReadyList, has_ready_label
 from app.services.session_recovery import recover_session
 
 logger = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ def other_ready_labels(scope: TeamGithubScope) -> frozenset[str]:
 
 
 def has_other_ready_label(scope: TeamGithubScope, labels: Iterable[str]) -> bool:
-    return not other_ready_labels(scope).isdisjoint(label.casefold() for label in labels)
+    return has_ready_label(labels, *scope.other_ready_labels or ())
 
 
 def of_another_factory(scopes: Iterable[TeamGithubScope], labels: Iterable[str]) -> bool:

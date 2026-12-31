@@ -33,6 +33,7 @@ from app.services.github_dispatch_service import (
     github_dispatch_service, reserved_work_condition,
 )
 from app.services.github_recovery_gate import configured_recovery_only_attempt
+from app.services.ready_list_service import has_ready_label
 from app.utils import peer_process
 from app.services.session_recovery import recover_session
 from app.services.work_dependencies import load_dependencies
@@ -321,7 +322,7 @@ class GithubCoordinationService:
             observations.append({
                 "issue_number": number, "github_state": issue["state"],
                 "github_updated_at": issue["updated_at"],
-                "dispatch_ready": any(label["name"] == scope.dispatch_label for label in labels),
+                "dispatch_ready": has_ready_label((label["name"] for label in labels), scope.dispatch_label),
                 "work_status": item.dispatch_status if item else None,
                 "pr_number": item.pr_number if item else None,
             })

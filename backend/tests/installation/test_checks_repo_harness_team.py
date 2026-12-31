@@ -674,7 +674,7 @@ async def test_github_reads_share_each_scope_observation_for_one_run(database, t
 
         async def list_repo_labels(self, _owner, _repo):
             await record(self.scope, "labels")
-            return ["ready", "lane"] if self.scope == first else ["ready"]
+            return ["Ready", "lane"] if self.scope == first else ["ready"]  # #3670: one label for GitHub
 
     monkeypatch.setattr(git_github, "_scope_token", token)
     monkeypatch.setattr(git_github, "github_client", FixtureGitHub)
@@ -687,6 +687,7 @@ async def test_github_reads_share_each_scope_observation_for_one_run(database, t
         indexed = {(row.id, row.subject): row for row in rows}
         assert indexed["scope.lane_labels", f"scope:{first}"].state == "pass"
         assert indexed["scope.lane_labels", f"scope:{second}"].state == "fail"
+        assert indexed["scope.ready_label", f"scope:{first}"].state == "pass"
         if repo_fails:
             plain = indexed["github.repo_fetchable", f"scope:{first}"]
             retry = indexed["github.agent_token_rights", f"scope:{first}"]
