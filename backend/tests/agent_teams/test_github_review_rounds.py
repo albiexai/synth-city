@@ -3,10 +3,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
-from app.models.database import AgentTeamPreset, FactoryAuditEvent, MailMessage
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubMaintenanceEvent, MailMessage, MailTeamMember,
+)
+from app.services.agent_mail_service import agent_mail_service
 from app.services.github_approval_service import github_approval_service
 from app.services.github_client import github_client
+from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 from app.services.github_head_acceptance_service import gate_note
 from app.services.github_review_round_service import REVIEW_LIMIT, ReviewRoundDecision, decide, round_evidence
 from mcp_shim.work_remaining_protocol import public_generation
@@ -101,7 +106,7 @@ async def test_additional_rounds_record_actor_reason_and_do_not_replay(db, monke
     assert event.after_values["additional_rounds"] == 1
     notices = (await db.scalars(select(MailMessage).where(
         MailMessage.payload["kind"].as_string() == "review_round_decision"))).all()
-    assert len(notices) == 1 and "one round away" in notices[0].body_markdown
+    assert len(notices) == 2 and all("one round away" in notice.body_markdown for notice in notices)
 
     case.move_head(HEAD_C)
     await case.record(HEAD_C, "changes_required")
@@ -145,8 +150,6 @@ async def test_head_changed_after_review_stop_requires_current_head(db, monkeypa
 
 @pytest.mark.asyncio
 async def test_end_review_stop_requires_current_head_and_records_terminal_outcome(db, monkeypatch):
-    from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
-
     case = await review_case(db, monkeypatch, 1)
     await case.record(HEAD_A, "changes_required")
     case.move_head(HEAD_B)
@@ -168,7 +171,101 @@ async def test_end_review_stop_requires_current_head_and_records_terminal_outcom
     assert (await end_stopped_item(db, case.item, case.scope, request, actor=ACTOR))["status"] == "already_ended"
     notices = (await db.scalars(select(MailMessage).where(
         MailMessage.payload["kind"].as_string() == "review_round_decision"))).all()
-    assert len(notices) == 1
+    assert len(notices) == 2
+
+
+async def stopped_team_case(db, monkeypatch, *, folder, repo_ids):
+    """A review stop in a team whose members saved ``folder``, with one builder without a part in the item."""
+    case = await review_case(db, monkeypatch, 1)
+    await slot_member(db, case.scope, role="implementer", name="Builder")
+    for index, row in enumerate([*(await db.scalars(select(AgentTeamSlot).order_by(AgentTeamSlot.id))).all(),
+                                 *(await db.scalars(select(MailTeamMember).order_by(MailTeamMember.id))).all()]):
+        row.repo_path, row.repo_id = folder, repo_ids[index % len(repo_ids)]
+    await db.commit()
+    await case.record(HEAD_A, "changes_required")
+    case.move_head(HEAD_B)
+    await case.record(HEAD_B, "changes_required")
+    return case
+
+
+async def decide_stop(db, case, outcome):
+    """Take the decision twice, as a client does when it sends it again."""
+    fields = dict(operation_id=f"stop-{outcome}", expected_head_sha=HEAD_B, outcome=outcome, reason="Decided",
+                  expected_dispatch_generation=public_generation(case.item.id, case.item.dispatch_nonce))
+    if outcome == "allow_more":
+        request = ReviewRoundDecision(additional_rounds=1, **fields)
+        first, again = [(await decide(db, case.item, case.scope, request, actor=ACTOR))["status"] for _ in range(2)]
+        assert (first, again) == ("decided", "already_decided")
+    else:
+        request = EndStoppedItemRequest(expected_scope_revision=0, **fields)
+        first, again = [(await end_stopped_item(db, case.item, case.scope, request, actor=ACTOR))["status"]
+                        for _ in range(2)]
+        assert (first, again) == ("ended", "already_ended")
+    await db.refresh(case.item)
+    assert case.item.dispatch_status == ("ready_for_review" if outcome == "allow_more" else "cancelled")
+
+
+async def decision_recipients(db):
+    return sorted((await db.scalars(select(MailMessage.recipient_member_id).where(
+        MailMessage.payload["kind"].as_string() == "review_round_decision"))).all())
+
+
+async def leader_and_owner(db, case):
+    preset = await db.get(AgentTeamPreset, case.scope.preset_id)
+    return sorted((await db.scalars(select(MailTeamMember.id).where(
+        MailTeamMember.team_slot_id.in_([preset.leader_slot_id, case.item.owner_slot_id])))).all())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["allow_more", "ended"])
+@pytest.mark.parametrize("folder,repo_ids", [("/tmp/r", ["r"]), ("/tmp/elsewhere", ["r"]), ("/tmp/r", ["r", "s"])],
+                         ids=["scope-folder", "other-folder", "two-repository-ids"])
+async def test_decision_mail_goes_once_to_the_leader_and_the_owner(db, monkeypatch, folder, repo_ids, outcome):
+    case = await stopped_team_case(db, monkeypatch, folder=folder, repo_ids=repo_ids)
+    expected = await leader_and_owner(db, case)
+    assert len(expected) == 2
+
+    await decide_stop(db, case, outcome)
+
+    assert await decision_recipients(db) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["allow_more", "ended"])
+async def test_a_failed_decision_mail_keeps_the_decision_and_the_other_mail(db, monkeypatch, outcome):
+    case = await stopped_team_case(db, monkeypatch, folder="/tmp/r", repo_ids=["r"])
+    leader, owner = await leader_and_owner(db, case)
+    respond = agent_mail_service._message_response
+
+    async def failing_for_the_leader(session, message, **kwargs):
+        if message.recipient_member_id == leader:  # the Mail is written already, after its own savepoint
+            raise ValueError("synthetic send failure")
+        return await respond(session, message, **kwargs)
+
+    monkeypatch.setattr(agent_mail_service, "_message_response", failing_for_the_leader)
+
+    await decide_stop(db, case, outcome)
+
+    assert await decision_recipients(db) == [owner]
+
+
+@pytest.mark.asyncio
+async def test_a_mail_failure_that_loses_the_transaction_refuses_the_decision(db, monkeypatch):
+    case = await stopped_team_case(db, monkeypatch, folder="/tmp/r", repo_ids=["r"])
+
+    async def losing_the_transaction(session, request, **kwargs):
+        await (await session.connection()).exec_driver_sql("ROLLBACK")  # as SQLite does on a full disk
+        raise ValueError("synthetic send failure")
+
+    monkeypatch.setattr(agent_mail_service, "_create_message_row", losing_the_transaction)
+
+    with pytest.raises(OperationalError, match="no such savepoint"):
+        await decide_stop(db, case, "allow_more")
+
+    await db.rollback()
+    await db.refresh(case.item)
+    assert case.item.dispatch_status == "escalated"
+    assert await db.scalar(select(GithubMaintenanceEvent)) is None
 
 
 @pytest.mark.asyncio
