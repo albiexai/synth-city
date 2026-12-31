@@ -6,13 +6,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import insert, select
+from sqlalchemy import delete, insert, select, update
 
 from app.config import Settings, settings
-from app.models.database import (AgentTeamPreset, FactoryAuditEvent, HostGap, HostGapTeam, HostHold,
-                                 HostHoldException, HostLevel, HostReading)
+from app.models.database import (AgentTeamPreset, FactoryAuditEvent, FactoryUser, HostGap, HostGapTeam, HostHold,
+                                 HostHoldException, HostLevel, HostReading, UserSession)
 from app.services.instance_identity import read_factory_instance_id
-from tests.auth_clients import admin, anonymous, gated_app, member
+from app.services.user_sessions import USER_SESSION_HEADER, create_session
+from tests.auth_clients import admin, anonymous, director, emergency_key, gated_app, local_person, member
+from tests.test_host_levels import CRITICAL, NOW, clock, disk  # noqa: F401
 from tests.users.test_users_api import user_store  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
@@ -313,3 +315,85 @@ async def test_host_policy_rolls_back_if_audit_fails(user_store, monkeypatch):
         assert await db.scalar(select(HostPolicyOverride)) is None
         assert await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "host_setting_changed")) is None
     assert host_settings.current().memory_min_mb == 3456
+
+
+EXCEPTIONS = HOST + "/exceptions"
+FREE_SPACE = {"source_key": "8:1", "reason": "free_space"}
+
+
+@pytest.fixture
+def held_host(user_store, monkeypatch, clock):  # noqa: F811
+    """Two problems hold new work, in the levels that the routes use."""
+    from app.api.v1 import operations
+    from app.services.host_levels import HostLevels
+
+    levels = HostLevels(user_store)
+    levels.observe((disk(**CRITICAL), disk("8:2", "/tmp", **CRITICAL)))
+    monkeypatch.setattr(operations, "host_levels", levels)
+    return levels
+
+
+@pytest.mark.parametrize("who", ["admin", "local admin", "admin's phone", "admin demoted meanwhile", "admin signed out meanwhile",
+                                 "Director", "member", "emergency key", "nobody"])
+async def test_who_may_start_and_end_an_exception(user_store, held_host, monkeypatch, who):
+    """#3705. Only a person who is an admin at that moment, and not with a phone. A refusal changes nothing."""
+    from app.api.v1 import operations
+
+    async with user_store.begin() as db:
+        db.add(AgentTeamPreset(id=1, name="team"))
+    with gated_app(user_store) as app:
+        async with user_store() as db:
+            kinds = {"local admin": lambda: local_person(app, db, "admin"), "Director": lambda: director(app, db, 1),
+                     "member": lambda: member(app, db), "emergency key": lambda: emergency_key(app),
+                     "nobody": lambda: anonymous(app)}
+            async with admin(app, db) as other, kinds.get(who, lambda: admin(app, db))() as caller:
+                newest = (await db.scalars(select(FactoryUser).order_by(FactoryUser.id.desc()))).first()
+                if who == "admin's phone":
+                    caller.headers[USER_SESSION_HEADER] = await create_session(db, newest.id, "mobile", None)
+                    await db.commit()
+                running = (await other.post(EXCEPTIONS, json=FREE_SPACE | {"source_key": "8:2"})).json()["id"]
+                if who.endswith("meanwhile"):  # after the guard of the route, before the check at the write
+                    lock = operations.serialize_policy_write
+
+                    async def late(session):
+                        await lock(session)
+                        if "demoted" in who:
+                            await session.execute(update(FactoryUser).where(FactoryUser.id == newest.id).values(role="member"))
+                        else:
+                            await session.execute(delete(UserSession).where(UserSession.user_id == newest.id))
+
+                    monkeypatch.setattr(operations, "serialize_policy_write", late)
+                started = await caller.post(EXCEPTIONS, json=FREE_SPACE)
+                ended = await caller.delete(f"{EXCEPTIONS}/{running}")
+    if who in ("admin", "local admin"):
+        assert (started.status_code, ended.status_code) == (201, 204)
+        assert {key: str(one.id) for key, one in held_host.exceptions().items()} == {
+            ("8:1", "free_space"): started.json()["id"]}
+        async with user_store() as db:
+            events = (await db.execute(select(
+                FactoryAuditEvent.event_kind, FactoryAuditEvent.actor_user_id, FactoryAuditEvent.correlation_id,
+                FactoryAuditEvent.before_values, FactoryAuditEvent.after_values).order_by(FactoryAuditEvent.id))).all()
+        assert [tuple(event) for event in events[1:]] == [
+            ("host_hold_exception_started", newest.id, started.json()["id"], None, {"host_condition": "free_space"}),
+            ("host_hold_exception_ended", newest.id, running, {"host_condition": "free_space"}, None)]
+    else:
+        refused = 401 if who == "nobody" else 403
+        assert (started.status_code, ended.status_code) == (refused, refused)
+        assert set(held_host.exceptions()) == {("8:2", "free_space")}
+
+
+async def test_the_report_and_the_refusals_of_an_exception(user_store, held_host):
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as caller:
+            granted = (await caller.post(EXCEPTIONS, json=FREE_SPACE)).json()
+            holds = (await caller.get(HOST)).json()["current_holds"]
+            assert holds == {"restoring": False, "held": [["8:2", "free_space"]], "excepted": [granted]}
+            assert datetime.fromisoformat(granted["expires_at"]) == NOW + timedelta(hours=4)
+            for body in (FREE_SPACE, FREE_SPACE | {"source_key": "8:9"}):
+                reply = await caller.post(EXCEPTIONS, json=body)
+                assert reply.status_code == 409 and reply.headers["cache-control"] == "no-store"
+            assert (await caller.post(EXCEPTIONS, json={"source_key": "8:2"})).status_code == 422
+            address = f"{EXCEPTIONS}/{granted['id']}"
+            assert [(await caller.delete(address)).status_code for _ in range(2)] == [204, 404]
+            holds = (await caller.get(HOST)).json()["current_holds"]
+            assert holds == {"restoring": False, "held": [["8:1", "free_space"], ["8:2", "free_space"]], "excepted": []}

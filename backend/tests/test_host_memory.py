@@ -268,3 +268,23 @@ async def test_running_samples_memory_independently_of_disk_rounds(clock, monito
         assert MEMORY in watch.holds().held
     async with sessions() as db:
         assert any(row.kind == "memory" for row in await db.scalars(select(HostReading)))
+
+
+async def test_an_exception_for_memory_ends_with_its_hold(clock, monitoring_db, monkeypatch):
+    """#3705. The hold of the memory starts before its level, so the exception follows the hold."""
+    from tests.test_host_levels import grant
+
+    _, sessions, _ = monitoring_db
+    watch = recorded_levels(sessions, [])
+    monkeypatch.setattr(host_settings, "_overrides", {"memory_min_mb": 3000})
+    watch.observe_memory(reading())
+    await grant(watch, sessions, MEMORY)
+    for free in [2999] * 12 + [None] + [3000] * 5:
+        clock.seconds += 60
+        watch.observe_memory(reading(free=free))
+        assert set(watch.exceptions()) == {MEMORY} and not watch.holds().held
+    clock.seconds += 60
+    watch.observe_memory(reading(free=3000))
+    assert not watch.exceptions() and not watch.holds().held
+    watch.observe_memory(reading())
+    assert watch.holds().held == {MEMORY}

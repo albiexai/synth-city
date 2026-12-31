@@ -40,6 +40,8 @@
   "GET /api/v1/agent-mail/install/snippets": "read=admin",
   "GET /api/v1/agent-mail/install/status": "read=admin",
   "PATCH /api/v1/health/host/settings": "admin",
+  "POST /api/v1/health/host/exceptions": "admin",
+  "DELETE /api/v1/health/host/exceptions/{exception_id}": "admin",
   "PATCH /api/v1/agent-mail/members/{member_id}": "settings",
   "POST /api/v1/agent-mail/members/{member_id}/queue-inbox-check": "agent_or_team_director targets=member:member_id refusal_audit=mail_wake",
   "GET /api/v1/agent-mail/maintainer-messages": "read=user",

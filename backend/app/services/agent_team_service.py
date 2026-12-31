@@ -1118,6 +1118,8 @@ class AgentTeamService:
             )
             items.append(item)
 
+        from app.services.github_dispatch_service import github_dispatch_service  # it imports this module
+
         plan_hash = self._plan_hash(preset, slots, items)
         return AgentTeamLaunchPlan(
             preset_id=preset.id,
@@ -1125,6 +1127,7 @@ class AgentTeamService:
             plan_hash=plan_hash,
             generated_at=datetime.utcnow(),
             can_launch=not any(item.action == "blocked" for item in items),
+            host_warning=github_dispatch_service.host_warning(),
             items=items,
             reuse_count=sum(1 for item in items if item.action == "reuse"),
             adopt_count=sum(1 for item in items if item.action == "adopt"),

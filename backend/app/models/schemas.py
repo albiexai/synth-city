@@ -3746,6 +3746,7 @@ class AgentTeamLaunchPlan(BaseModel):
     plan_hash: str
     generated_at: datetime
     can_launch: bool
+    host_warning: Optional[str] = None  # new work waits because of the host; not a part of plan_hash
     items: List[AgentTeamLaunchPlanItem] = Field(default_factory=list)
     reuse_count: int = 0
     adopt_count: int = 0

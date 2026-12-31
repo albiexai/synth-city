@@ -10677,3 +10677,54 @@ async def test_host_hold_queues_leader_reroute(db, monkeypatch, late):
     monkeypatch.setattr(github_dispatch_service, "_record_handoff_reassignment", record)
     notice = await github_dispatch_service.stage_plan_reroute(db, item, scope, target.id, actor={}, request_id=1)
     assert notice is None and item.handoff_state == "queued" and item.owner_slot_id == owner.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["disk", "memory"])
+async def test_an_exception_for_one_of_two_host_problems_still_queues(db, monkeypatch, second):
+    """#3705. Work waits for the other problem. With an exception for both it starts, and with an end it waits again."""
+    from app.services import host_levels
+    from app.services.instance_identity import install_factory_instance
+    from tests.test_host_levels import CRITICAL, disk
+    from tests.test_host_memory import MEMORY, reading
+
+    levels = host_levels.HostLevels(None)
+    levels.observe((disk(**CRITICAL), *([disk("8:2", "/tmp", **CRITICAL)] if second == "disk" else [])))
+    if second == "memory":
+        levels.observe_memory(reading(free=1))
+    monkeypatch.setattr("app.services.github_dispatch_service.host_levels", levels)
+    # The dispatcher also reads the memory itself: an exception for a disk does not cover that.
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 1 if second == "memory" else 999_999)
+    await install_factory_instance(await db.connection())
+    _, slots, scope = await _team(db)
+    launches = []
+
+    async def launcher(db_, preset_id, request):
+        launches.append(request)
+        return SimpleNamespace(launch_id=106)
+
+    item, later = (GithubWorkItem(scope_id=scope.id, issue_number=number, issue_title="work", issue_url="u",
+                                  github_updated_at=datetime.utcnow(), dispatch_status="pending") for number in (51, 52))
+
+    async def dispatched(item):
+        db.add(item)
+        await db.commit()
+        await dispatch_ready(db, scope, slots, launcher=launcher, labels={item.issue_number: ["area:backend"]})
+        await db.refresh(item)
+        return item.dispatch_status, item.pending_reason
+
+    async def allowed(_db):
+        pass
+
+    keys = [("8:1", "free_space"), MEMORY if second == "memory" else ("8:2", "free_space")]
+    waits = "queued_low_memory" if second == "memory" else "queued_low_disk"
+    actor = {"actor_kind": "operator", "actor_reference": "shared-operator-credential"}
+    assert await dispatched(item) == ("pending", "queued_low_disk")
+    first = await levels.start_exception(db, keys[0], actor, allowed)
+    assert await dispatched(item) == ("pending", waits) and not launches
+    assert "You can start anyway." in github_dispatch_service.host_warning()
+    await levels.start_exception(db, keys[1], actor, allowed)
+    assert github_dispatch_service.host_warning() is None
+    assert await dispatched(item) == ("dispatched", None) and len(launches) == 1
+    levels.end_exception(first.id, actor)
+    assert await dispatched(later) == ("pending", "queued_low_disk") and len(launches) == 1
