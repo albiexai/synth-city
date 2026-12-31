@@ -26,6 +26,7 @@ from app.services.installation.layout import InstallationLayout, load_layout, su
 
 from . import writer
 from .chat_delivery import ChatDelivery, DeliveryProgress, DeliveryResult, stopped
+from .control_tmux import ControlTmux
 from .pane_input import InputItem
 from .pane_tmux import BoundPane, PaneInputRefused, PaneTmux, SupervisorTmux, send_input
 from .tmux import PaneProbe
@@ -473,7 +474,8 @@ class PaneHub:
         self, record: SupervisorSession, layout: InstallationLayout, *, session_factory=AsyncSessionLocal,
         tmux: PaneTmux | None = None, probe: PaneProbe | None = None, clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._pane = _Pane.from_record(record, tmux if tmux is not None else SupervisorTmux(),
+        self._pane = _Pane.from_record(record,
+                                      tmux if tmux is not None else ControlTmux(record.pane_id, SupervisorTmux()),
                                       probe if probe is not None else PaneProbe())
         self._layout = layout
         self._session_factory = session_factory
@@ -573,9 +575,17 @@ class PaneHub:
             if task is not asyncio.current_task():
                 task.cancel()
         self._tasks = ()
-        if stream is not None:
-            asyncio.get_running_loop().remove_reader(stream.reader)
-            await self._discard_stream(stream)
+        try:
+            if stream is not None:
+                asyncio.get_running_loop().remove_reader(stream.reader)
+                await self._discard_stream(stream)
+        finally:
+            await self._release_client()
+
+    async def _release_client(self) -> None:
+        """A tmux client stays only while the hub has a viewer (#3562)."""
+        if isinstance(self._pane.tmux, ControlTmux):
+            await self._pane.tmux.release()
 
     async def _discard_stream(self, stream: _Stream | None) -> None:
         if stream is None:
@@ -654,7 +664,7 @@ class PaneHub:
 
     async def write(
         self, reservation: SupervisorWriterReservation, items: Iterable[InputItem], *,
-        authorize: Callable[[], Awaitable[bool]] | None = None,
+        authorize: Callable[[], Awaitable[bool]] | None = None, typing: bool = True,
     ) -> None:
         async with self._lock:
             if self._closed:
@@ -666,7 +676,8 @@ class PaneHub:
                 if authorize is not None and not await authorize():
                     raise writer.WriterLost()
                 async with self._session_factory() as db:
-                    if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow()):
+                    if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow(),
+                                             typing=typing):
                         raise writer.WriterLost()
 
             await hold()
@@ -686,6 +697,9 @@ class PaneHub:
                     pass
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
                 raise PaneGone(PANE_GONE_REASON) from None
+            finally:
+                if not self._subscribers:
+                    await self._release_client()
 
     async def paste_text(
         self, reservation: SupervisorWriterReservation, text: str, *, submit: bool,
@@ -694,7 +708,7 @@ class PaneHub:
         items: list[InputItem] = [("text", text)]
         if submit:
             items.append(("key", "Enter"))
-        await self.write(reservation, items, authorize=authorize)
+        await self.write(reservation, items, authorize=authorize, typing=False)
 
     async def deliver_chat(
         self, *, provider: str, holder_ref: str, reserve: Callable[[], Awaitable[str | None]],
@@ -721,6 +735,9 @@ class PaneHub:
             except PaneGone:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
                 return stopped(progress, "pane_gone")
+            finally:
+                if not self._subscribers:
+                    await self._release_client()
 
     async def _close_locked(self, code: int, reason: str, *, release_writer: bool) -> None:
         if self._closed:

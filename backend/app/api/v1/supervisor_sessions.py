@@ -376,12 +376,12 @@ class _TerminalConnection:
             await self.revoke("access_ended")
         return not self.ended.done()
 
-    async def hold(self) -> SupervisorWriterReservation | None:
+    async def hold(self, *, typing: bool = False) -> SupervisorWriterReservation | None:
         reservation = self.reservation
         if reservation is None or not await self.check_access():
             return None
         async with database.AsyncSessionLocal() as db:
-            live = await writer.hold(db, reservation.id, holder_ref=self.id, now=datetime.utcnow())
+            live = await writer.hold(db, reservation.id, holder_ref=self.id, now=datetime.utcnow(), typing=typing)
         if not live:
             self.writer_lost()
         if live and not self.ended.done() and self.reservation is reservation:
@@ -462,7 +462,7 @@ class _TerminalConnection:
                             self.subscriber.pong()
                         elif control["type"] == "mode" and isinstance(control.get("readOnly"), bool):
                             await self.set_mode(control["readOnly"])
-                    elif await self.hold():
+                    elif await self.hold(typing=True):
                         data = message.get("bytes") or text.encode()
                         items, notice = self.batch.feed(data, now=clock())
                         if notice is not None:
