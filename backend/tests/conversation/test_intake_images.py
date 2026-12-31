@@ -58,7 +58,7 @@ async def test_one_waiting_message_with_its_images(chats, woken, text, body, cou
 
 @pytest.mark.parametrize("columns, reason, notice", [
     ({"count": 6}, "too_many_files", "Your message ha"), ({"images": ()}, "not_text", "Only typed text"),
-    ({"content_kind": "other"}, "not_text", "Only typed text"), ({"forwarded": True}, "forwarded", "Only typed text"),
+    ({"content_kind": "other"}, "not_text", "Only typed text"), ({"forwarded": True}, "forwarded", "Forwarded messa"),
     ({"text": "x" * 4_001}, "too_long", "Your message is"),
 ])
 async def test_refused_as_a_whole(chats, columns, reason, notice):
