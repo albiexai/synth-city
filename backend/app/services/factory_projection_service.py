@@ -662,7 +662,7 @@ async def work_projections(db, rows, now, owner_positions=None, dependencies: Wo
         item.id for item, scope, _ in rows
         if scope.continuation_enabled and authority[item.id].display_state is None
         and approved_continuation_awaits_delivery(
-            item, authority[item.id].pending_approval, authority[item.id].pending_revision, hold, now=routing_time)
+            item, authority[item.id].pending_approval, authority[item.id].approved_continuation, hold, now=routing_time)
     }
     continuation_host_reason = _continuation_host_reason() if continuation_waits else None
     observed_heads = {item.id: observed_head(item) for item, _, _ in rows}
@@ -683,7 +683,7 @@ async def work_projections(db, rows, now, owner_positions=None, dependencies: Wo
             display_state=auth.display_state,
             continuation_failed_head_count=auth.failed_head_count)
         stopped_step = stopped_attempt_step(
-            item, auth.pending_approval, auth.pending_revision or auth.active_revision, hold, recovery_attempt,
+            item, auth.pending_approval, auth.pending_revision or auth.approved_continuation or auth.active_revision, hold, recovery_attempt,
             now=routing_time)
         slot = slots_by_id.get(item.owner_slot_id)
         if slot is not None and slot.preset_id != team.id:

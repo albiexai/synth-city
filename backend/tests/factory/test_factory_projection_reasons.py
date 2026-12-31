@@ -26,7 +26,7 @@ from app.models.database import (
     GithubAttemptScopeRevision, GithubRepositoryName, GithubWorkItem, MailMessage, TeamGithubScope,
 )
 from app.services import factory_projection_service as projection
-from app.services import end_times, host_settings, shared_read_cache, work_dependencies
+from app.services import end_times, heavy_read_admission as admission_module, host_settings, shared_read_cache, work_dependencies
 from app.services.dependency_projection import HIDDEN_TEXT
 from app.services.dependency_rules import BaseTarget, HoldReason, to_json
 from app.services.github_dispatch_service import (
@@ -35,6 +35,7 @@ from app.services.github_dispatch_service import (
 from app.services.host_levels import Holds, host_levels
 from app.services.host_memory import MEMORY_KEY
 from app.services.issue_links_service import Blocker
+from app.services.operations_health_service import operations_health_service
 from app.services.supervisor_caller import SESSION_HEADER, SupervisorCaller
 from tests.agent_teams.test_dependency_rules import NOT_PLANNED, OPEN, issue, judge
 from tests.auth_clients import admin, agent, anonymous, emergency_key, gated_app, member
@@ -213,8 +214,14 @@ async def test_work_that_the_host_holds_says_why(world, monkeypatch, as_person):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_person", [member, admin])
-async def test_approved_continuation_waits_for_host_before_delivery(factory_store, monkeypatch, as_person):
+@pytest.mark.parametrize("settled_baseline", [False, True])
+async def test_approved_continuation_waits_for_host_before_delivery(factory_store, monkeypatch, as_person, settled_baseline):
+    read_clock = 0.0
     monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 0)
+    monkeypatch.setattr(shared_read_cache, "monotonic", lambda: read_clock)
+    monkeypatch.setattr(admission_module, "monotonic", lambda: read_clock)
+    monkeypatch.setattr(shared_read_cache, "heavy_read_admission", admission_module.HeavyReadAdmission())
+    monkeypatch.setattr(operations_health_service, "_session", factory_store.maker)
     monkeypatch.setattr(projection, "hold_code", lambda: None)
     policy = host_settings.current().model_copy(update={"hold_memory": True, "memory_min_mb": 1024})
     monkeypatch.setattr(host_settings, "current", lambda: policy)
@@ -231,9 +238,22 @@ async def test_approved_continuation_waits_for_host_before_delivery(factory_stor
     async with factory_store.maker() as db:
         item = await db.get(GithubWorkItem, ids.by_status["escalated"])
         revision = await db.get(GithubAttemptScopeRevision, ids.revision)
-        item.escalation_reason = revision.originating_escalation_reason = "review_rounds_exhausted"
-        item.active_scope_revision = 0
+        reason = "integration_update_conflict" if settled_baseline else "review_rounds_exhausted"
+        item.escalation_reason = reason
         item.owner_slot_id = revision.owner_slot_id
+        if settled_baseline:
+            revision.status, revision.origin_kind, revision.completed_at = "completed", "scope_amendment", now
+            item.active_scope_revision = revision.revision
+            revision = GithubAttemptScopeRevision(work_item_id=item.id, dispatch_nonce=item.dispatch_nonce,
+                revision=revision.revision + 1, owner_slot_id=revision.owner_slot_id, owner_member_id=revision.owner_member_id,
+                phase="implementation", execution_target="workspace", summary=PRIVATE, allowed_paths=[], allowed_actions=[],
+                allowed_commands=[], prohibited_actions=[], tool_fallbacks={}, baseline_head_sha="a" * 40,
+                baseline_tree_sha="b" * 40, originating_escalation_reason=reason, expected_workspace_id=ids.workspace,
+                expected_lease_token_hash=PRIVATE, max_failed_heads=1)
+            db.add(revision)
+        else:
+            item.active_scope_revision = 0
+        revision.originating_escalation_reason = reason
         revision.status = "approved"
         revision.approved_at, revision.expires_at = now, now + timedelta(hours=1)
         decision = MailMessage(body_markdown=PRIVATE)
@@ -251,12 +271,20 @@ async def test_approved_continuation_waits_for_host_before_delivery(factory_stor
         await db.commit()
 
     async def shown(caller):
+        nonlocal read_clock
+        # Refill the real read budget independently of test-machine speed.
+        read_clock += 60
         listing = await caller.get(WORK, params={"scope_id": scope, "issue_number": number})
+        read_clock += 60
         detail = await caller.get(f"{WORK}/{item_id}")
-        assert listing.status_code == detail.status_code == 200
+        assert listing.status_code == detail.status_code == 200, (listing.text, detail.text)
         row, = listing.json()["items"]
         result = row["waiting"]
         assert result == detail.json()["work_item"]["waiting"]
+        if settled_baseline:
+            for projected in (row, detail.json()["work_item"]):
+                assert projected["item"]["active_scope_revision"] == 1
+                assert projected["item"]["active_scope_status"] == "completed"
         assert PRIVATE not in json.dumps(result) and "private-device" not in json.dumps(result)
         return result
 
@@ -305,8 +333,8 @@ async def test_approved_continuation_waits_for_host_before_delivery(factory_stor
                          originating_escalation_reason="abandoned_by_operator")
             await change(factory_store, GithubWorkItem, item_id, escalation_reason="abandoned_by_operator")
             assert (await shown(caller))["reason_code"] == "abandoned_by_operator"
-            await change(factory_store, GithubWorkItem, item_id, escalation_reason="review_rounds_exhausted")
-            await change(factory_store, GithubAttemptScopeRevision, revision_id, originating_escalation_reason="review_rounds_exhausted")
+            await change(factory_store, GithubWorkItem, item_id, escalation_reason=reason)
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, originating_escalation_reason=reason)
             monkeypatch.setattr(projection, "hold_code", lambda: "paused")
             result = await shown(caller)
             assert (result["actor"], result["reason_code"]) == ("operator", "attempt_escalated")
