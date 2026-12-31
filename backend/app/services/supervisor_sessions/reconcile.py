@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import FactoryUser, SupervisorSession
 from app.services import factory_audit_service as audit
+from app.services.host_sign_of_life import progress as loop_progress
 from app.services.agent_activity_service import _new_codex_rollout, recognize_native_input_wait
 from app.services.agent_bridge import spawn
 from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
@@ -198,8 +199,10 @@ async def reconcile_supervisor_sessions(session_factory):
         while True:
             await asyncio.sleep(30)
             await tick()
+            loop_progress.completed("supervisor-reconcile")
 
     await tick()
+    loop_progress.completed("supervisor-reconcile")
     task = asyncio.create_task(repeat())
     try:
         yield

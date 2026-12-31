@@ -778,3 +778,21 @@ async def test_sync_jobs_uses_one_job_per_distinct_enabled_repo(db):
 
     assert list(scheduler.jobs) == ["github-dispatch:o/r"]
     assert scheduler.jobs["github-dispatch:o/r"]["seconds"] == 30
+
+
+def test_sign_of_life_active_rounds_need_completion_and_disabled_repo_is_exempt():
+    from app.services.github_dispatch_scheduler import _LastEnd
+
+    scheduler = GithubDispatchScheduler(interval_seconds=60)
+    now = [0.0]
+    scheduler._clock = lambda: now[0]
+    key = scheduler._job_id("o", "r")
+    assert scheduler.rounds_current()
+    scheduler._rounds[key] = _LastEnd(0, datetime.now(), ended=False)
+    assert not scheduler.rounds_current()
+    scheduler._rounds[key] = _LastEnd(0, datetime.now(), ended=True)
+    assert scheduler.rounds_current()
+    now[0] = 181
+    assert not scheduler.rounds_current()
+    scheduler._rounds.clear()
+    assert scheduler.rounds_current()
