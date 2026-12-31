@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -204,5 +205,173 @@ func TestPaneViewLeavesOutputAloneWithoutASize(t *testing.T) {
 	v.Write(raw)
 	if err := v.close(); err != nil || !bytes.Equal(out.Bytes(), raw) {
 		t.Errorf("err %v, output %q", err, out.Bytes())
+	}
+}
+
+// A frame can begin with the accent of the letter that ended the frame before.
+func TestPaneViewAddsALateAccentToItsLetter(t *testing.T) {
+	x := strings.Repeat("x", 20)
+	for name, c := range map[string]struct {
+		frames []string
+		rows   string // the first rows of the window
+	}{
+		"in the last column":  {[]string{x, "\u0301", "\r\nnext"}, x + "\u0301\nnext\n"},
+		"after a word":        {[]string{"cafe", "\u0301"}, "cafe\u0301\n"},
+		"before more text":    {[]string{x[:19], "\u0301y\r\nnext"}, x[:19] + "\u0301y\nnext\n"},
+		"on a wide letter":    {[]string{x[:18] + "漢", "\u0301", "\r\nnext"}, x[:18] + "漢\u0301\nnext\n"},
+		"after a move":        {[]string{"abc\x1b[1;2H", "\u0301"}, "a\u0301bc\n"},
+		"a cut accent":        {[]string{x + "\xcc", "\x81\r\nnext"}, x + "\u0301\nnext\n"},
+		"a cut letter":        {[]string{"caf\xc3", "\xa9"}, "café\n"},
+		"in the first column": {[]string{"\u0301", "a"}, "a\n"},
+		"joiner and controls": {[]string{x, "\u200d\u202e", "\r\nnext"}, x + "\nnext\n"},
+		"a late emoji form":   {[]string{"☝", "\ufe0f", "x"}, "☝x\n"},
+		"inside a title":      {[]string{"ab\x1b]0;t", "\u0301\a", "c"}, "abc\n"},
+	} {
+		cols, rows := 20, 4
+		window := localWindow(t, cols, rows)
+		v := view(window, &cols, &rows)
+		v.window(cols, rows)
+		for _, frame := range c.frames {
+			if _, err := v.Write([]byte(frame)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := shown(window); !strings.HasPrefix(got, c.rows) {
+			t.Errorf("%s:\n%q\nwant it to begin %q", name, got, c.rows)
+		}
+	}
+	cols, rows := 20, 4
+	v := view(io.Discard, &cols, &rows)
+	v.Write([]byte("e"))
+	for range 100 {
+		v.Write([]byte("\u0301"))
+	}
+	if got := v.screen.CellAt(0, 0).Content; len(got) > cellBytes || !strings.HasPrefix(got, "e\u0301") {
+		t.Errorf("one cell holds %d bytes", len(got))
+	}
+}
+
+// The repair reads two fields of the pinned library. An update that renames them fails here.
+func TestPaneViewReadsTheScreenLibrary(t *testing.T) {
+	screen := localWindow(t, 4, 2)
+	for _, step := range []struct {
+		output          string
+		pending, ground bool
+	}{{"abc", false, true}, {"d", true, true}, {"\x1b]0;", true, false}, {"\a", true, true}, {"\r", false, true}} {
+		screen.Write([]byte(step.output))
+		if pending, ground, ok := screenState(screen); !ok || pending != step.pending || ground != step.ground {
+			t.Errorf("after %q: pending %v, ground %v, ok %v", step.output, pending, ground, ok)
+		}
+	}
+}
+
+// Guard: a library without the fields, or with other kinds, turns the repair off and no more.
+func TestPaneViewSkipsTheRepairWithoutTheFields(t *testing.T) {
+	type state struct{ state int }
+	for name, screen := range map[string]any{
+		"nothing":   &struct{}{},
+		"no parser": &struct{ atPhantom bool }{},
+		"nil parser": &struct {
+			atPhantom bool
+			parser    *state
+		}{},
+		"other kinds": &struct {
+			atPhantom bool
+			parser    *state
+		}{parser: &state{}},
+		"not a struct": 7,
+	} {
+		if _, _, ok := screenState(screen); ok {
+			t.Errorf("%s: read as a screen", name)
+		}
+	}
+}
+
+// chunks gives one part at each read, as a terminal does.
+type chunks []string
+
+func (c *chunks) Read(p []byte) (int, error) {
+	if len(*c) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, (*c)[0])
+	*c = (*c)[1:]
+	return n, nil
+}
+
+// reads is what each read of the keyboard gives to the pane.
+func reads(v *paneView, parts ...string) []string {
+	input := chunks(parts)
+	k := &keyReader{in: &input, view: v}
+	var got []string
+	for p := make([]byte, 64); ; {
+		n, err := k.Read(p)
+		if n > 0 {
+			got = append(got, string(p[:n]))
+		}
+		if err != nil {
+			return got
+		}
+	}
+}
+
+// Guard: the view changes the wheel only when the terminal says that it can give it back.
+func TestPaneViewTurnsAlternateScrollOffAndBack(t *testing.T) {
+	const off, on = "\x1b[?1007l", "\x1b[?1007h"
+	for name, c := range map[string]struct {
+		keys    []string
+		changed bool
+	}{
+		"on":                {[]string{"\x1b[?1007;1$y"}, true},
+		"on, in two reads":  {[]string{"\x1b[?10", "07;1$y"}, true},
+		"off":               {[]string{"\x1b[?1007;2$y"}, false},
+		"unknown":           {[]string{"\x1b[?1007;0$y"}, false},
+		"permanently on":    {[]string{"\x1b[?1007;3$y"}, false},
+		"no answer":         {nil, false},
+		"half of an answer": {[]string{"\x1b[?1007;1"}, false},
+	} {
+		cols, rows := 20, 4
+		var out bytes.Buffer
+		v := view(&out, &cols, &rows)
+		v.window(cols, rows)
+		v.Write([]byte("text"))
+		if !strings.Contains(out.String(), "\x1b[?1007$p") || strings.Contains(out.String(), off) {
+			t.Errorf("%s: before the answer: %q", name, out.String())
+		}
+		reads(v, c.keys...)
+		if strings.Contains(out.String(), off) != c.changed || strings.Contains(out.String(), on) {
+			t.Errorf("%s: after the answer: %q", name, out.String())
+		}
+		out.Reset()
+		if err := v.close(); err != nil || strings.Contains(out.String(), on) != c.changed || strings.Contains(out.String(), off) {
+			t.Errorf("%s: at the end: %q %v", name, out.String(), err)
+		}
+	}
+}
+
+func TestKeyReaderTakesOnlyTheAnswer(t *testing.T) {
+	const answer = "\x1b[?1007;2$y"
+	for name, c := range map[string]struct{ parts, want []string }{
+		"keys around it":  {[]string{"ab" + answer + "cd"}, []string{"abcd"}},
+		"split":           {[]string{"ab\x1b[?1007;", "2$ycd"}, []string{"ab", "cd"}},
+		"Esc is not held": {[]string{"\x1b", "\x1b[", "\x1b[A"}, []string{"\x1b", "\x1b[", "\x1b[A"}},
+		"not the answer":  {[]string{"\x1b[?1", "x"}, []string{"\x1b[?1x"}},
+		"only the first":  {[]string{answer, answer}, []string{answer}},
+		"held at the end": {[]string{"a\x1b[?10"}, []string{"a", "\x1b[?10"}},
+		"another reply":   {[]string{"\x1b[?2004;1$y"}, []string{"\x1b[?2004;1$y"}},
+	} {
+		cols, rows := 20, 4
+		v := view(io.Discard, &cols, &rows)
+		v.Write([]byte("text"))
+		if got := reads(v, c.parts...); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+	// A view that asked nothing, as with a v4.6 controller, takes nothing.
+	cols, rows := 0, 0
+	v := view(io.Discard, &cols, &rows)
+	v.Write([]byte("text"))
+	if got := reads(v, "\x1b[?10", answer); !slices.Equal(got, []string{"\x1b[?10", answer}) {
+		t.Errorf("without a question: %q", got)
 	}
 }
