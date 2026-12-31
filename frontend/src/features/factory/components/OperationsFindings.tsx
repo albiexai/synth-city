@@ -37,9 +37,10 @@ const REASON_WORDS: Record<string, string> = {
   findings_unreadable: "The findings could not be read",
 };
 
-export function OperationsFindings() {
+export function OperationsFindings({ hideHost = false }: { hideHost?: boolean }) {
   const state = useObservation<OperationsFindingsResponse>("health/findings");
-  const open = (state.data?.findings ?? []).filter((finding) => finding.status === "open");
+  const open = (state.data?.findings ?? []).filter((finding) => finding.status === "open" &&
+    (!hideHost || !["host_critical", "host_warning"].includes(finding.kind)));
   if (open.length === 0) return null;
   return (
     <section

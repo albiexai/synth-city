@@ -297,6 +297,7 @@ async def test_compact_host_report_is_admin_only_and_keeps_recent_latest_rows(us
     from app.services.host_disks import Disk, FolderDisk
     from app.services.host_reader import host_reader
     from app.services.host_reader_process import DiskReading, Space
+    from app.services.host_monitoring_storage import REPORT_SERIES
 
     current = DiskReading(Disk("8:1", "ext4", (FolderDisk("data", Path("/private/data"), "8:1", "ext4", None),), True),
                           Space(20, 100, None, None, False))
@@ -306,7 +307,8 @@ async def test_compact_host_report_is_admin_only_and_keeps_recent_latest_rows(us
         factory = await read_factory_instance_id(db)
         for identity, key, kind, age, free in (
             (factory, "8:1", "disk", 60, 10), (factory, "8:1", "disk", 0, 20),
-            (factory, "memory", "memory", 0, 30), (factory, "old-disk", "disk", 3600, 40),
+            (factory, "memory", "memory", 0, 15), (factory, "memory", "memory", 60, 30),
+            (factory, "old-disk", "disk", 3600, 40),
             (factory, "swap", "swap", 0, 50), (uuid4(), "other-factory", "disk", 0, 60),
         ):
             db.add(HostReading(factory_id=identity, source_key=key, kind=kind,
@@ -324,6 +326,15 @@ async def test_compact_host_report_is_admin_only_and_keeps_recent_latest_rows(us
             assert "current_levels" in body and "current_holds" in body
             assert not any(body.get(name) for name in ("levels", "holds", "gaps", "gap_teams", "exceptions"))
             assert "other-factory" not in reply.text and "old-disk" not in reply.text
+            assert body["left_out"]["series"] == 0
+            assert body["observed_at"]
+            async with user_store.begin() as store:
+                store.add_all(HostReading(factory_id=factory, source_key=f"disk:{index}", kind="disk",
+                                          observed_at=now, values={"free_bytes": index})
+                              for index in range(REPORT_SERIES + 3))
+            capped = (await operator.get(path)).json()
+            assert len(capped["readings"]) == REPORT_SERIES and capped["left_out"]["series"] == 6
+            assert {"8:1", "memory", "swap"} <= {row["source_key"] for row in capped["readings"]}
 
 
 async def test_host_policy_rolls_back_if_audit_fails(user_store, monkeypatch):
