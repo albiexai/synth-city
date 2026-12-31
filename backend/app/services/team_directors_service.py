@@ -150,7 +150,7 @@ def _lost_right(reason: str) -> UserPolicyError:
     return refusal
 
 
-async def _serialize_for_admin(db: AsyncSession, principal: "Principal") -> None:
+async def serialize_for_admin(db: AsyncSession, principal: "Principal") -> None:
     """Take the policy lock for a caller who is still an active admin. The emergency key has no session to check."""
     await serialize_for_caller(db, principal)
     if principal.session_id is not None and not await is_active_admin(db, principal.user_id):
@@ -341,7 +341,7 @@ async def create_user(
     display_name: str, role: str, profile: GithubUserProfile | None = None,
 ) -> FactoryUser:
     # The request to GitHub held no lock, so the caller can have lost the right to do this.
-    await _serialize_for_admin(db, principal)
+    await serialize_for_admin(db, principal)
     if await db.scalar(select(FactoryUser.id).where(_active_login(github_login)).limit(1)) is not None:
         raise UserPolicyError(409, "user_exists")
 
@@ -409,7 +409,7 @@ async def update_user(db: AsyncSession, principal: "Principal", user_id: int, *,
                       role: str | None, display_name: str | None) -> FactoryUser:
     from app.services.factory_supervisor import lock_registered_actor, sync_factory_supervisor
 
-    await _serialize_for_admin(db, principal)
+    await serialize_for_admin(db, principal)
     user = await _active_user(db, user_id)
     changes = {}
     if display_name is not None and display_name != user.display_name:
@@ -452,7 +452,7 @@ async def remove_user(db: AsyncSession, principal: "Principal", user_id: int) ->
     from app.services.factory_supervisor import sync_factory_supervisor
 
     # Take the user-policy lock, then actors by ID, then team rows by ID.
-    await _serialize_for_admin(db, principal)
+    await serialize_for_admin(db, principal)
     user = await _active_user(db, user_id)
     directorships = select(TeamDirector.preset_id).where(TeamDirector.user_id == user_id)
     await _lock_teams_for_role_removal(db, user_id, AgentTeamPreset.id.in_(directorships))

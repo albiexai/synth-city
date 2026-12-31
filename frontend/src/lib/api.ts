@@ -174,6 +174,7 @@ const operatorErrorMessages: Record<string, string> = {
   actor_bound_to_other_users_team: 'The selected user must direct every team this Supervisor serves.',
   browser_actor_not_assignable: 'A browser Agent Mail actor cannot be assigned as a Supervisor.',
   external_actor_send_forbidden: 'This Agent Mail credential cannot send to that destination.',
+  maintainer_not_found: 'That maintainer could not be found.',
   installation_checks_unknown: 'The checks could not finish. Check again in a moment.',
   recovery_merge_scope_disabled: 'Enable this repository scope before using recovery merge.',
   recovery_merge_human_policy_supervisor: 'A team Director must perform this recovery merge.',
@@ -188,6 +189,8 @@ const userPolicyMessages: Record<string, string> = {
   bootstrap_user_fixed: 'The bootstrap admin cannot be demoted or removed.',
   last_team_director: 'Each team must have at least one Director.',
   supervisor_binding_changed: 'The Supervisor binding changed. Refresh and try again.',
+  maintainer_already_registered: 'This factory already has a maintainer. End it before you register another one.',
+  maintainer_ended: 'This maintainer has ended. Refresh and try again.',
 }
 
 export function apiErrorMessage(error: ApiError, fallback = 'An error occurred'): string {

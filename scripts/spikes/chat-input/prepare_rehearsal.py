@@ -92,6 +92,7 @@ RULES = (
     Rule("supervisor_report_grants"),
     # The actor stays, so that its owner can start a Supervisor again. No digest looks like this.
     Rule("mail_external_actors", {"token_hash": "'ended:' || id", "browser_session_id": "NULL"}),
+    Rule("factory_maintainers", _once("ended_at")),
     Rule("mail_agent_sessions", _once("closed_at") | {"wake_enabled": "0", "mailbox_status": "'offline'"}
          | _empty("capability_token_hash cwd tmux_target pane_id pid bound_pane_pid bound_pane_proc_start")),
     Rule("conversation_links", {"removed_at": ":now", "removed_reason": "'rehearsal'"}, "removed_at IS NULL"),
@@ -210,7 +211,7 @@ campaign_upgrade_backfill:20f74e55 campaign_upgrade_coverage:7fe4ca1f campaigns:
 conversation_confirmations:60a80505 conversation_images:314bbe1f conversation_link_codes:179d17fb conversation_links:0235af26
 conversation_messages:813620b2 conversation_parts:f682a7c9
 dependency_display_decisions:8673ad0f factory_audit_events:453e120d factory_context_keys:98964c0f
-factory_instance:f6a87c4e factory_result_cursors:fcd35727 factory_supervisor_binding:092f6f7b factory_users:e044a5b8
+factory_instance:f6a87c4e factory_maintainers:ad60bde4 factory_result_cursors:fcd35727 factory_supervisor_binding:092f6f7b factory_users:e044a5b8
 github_accepted_source_imports:7f8b5aa9 github_approval_requests:73926a74 github_attempt_scope_revisions:b9925e82
 github_backlog_coordination:ec202514 github_check_run_history:d6f590db github_check_run_history_coverage:7fe4ca1f
 github_commit_status_history:762572a3 github_delivery_policy_events:cce1c8d9 github_head_reviews:1d8fb3f5

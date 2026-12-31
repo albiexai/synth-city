@@ -1122,6 +1122,30 @@ class FactorySupervisorBinding(Base):
     bound_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
 
 
+class FactoryMaintainer(Base):
+    """Who maintains this factory (v4.8). Ended rows stay as history; at most one row has not ended."""
+
+    __tablename__ = "factory_maintainers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    display_name: Mapped[str] = mapped_column(String, nullable=False)
+    token_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
+    token_issued_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime)
+    ended_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id", ondelete="SET NULL"))
+
+
+# Every row of this index has the same value, so a second row that has not ended is refused.
+Index(
+    "uix_factory_maintainers_active", FactoryMaintainer.ended_at.is_(None), unique=True,
+    sqlite_where=FactoryMaintainer.ended_at.is_(None), postgresql_where=FactoryMaintainer.ended_at.is_(None),
+)
+
+
 class FactoryInstance(Base):
     """Persist the UUID used to recognize this factory across controller restarts."""
 

@@ -22,7 +22,7 @@ from app.api.v1.deps import _session_for_capability, require_current_mail_sessio
 from app.config import settings
 from app.models.base import Base
 from app.models.database import MailAgentSession
-from app.services import local_signin
+from app.services import factory_maintainer, local_signin
 from app.services.conversation import intake, links
 from app.services.external_agent_mail_service import ExternalAgentMailAuthError, external_agent_mail_service
 from app.services.github_signin import SigninError
@@ -54,6 +54,7 @@ ALIVE = {
     "user_sessions": {"revoked_at": (None, SET)}, "signin_attempts": {"consumed_at": (None, GONE)},
     "supervisor_report_grants": {"digest": (HASH, GONE)},
     "mail_external_actors": {"token_hash": (HASH, "ended:1"), "revoked_at": (None, None)},
+    "factory_maintainers": {"ended_at": (None, SET), "token_sha256": (HASH, HASH)},
     "mail_agent_sessions": {"closed_at": (None, SET), "capability_token_hash": (HASH, None),
                             "mailbox_status": ("connected", "offline"), "wake_enabled": (1, 0)},
     "conversation_links": {"removed_at": (None, SET)},
@@ -285,6 +286,11 @@ async def actor(db):
         return await external_agent_mail_service.authenticate_actor(db, SECRET, local=True)
 
 
+async def maintainer(db):
+    with suppress(factory_maintainer.UserPolicyError):
+        return await factory_maintainer.authenticate_maintainer(db, SECRET)
+
+
 async def agent(db):
     row = await db.get(MailAgentSession, 1)
     if row.closed_at is not None:
@@ -303,7 +309,7 @@ async def link_code(db):
 
 CREDENTIALS = {
     "session": lambda db: resolve_session_identity(db, SECRET, NOW),
-    "sign-in-code": code, "outside-actor": actor, "agent": agent, "link-code": link_code,
+    "sign-in-code": code, "outside-actor": actor, "maintainer": maintainer, "agent": agent, "link-code": link_code,
     "supervisor-report": lambda db: db.scalar(report_authority("r", HASH, 1)),
     "lease": lambda db: github_workspace_service.get_leased_workspace(db, 1),
     "chat": lambda db: intake._link_of_sender(db, SimpleNamespace(
