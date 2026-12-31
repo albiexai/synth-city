@@ -64,7 +64,12 @@ A small card at the left edge is a blocker that is not in the chain. It reads **
 
 The strip above the graph names the longest chain of issues that remain. The thick line shows it in the graph. It counts issues, not time. It does not count delivered issues or outside blockers.
 
-When issues are not placed, the strip says that the chain can be longer, or that it is not known. Links that are not read do not change this sentence. Look for **Links not read** and **Blocked by an issue that cannot be read** under **Problems**. The real chain can then be longer.
+The strip says that the chain can be longer, or that it is not known, in two cases:
+
+- some issues are not placed;
+- the links of an issue that is not done are not read, or one of its blockers cannot be read. **Problems** names the issue.
+
+The terminal client then writes "At least" before the count. It also does this when only a done issue has such a problem, or the reading of the backlog is not complete.
 
 ### Problems and issues that are not placed
 

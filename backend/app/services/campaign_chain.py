@@ -237,6 +237,9 @@ def build_chain(issues: Sequence[ChainIssue], lanes: Sequence[str]) -> Chain:
 
     count, path = _longest(order, after, campaign)
     steps = set(zip(path, path[1:]))
+    # An unknown link of a remaining issue can hide a longer chain (#3700). A done issue does not count here.
+    remaining = {key[1] for key, issue in campaign.items() if not issue.done}
+    longer = len(columns) < len(campaign) or not remaining.isdisjoint(unread + incomplete)
     return Chain(
         lanes=tuple(names),
         stations=tuple(sorted(stations, key=lambda item: (item.column, names.index(item.lane), item.row))),
@@ -248,4 +251,4 @@ def build_chain(issues: Sequence[ChainIssue], lanes: Sequence[str]) -> Chain:
                     tuple(number for _, _, number in found))
             for _, found in sorted(held.items())),
         problems=tuple(problems),
-        longest=Longest(tuple(number for _, number in path), -count, len(columns) < len(campaign)))
+        longest=Longest(tuple(number for _, number in path), -count, longer))
