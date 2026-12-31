@@ -110,8 +110,8 @@ async def receive(process):
 async def factory(name, folder):
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-B", "-m", "tests.users.test_maintainer_trial", name, str(folder),
-        cwd=ROOT / "backend", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        env={"HOME": str(folder), "PATH": os.defpath, "LANG": "C.UTF-8"})
+        cwd=folder, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        env={"HOME": str(folder), "PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONPATH": str(ROOT / "backend")})
     try:
         port = int(await receive(process))
         yield SimpleNamespace(name=name, url=f"http://127.0.0.1:{port}", token_file=folder / f"{name}.token", process=process)
