@@ -70,6 +70,9 @@ export function SupervisorPage() {
   const ownerNames = useMemo(() => new Map((users.data ?? []).map((user) => [user.id, user.display_name || user.github_login])), [users.data])
   // Undefined while unknown: not yet read, or not an answer of this read.
   const boundRows = bound.data?.teams
+  // A failed read proves nothing, also when an older answer is still here.
+  const unread = bound.error ? 'The factory could not read which teams have a Supervisor, so you cannot launch now.'
+    : boundRows ? null : 'Reading which teams have a Supervisor…'
   const takenBy = new Map((boundRows ?? []).filter((row) => row.taken).map((row) => [row.preset_id, row.supervisor_name]))
   const directed = (presets.data?.presets ?? []).filter((team) => permissions.canAct('team_director', team.id))
     .map(({ id, name }) => ({ id, name, takenBy: takenBy.get(id) }))
@@ -151,8 +154,8 @@ export function SupervisorPage() {
   }
   const ownerOf = (row: SupervisorSession) => ownerNames.get(row.owner_user_id) ?? 'its owner'
   const nameOf = (row: SupervisorSession) => `${teamNames.get(row.preset_id) ?? 'Team'} Supervisor`
-  // "Yet" only when the read says that no team has a Supervisor: a failed read proves nothing.
-  const none = boundRows?.length === 0 ? 'You have no Supervisor yet' : 'You have no managed Supervisor'
+  // "Yet" only when the read says that no team has a Supervisor.
+  const none = !unread && boundRows?.length === 0 ? 'You have no Supervisor yet' : 'You have no managed Supervisor'
   return (
     <section className="space-y-4">
       <header className="space-y-1">
@@ -242,7 +245,7 @@ export function SupervisorPage() {
           waiting={watchedDetail.data?.id === watched.id && watchedDetail.data.waiting_input != null} />
       </>}
       {isAdmin && <UnownedSupervisors users={users.data ?? []} onAssigned={refresh} />}
-      {dialog && <LaunchDialog initial={dialog.initial} teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(null)} />}
+      {dialog && <LaunchDialog initial={dialog.initial} teams={directed} unread={unread} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(null)} />}
       {stopping && <AlertDialog open>
         <AlertDialogContent>
           <AlertDialogHeader>

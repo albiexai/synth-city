@@ -639,13 +639,57 @@ it.each([
   expect(section.textContent!.includes(OUTSIDE)).toBe(outside)
 })
 
-it('does not say that you have no Supervisor yet when the teams read fails', async () => {
-  serve({ rows: [] }, (call) => call.path === 'supervisor-sessions/teams' ? json({ detail: 'later' }, 500) : undefined)
-  show()
+it('offers no team while the teams read fails, also with an older answer, and recovers in the open dialog', async () => {
+  let failing = true
+  serve({ rows: [], teams: [bound(7, 'Night watch', { taken: true })] },
+    (call) => failing && call.path === 'supervisor-sessions/teams' ? json({ detail: 'later' }, 500) : undefined)
+  const actor = show()
+  const readAgain = () => act(() => { document.dispatchEvent(new Event('visibilitychange')) })
 
   expect(await screen.findByRole('heading', { name: 'You have no managed Supervisor' })).toBeInTheDocument()
-  expect(screen.getByRole('alert')).toBeInTheDocument()
-  expect(screen.queryByRole('region', { name: 'External and default Supervisors' })).toBeNull()
+  await actor.click(screen.getByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog')
+  expect(dialog).toHaveTextContent('could not read which teams have a Supervisor')
+  expect(within(dialog).queryByLabelText('Team')).toBeNull()
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+
+  failing = false
+  readAgain()
+  await waitFor(() => expect(within(dialog).getByLabelText('Team')).toHaveValue('11'))
+  failing = true
+  readAgain()
+  await waitFor(() => expect(within(dialog).queryByLabelText('Team')).toBeNull())
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+})
+
+it('never moves a choice to another team or repository, and asks for a new one', async () => {
+  const world = { rows: [] as SupervisorSession[], teams: [] as TeamSupervisor[] }
+  const calls = serve(world, (call) => call.method === 'POST' ? json(session()) : undefined)
+  const actor = show()
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
+  await actor.selectOptions(within(dialog).getByLabelText('Repository'), '22')
+
+  world.teams = [bound(7, 'Night watch', { taken: true })]
+  act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+  await waitFor(() => expect(within(dialog).getByLabelText('Team')).toHaveValue(''))
+  expect(within(dialog).getByLabelText('Repository')).toHaveValue('')
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+
+  await actor.selectOptions(within(dialog).getByLabelText('Team'), '11')
+  await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('31'))
+  await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(writes(calls)[0]?.body).toMatchObject({ preset_id: 11, scope_id: 31 }))
+})
+
+it('asks for a repository when the recorded one is gone', async () => {
+  serve({ rows: [] })
+  render(<LaunchDialog teams={TEAMS} initial={{ preset_id: 7, scope_id: 99, provider: 'claude-code', model: null }}
+    loading={false} busy={false} onSubmit={async () => null} onClose={() => {}} />)
+
+  expect(await screen.findByRole('option', { name: 'Choose a repository' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Launch' })).toBeDisabled()
 })
 
 it('shows a team with another Supervisor as taken and starts on a free one', async () => {
@@ -738,7 +782,7 @@ it('lets you launch when the dialog opens before the only team has arrived', asy
   expect(writes(calls)[0].body).toEqual({ preset_id: 7, scope_id: 21, provider: 'claude-code', model: null, permission_mode: 'unattended' })
 })
 
-it.each([false, true])('moves to the first listed team when the chosen one leaves the list (prefilled: %s)', async (prefilled) => {
+it.each([false, true])('asks for a new team when the chosen one leaves the list (prefilled: %s)', async (prefilled) => {
   serve({ rows: [] })
   const onSubmit = vi.fn(async () => null)
   const props = { loading: false, busy: false, onSubmit, onClose: () => undefined,
@@ -754,7 +798,9 @@ it.each([false, true])('moves to the first listed team when the chosen one leave
 
   rerender(<LaunchDialog teams={[TEAMS[0]]} {...props} />)
 
-  expect(within(dialog).getByLabelText('Team')).toHaveValue('7')
+  expect(within(dialog).getByLabelText('Team')).toHaveValue('')
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+  await actor.selectOptions(within(dialog).getByLabelText('Team'), 'Core team')
   await waitFor(() => expect(within(dialog).getByLabelText('Repository')).toHaveValue('21'))
   await screen.findByRole('radiogroup')
   await actor.click(within(dialog).getByRole('button', { name: 'Launch' }))
