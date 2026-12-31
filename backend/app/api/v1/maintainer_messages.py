@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.external_agent_mail import external_actor
+from app.api.v1.read_authority import read_identity
 from app.database import get_db
 from app.models.database import MailExternalActor
 from app.models.factory_schemas import Timestamp
@@ -15,6 +16,7 @@ from app.services import maintainer_messages as messages
 from app.services.conversation.limits import IDEMPOTENCY_KEY_PATTERN
 from app.services.factory_maintainer import authenticate_maintainer
 from app.services.maintainer_caller import MAINTAINER_TOKEN_HEADER
+from app.services.principal import Principal
 from app.services.supervisor_caller import OTHER_CREDENTIALS
 from app.services.team_directors_service import UserPolicyError
 
@@ -83,6 +85,18 @@ class UnreadMessages(BaseModel):
     messages: list[MessageRead]
 
 
+class HistoryMessage(MessageRead):
+    maintainer_name: str
+    direction: messages.Direction
+    read_at: Timestamp | None
+    urgent: bool
+
+
+class HistoryPage(BaseModel):
+    messages: list[HistoryMessage]
+    next_before: int | None
+
+
 async def _answer(db: AsyncSession, work: Awaitable[T]) -> T:
     try:
         result = await work
@@ -95,6 +109,17 @@ async def _answer(db: AsyncSession, work: Awaitable[T]) -> T:
         raise HTTPException(refused.status, detail=refused.code, headers=headers) from None
     await db.commit()
     return result
+
+
+@router.get("/agent-mail/maintainer-messages", response_model=HistoryPage)
+async def read_history_as_human(
+    request: Request, db: Database, before: Annotated[int | None, Query(ge=1, le=2**31 - 1)] = None,
+):
+    identity = read_identity(request)
+    if not isinstance(identity, Principal) or identity.credential != "session":
+        raise HTTPException(403, detail="signin_required")
+    director_id = None if identity.role == "admin" else identity.user_id
+    return await _answer(db, messages.read_history(db, director_id, before))
 
 
 @router.get(MAINTAINER, response_model=UnreadMessages)
