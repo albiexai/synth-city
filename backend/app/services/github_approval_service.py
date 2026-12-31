@@ -1118,7 +1118,7 @@ class GithubApprovalService:
         decided in a healthy context, so a part that did not fit was not temporary.
         """
         now = datetime.utcnow()
-        if not await end_times.all_stored():
+        if not await end_times.all_stored(host_credit=True):
             return
         row, newer = GithubAttemptScopeRevision, aliased(GithubAttemptScopeRevision)
         found = (await db.execute(select(GithubWorkItem.id, row.id, row.approval_request_id).join(row, and_(
@@ -2176,6 +2176,10 @@ class GithubApprovalService:
         *,
         cooldown: timedelta,
     ) -> bool:
+        from app.services.github_dispatch_service import github_dispatch_service
+
+        if github_dispatch_service._host_wait_reason():
+            return False
         if revision.recovery_checkpoint_stage not in (None, "ack_open"):
             return False
         now = datetime.utcnow()
@@ -2200,7 +2204,7 @@ class GithubApprovalService:
         )
         await db.commit()
         await db.refresh(revision)
-        if claim.rowcount != 1:
+        if claim.rowcount != 1 or github_dispatch_service._host_wait_reason():
             return False
         await agent_mail_service.auto_nudge_members(
             db,
@@ -2274,7 +2278,7 @@ class GithubApprovalService:
     ) -> str:
         from app.services.host_time_away import time_away
 
-        if not await end_times.all_stored():
+        if not await end_times.all_stored(host_credit=True):
             return "wait_after_outage"
         await db.refresh(item)
         await db.refresh(request)
@@ -2326,6 +2330,10 @@ class GithubApprovalService:
             raise
         if request.status == "rejected":
             return "rejection_delivered"
+        from app.services.github_dispatch_service import github_dispatch_service
+
+        if github_dispatch_service._host_wait_reason():
+            return "wait_host_hold"
         # The decision Mail above can have waited through a gap of its own.
         if preset_id is not None and time_away.timers_wait(preset_id):
             return "wait_after_outage"
@@ -2351,6 +2359,8 @@ class GithubApprovalService:
         await db.refresh(revision)
         if revision.acknowledged_at is not None or revision.status != "approved":
             return "acknowledged"
+        if github_dispatch_service._host_wait_reason():
+            return "wait_host_hold"
         if delivered:
             return "nudge_owner_ack"
         if await self.nudge_approved_continuation_owner(
@@ -2397,6 +2407,10 @@ class GithubApprovalService:
                 raise GithubApprovalError("continuation_delivery_link_mismatch")
             return revision, False
 
+        from app.services.github_dispatch_service import github_dispatch_service
+
+        if github_dispatch_service._host_wait_reason():
+            return revision, False
         now = datetime.utcnow()
         message = await agent_mail_service.send_direct_message(
             db,
@@ -2446,7 +2460,7 @@ class GithubApprovalService:
         await db.refresh(revision)
         if link_result.rowcount != 1 and revision.delivery_message_id != message.id:
             raise GithubApprovalError("continuation_delivery_link_mismatch")
-        if link_result.rowcount == 1:
+        if link_result.rowcount == 1 and not github_dispatch_service._host_wait_reason():
             await agent_mail_service.auto_nudge_members(
                 db,
                 {revision.owner_member_id},

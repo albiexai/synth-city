@@ -500,3 +500,60 @@ async def test_host_hold_with_operator_hold_keeps_reservation(team, start, host_
     assert (found.briefs, found.launches, row.dispatch_status, row.first_brief_at) == ([], 0, "pending", None)
     assert row.owner_slot_id == team.ids.builder and row.dispatch_nonce
     assert (await lease(team)).leased_item_id == row.id
+
+
+@pytest.mark.parametrize("source,phase", [("manual", "selection"), ("automatic", "selection"),
+    ("deferred", "selection"), ("resume", "selection"), ("manual", "github"),
+    ("manual", "brief"), ("manual", "staged-mail")])
+async def test_retry_waits_for_host_hold(team, start, host_watch, monkeypatch, source, phase):
+    team.github.listed = {1: []}
+    if phase == "selection":
+        host_watch.read(disk(**CRITICAL))
+    if source == "resume":
+        await team.reserve(1)
+        item_id = (await team.seen())[1].id
+        await team.change(GithubWorkItem, item_id, dispatch_status="escalated",
+                          escalation_reason="prepared_owner_unavailable", first_brief_at=JANUARY)
+    else:
+        item_id = await team.add(1, dispatch_status="escalated", escalation_reason="plan_blocked",
+                                 first_brief_at=JANUARY, retry_requested_at=JANUARY if source == "deferred" else None)
+    async with team.store() as db:
+        item = await db.get(GithubWorkItem, item_id)
+        scope = await db.get(TeamGithubScope, item.scope_id)
+        if source == "resume":
+            slots = (await db.scalars(select(AgentTeamSlot))).all()
+            await github_dispatch_service.resume_prepared_attempt(db, item, scope, slots, reassign_to_slot_id=None)
+        elif source == "deferred":
+            assert await github_dispatch_service.promote_deferred_retries(db, scope) == 1
+        else:
+            await github_dispatch_service.reset_for_retry(db, item, automatic=source == "automatic")
+        await db.commit()
+
+    async def hold(*_args, **_kwargs):
+        host_watch.read(disk(**CRITICAL))
+
+    if phase == "github":
+        team.github.during[f"{ISSUES}/1"] = hold
+    elif phase == "staged-mail":
+        send = agent_mail_service.send_message
+
+        async def staged(db, request, **kwargs):
+            message = await send(db, request, **kwargs)
+            if request.subject == "Autonomous dispatch: issue #1" and not host_watch.holds().held:
+                await hold()
+            return message
+
+        monkeypatch.setattr(agent_mail_service, "send_message", staged)
+    found = await start(hold if phase == "brief" else None)
+    row = found.rows[1]
+    assert (row.dispatch_status, row.pending_reason, row.first_brief_at, found.briefs, found.launches) == (
+        "pending", "queued_low_disk", JANUARY, [], 0)
+    if phase == "github":
+        team.github.during.pop(f"{ISSUES}/1", None)
+    elif phase == "staged-mail":
+        monkeypatch.setattr(agent_mail_service, "send_message", send)
+    for _ in range(6):
+        host_watch.read(disk())
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+    assert (await start()).briefs == [1]

@@ -596,6 +596,8 @@ class GithubDispatchService:
                 or not request.decision_message_id or end_times.ended(revision.expires_at, datetime.utcnow())
                 or item.active_scope_revision != revision.previous_scope_revision):
             raise ValueError("continuation_not_approved")
+        if reason := self._host_wait_reason():
+            raise ValueError(reason)
         delivery = await db.get(MailMessage, revision.delivery_message_id)
         if not delivery or not github_approval_service.matches_linked_continuation_delivery_message(
                 request, revision, delivery, delivery_key=f"github-scope:{revision.id}:delivery"):
@@ -687,6 +689,9 @@ class GithubDispatchService:
         if end_times.ended(revision.expires_at, datetime.utcnow()):
             await db.rollback()
             raise ValueError("continuation_request_expired")
+        if reason := self._host_wait_reason():
+            await db.rollback()
+            raise ValueError(reason)
         await db.commit()
         await db.refresh(item)
         await db.refresh(revision)
@@ -808,6 +813,8 @@ class GithubDispatchService:
             raise ValueError("continuation_escalation_changed")
         if item.pr_number is None:
             raise ValueError("continuation_pr_required")
+        if reason := self._host_wait_reason():
+            raise ValueError(reason)
 
         await db.refresh(scope, attribute_names=["continuation_enabled", "continuation_allowed_reasons"])
         if item.escalation_reason not in continuation_reasons(scope):
@@ -961,6 +968,9 @@ class GithubDispatchService:
                 operation_id=operation_id,
                 correlation_id=operation_id,
             )
+        if reason := self._host_wait_reason():
+            await db.rollback()
+            raise ValueError(reason)
         await db.commit()
         await db.refresh(item)
         await db.refresh(revision)
@@ -1565,16 +1575,18 @@ class GithubDispatchService:
             ).scalar_one()
         )
 
-    def _host_wait_reason(self, *, new_start: bool = True) -> str | None:
-        if new_start:
-            holds = host_levels.holds()
-            if holds.restoring or holds.held:
-                return "queued_low_disk"
+    def _host_wait_reason(self, *, observe: bool = True) -> str | None:
+        holds = host_levels.holds()
         available = self._available_memory_mb()
         policy = host_settings.current()
-        if policy.hold_memory and available is not None and available < policy.memory_min_mb:
-            return "queued_low_memory"
-        return None
+        reason = None
+        if holds.restoring or holds.held:
+            reason = "queued_low_disk"
+        elif policy.hold_memory and available is not None and available < policy.memory_min_mb:
+            reason = "queued_low_memory"
+        if observe:
+            end_times.observe_host_hold(reason is not None)
+        return reason
 
     async def _refuse_host_start(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,
@@ -1586,6 +1598,22 @@ class GithubDispatchService:
         if hold_code():  # retain the existing operator hold semantics
             if reservation.own_claim:
                 await self._refuse_brief(db, scope, item, reservation.identity, None)
+            return
+        if item.first_brief_at is not None:
+            # An earlier attempt may have left work here. Fence the exact new brief against another controller.
+            preset_id = scope.preset_id
+            await db.commit()
+            await _lock_dispatch_team(db, preset_id)
+            if await self._assignment_stored(db, item, reservation.identity):
+                await db.commit()
+                return
+            if reason == "queued_low_disk":
+                await self._update_current_item(db, item, reservation.identity, locked=True, dispatch_status="pending",
+                    pending_reason="queued_low_disk", status_note=RESTORING_HOST_HOLDS_NOTE if host_levels.holds().restoring else None)
+            elif reason == "queued_low_memory":
+                await self._update_current_item(db, item, reservation.identity, locked=True, dispatch_status="pending",
+                    pending_reason="queued_low_memory", status_note=None)
+            await db.commit()
             return
         if reason == "queued_low_disk":
             await release_unstarted(db, scope, reservation, then=dict(
@@ -1850,15 +1878,11 @@ class GithubDispatchService:
             if item.status_note == OTHER_FACTORY_NOTE:
                 await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
                 await db.commit()
-            host_reason = self._host_wait_reason(new_start=item.first_brief_at is None)
-            if host_reason is not None:
-                if item.first_brief_at is not None:  # retain the existing early memory gate for retries
-                    await self._update_current_item(db, item, pending_identity, pending_reason="queued_low_memory")
-                    await db.commit()
-                else:
-                    waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
-                    await self._store_refusal(db, waiting, self._refuse_host_start(
-                        db, scope, item, replace(waiting.reservation, identity=pending_identity), host_reason))
+            host_reason = self._host_wait_reason()
+            if host_reason is not None and not await self._assignment_stored(db, item, pending_identity):
+                waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
+                await self._store_refusal(db, waiting, self._refuse_host_start(
+                    db, scope, item, replace(waiting.reservation, identity=pending_identity), host_reason))
                 continue
             if item.status_note == RESTORING_HOST_HOLDS_NOTE:
                 await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
@@ -1950,7 +1974,8 @@ class GithubDispatchService:
             if check.outcome != "start":
                 await self._store_refusal(db, waiting, self._refuse_start(db, scope, item, waiting, check))
                 continue
-            if not waiting.started and (host_reason := self._host_wait_reason()) is not None:
+            if ((host_reason := self._host_wait_reason()) is not None
+                    and not await self._assignment_stored(db, item, waiting.reservation.identity)):
                 await self._store_refusal(db, waiting, self._refuse_host_start(
                     db, scope, item, waiting.reservation, host_reason))
                 continue
@@ -2766,8 +2791,7 @@ class GithubDispatchService:
             if start is not None and not await self._confirm_start(db, item, identity, start):
                 await db.commit()
                 return
-            first_start = start is not None and item.first_brief_at is None
-            if first_start and (host_reason := self._host_wait_reason()) is not None:
+            if start is not None and (host_reason := self._host_wait_reason()) is not None:
                 raise StartRefused(host_reason=host_reason)
             # This commits the member row, or keeps the lock of the decision, and then takes the item's writer lock. It
             # must come before the Mail: SQLite commits a savepoint that opened its transaction, so the Mail alone
@@ -2798,7 +2822,7 @@ class GithubDispatchService:
             )
             item.brief_message_id = message.id
             # The Mail and first-start marker are still uncommitted. A late hold rolls both back.
-            if first_start and (host_reason := self._host_wait_reason()) is not None:
+            if start is not None and (host_reason := self._host_wait_reason()) is not None:
                 raise StartRefused(host_reason=host_reason)
             sent = True
             await db.commit()
@@ -3120,7 +3144,7 @@ class GithubDispatchService:
     async def _advance_queued_handoffs(
         self, db: AsyncSession, scope: TeamGithubScope, *, require_autonomy: bool,
     ) -> None:
-        if not await end_times.all_stored():
+        if self._host_wait_reason() or not await end_times.all_stored(host_credit=True):
             return
         item_ids = (await db.scalars(
             select(GithubWorkItem.id)
@@ -3142,7 +3166,7 @@ class GithubDispatchService:
                 await db.commit()
                 continue
             now = datetime.utcnow()
-            if end_times.gap_waits():  # it began after the check above
+            if self._host_wait_reason() or end_times.open_after(now) < now:  # a wait began after the check above
                 await db.commit()
                 return
             target_id = item.handoff_target_slot_id
@@ -3165,6 +3189,9 @@ class GithubDispatchService:
                                                include_queued_handoffs=False)):
                 await db.commit()
                 continue
+            if self._host_wait_reason():
+                await db.commit()
+                return
             promoted = await db.execute(
                 update(GithubWorkItem)
                 .where(
@@ -3189,6 +3216,9 @@ class GithubDispatchService:
                 db, item, actor=audit.derive_actor(actor_kind="scheduler", scheduler="github_dispatch_scheduler"),
                 source="github_dispatch_service._advance_queued_handoffs",
             )
+            if self._host_wait_reason():
+                await recover_session(db, StartRefused(), discard=True)
+                return
             await db.commit()
             await self._notify_handoff(db, item_id, target, notice_fields)
 
@@ -3277,7 +3307,7 @@ class GithubDispatchService:
                 "Handoff target must be an eligible build slot in the same team",
             )
         _require_handoff_tier(target.capability_tier, item.issue_difficulty)
-        busy = await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id)
+        busy = await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id) or bool(self._host_wait_reason())
         now = datetime.utcnow()
         if (busy and item.handoff_state == "queued" and item.handoff_target_slot_id == target_slot_id
                 and item.handoff_expires_at is not None and not end_times.ended(item.handoff_expires_at, now)):
@@ -3287,8 +3317,9 @@ class GithubDispatchService:
         notice_fields = await self._stage_handoff(
             db, item, target_slot_id, busy, now, actor=actor, source="github_dispatch_service.initiate_handoff",
         )
+        pending = item.handoff_state == "pending"
         await db.commit()
-        if not busy:
+        if pending:
             await self._notify_handoff(db, item_id, target, notice_fields)
 
     async def stage_plan_reroute(self, db, item, scope, target_slot_id, *, actor, request_id):
@@ -3307,24 +3338,37 @@ class GithubDispatchService:
         workspace = await github_workspace_service.get_leased_workspace(db, item.id)
         if workspace is None or workspace.scope_id != scope.id or workspace.lease_token is None:
             raise GithubApprovalError("lease_not_current")
-        busy = await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id)
+        busy = await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id) or bool(self._host_wait_reason())
         item.approval_round_count += 1
         item.last_nudge_at = None
         notice = await self._stage_handoff(
             db, item, target_slot_id, busy, datetime.utcnow(), actor=actor,
             source="github_dispatch_service.stage_plan_reroute", request_id=request_id,
         )
-        return (target, notice) if not busy else None
+        return (target, notice) if item.handoff_state == "pending" else None
 
     async def _stage_handoff(self, db, item, target_slot_id, busy, now, *, actor, source, request_id=None):
         if item.escalation_reason == "review_rounds_exhausted":
             raise GithubApprovalError("review_rounds_exhausted")
-        item.handoff_state = "queued" if busy else "pending"
-        item.handoff_target_slot_id = target_slot_id
-        item.handoff_expires_at = now + HANDOFF_QUEUE_TTL if busy else None
-        item.updated_at = now
-        if actor is not None:
-            return await self._record_handoff_reassignment(db, item, actor=actor, source=source, request_id=request_id)
+        async def stage(queued):
+            item.handoff_state = "queued" if queued else "pending"
+            item.handoff_target_slot_id = target_slot_id
+            item.handoff_expires_at = now + HANDOFF_QUEUE_TTL if queued else None
+            item.updated_at = now
+            if actor is not None:
+                return await self._record_handoff_reassignment(db, item, actor=actor, source=source, request_id=request_id)
+
+        busy = busy or bool(self._host_wait_reason())
+        if busy or actor is None:
+            return await stage(busy)
+        # The audit awaits. If a hold arrives there, discard the uncommitted invitation and stage the queue instead.
+        async with db.begin_nested() as trial:
+            notice = await stage(False)
+            if not self._host_wait_reason():
+                return notice
+            await trial.rollback()
+        await db.refresh(item)
+        return await stage(True)
 
     @staticmethod
     async def _record_handoff_reassignment(
@@ -3475,6 +3519,8 @@ class GithubDispatchService:
             _require_handoff_tier(target.capability_tier, item.issue_difficulty)
             if await self.slot_is_busy(db, accepting_slot_id, exclude_item_id=item.id, include_queued_handoffs=False):
                 raise ResumeAttemptError("handoff_target_busy", "The handoff target has other work")
+            if reason := self._host_wait_reason():
+                raise ResumeAttemptError(reason, "The host holds new work")
             active_revision = None
             if item.active_scope_revision > 0:
                 active_revision = (
@@ -3735,6 +3781,9 @@ class GithubDispatchService:
             effects = {"push_access": "not_attempted",
                        "worktree_identity": "not_attempted",
                        "restoration": "not_needed"}
+            if reason := self._host_wait_reason():
+                await db.rollback()
+                raise ResumeAttemptError(reason, "The host holds new work")
             try:
                 await github_workspace_service.revoke_push_token(
                     scope,
@@ -3752,6 +3801,8 @@ class GithubDispatchService:
                         slot_id=target.id,
                     )
                     effects["worktree_identity"] = "applied"
+                if reason := self._host_wait_reason():
+                    raise ResumeAttemptError(reason, "The host holds new work")
                 await db.commit()
             except BaseException as exc:
                 await db.rollback()

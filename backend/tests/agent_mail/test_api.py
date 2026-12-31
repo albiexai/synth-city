@@ -74,6 +74,7 @@ async def client(db, monkeypatch):
 @pytest.fixture(autouse=True)
 def live_slot_session_bindings(monkeypatch):
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: True)
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 999_999)
 
 
 async def _member(db, repo_id, name):
@@ -829,9 +830,12 @@ def _continuation_request_body(item):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["codex-cli", "pi-cli"])
+@pytest.mark.parametrize("host_held", [False, True])
 async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
-    client, db, monkeypatch, provider
+    client, db, monkeypatch, provider, host_held
 ):
+    blocked = host_held
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: "queued_low_disk" if blocked else None)
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(
         db, provider
     )
@@ -915,8 +919,15 @@ async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
     assert item.dispatch_status == "escalated"
     assert item.escalation_reason == "retry_count_exhausted"
     assert approval.decision_message_id == decided.json()["id"]
-    assert revision.delivery_message_id is not None
-    assert revision.delivered_at is not None
+    if host_held:
+        assert revision.delivery_message_id is None and revision.delivered_at is None
+        repair = dict(leader_nudge_cooldown=timedelta(0), owner_ack_nudge_cooldown=timedelta(0))
+        assert await github_approval_service.repair_continuation_transport(db, item, approval, revision, **repair) == "wait_host_hold"
+        assert revision.delivery_message_id is None
+        blocked = False
+        await github_approval_service.repair_continuation_transport(db, item, approval, revision, **repair)
+        await db.refresh(revision)
+    assert revision.delivery_message_id is not None and revision.delivered_at is not None
     decisions = (
         await db.execute(
             select(MailMessage).where(
@@ -957,6 +968,39 @@ async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
         json={"dispatch_nonce": item.dispatch_nonce, "lease_token": "lease-secret"},
     )
     assert cross_ack.status_code == 403
+    if host_held:
+        from app.services import factory_audit_service as audit
+
+        async def ack():
+            return await client.post(
+                f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/{revision.revision}/ack",
+                headers={"X-Synth-City-Session-Token": tokens[1]},
+                json={"dispatch_nonce": item.dispatch_nonce, "lease_token": "lease-secret"})
+
+        blocked = True
+        assert not await github_approval_service.nudge_approved_continuation_owner(db, revision, cooldown=timedelta(0))
+        refused = await ack()
+        assert refused.status_code == 409 and refused.json()["detail"] == "queued_low_disk"
+        await db.refresh(revision)
+        assert revision.status == "approved" and revision.acknowledged_at is None
+        blocked = False
+        record = audit.record_event
+
+        async def hold_during_ack(*args, **kwargs):
+            nonlocal blocked
+            result = await record(*args, **kwargs)
+            if kwargs.get("event_kind") == "continuation_ack":
+                blocked = True
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(audit, "record_event", hold_during_ack)
+            refused = await ack()
+            assert refused.status_code == 409 and refused.json()["detail"] == "queued_low_disk"
+        await db.refresh(revision)
+        await db.refresh(item)
+        assert revision.status == "approved" and revision.acknowledged_at is None and item.dispatch_status == "escalated"
+        blocked = False
     activated = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/"
         f"{revision.revision}/ack",
@@ -966,6 +1010,7 @@ async def test_continuation_request_and_explicit_leader_decision_are_idempotent(
             "lease_token": "lease-secret",
         },
     )
+    blocked = host_held  # an exact active replay is already started
     activation_replay = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/"
         f"{revision.revision}/ack",
