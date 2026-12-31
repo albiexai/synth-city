@@ -543,3 +543,27 @@ async def test_the_reader_gives_its_first_round_to_the_levels(monitoring_db):  #
             async with session() as db:  # and the reading is stored, beside the reader
                 while not list(await db.scalars(select(HostReading))):
                     await asyncio.sleep(0.01)
+
+
+async def test_configured_limits_and_holds(watch, monkeypatch):
+    from app.services import host_settings
+
+    monkeypatch.setattr(host_settings, "_overrides", {"free_critical_gib": 10, "hold_free_space": False})
+    watch.read(disk(free=8 * GIB, files=1))
+    assert state(watch) == {"free_space": "critical", "free_files": "critical"}
+    assert watch.holds().held == {("8:1", "free_files")}
+    monkeypatch.setattr(host_settings, "_overrides", {"free_critical_gib": 10})
+    assert watch.holds().held == {("8:1", "free_files"), ("8:1", "free_space")}
+
+
+async def test_configured_hold_persists_only_enabled(monitoring_db, monkeypatch):
+    from app.services import host_settings
+
+    _, session, _ = monitoring_db
+    levels = recorded_levels(session, [])
+    monkeypatch.setattr(host_settings, "_overrides", {"hold_free_space": False})
+    levels.observe((disk(**CRITICAL, files=1),))
+    await levels.store()
+    async with session() as db:
+        assert {hold.reason for hold in await db.scalars(select(HostHold))} == {"free_files"}
+        assert {level.reason for level in await db.scalars(select(HostLevel))} == {"free_files", "free_space"}

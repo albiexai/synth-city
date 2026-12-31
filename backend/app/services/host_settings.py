@@ -1,0 +1,102 @@
+"""Factory-local host configuration. Published in memory only after a committed change."""
+import asyncio
+import sys
+from contextlib import suppress
+from datetime import datetime, timezone
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import HostPolicy, Settings, settings
+from app.models.database import HostPolicyOverride
+from app.services import factory_audit_service as audit
+from app.services.instance_identity import read_factory_instance_id
+
+_overrides: dict = {}
+_lock = asyncio.Lock()
+_probe: asyncio.subprocess.Process | None = None
+
+
+class InvalidPolicy(ValueError):
+    pass
+
+
+def current(config: Settings | None = None) -> HostPolicy:
+    config = config or settings
+    policy = config.host_monitoring.model_copy(update=_overrides)
+    if policy.memory_min_mb is None:
+        policy = policy.model_copy(update={"memory_min_mb": config.github_min_available_memory_mb})
+    return policy
+
+
+async def load(db: AsyncSession) -> None:
+    global _overrides
+    row = await db.get(HostPolicyOverride, await read_factory_instance_id(db))
+    values = row.values if row else {}
+    HostPolicy.model_validate(settings.host_monitoring.model_dump() | values)
+    _overrides = values.copy()
+
+
+async def _check_folders(paths: list[str]) -> None:
+    # A bad disk must not occupy the API's threads or accumulate stuck probes.
+    global _probe
+    if not paths:
+        return
+    if _probe is not None and _probe.returncode is None:
+        raise InvalidPolicy("cannot be read")
+    script = ("import os, sys; from pathlib import Path; "
+              "sys.exit(not all(all(not part.is_symlink() for part in (*reversed(p.parents), p)) and p.is_dir() "
+              "and os.access(p, os.R_OK | os.X_OK) for p in map(Path, sys.argv[1:])))")
+    try:
+        _probe = await asyncio.create_subprocess_exec(sys.executable, "-I", "-c", script, *paths,
+                                                       stdout=asyncio.subprocess.DEVNULL,
+                                                       stderr=asyncio.subprocess.DEVNULL)
+        async with asyncio.timeout(5):
+            if await _probe.wait():
+                raise InvalidPolicy("cannot be read")
+    except (OSError, TimeoutError) as error:
+        raise InvalidPolicy("cannot be read") from error
+    finally:
+        if _probe is not None and _probe.returncode is None:
+            with suppress(ProcessLookupError):
+                _probe.kill()
+
+
+async def change(db: AsyncSession, patch: dict) -> HostPolicy:
+    global _overrides
+    async with _lock:
+        factory_id = await read_factory_instance_id(db)
+        row = await db.get(HostPolicyOverride, factory_id)
+        before = row.values.copy() if row else {}
+        values = before | patch
+        try:
+            policy = HostPolicy.model_validate(settings.host_monitoring.model_dump() | values)
+            if "memory_min_mb" in patch and patch["memory_min_mb"] is None:
+                raise ValueError("memory limit is required")
+        except ValueError as error:
+            message = "cannot be read" if "added_folders" in patch else "invalid host settings"
+            raise InvalidPolicy(message) from error
+        if "added_folders" in patch:
+            await _check_folders(policy.added_folders)
+        old = settings.host_monitoring.model_copy(update=before)
+        for name in patch:
+            if name in before and before[name] == values[name]:
+                continue
+            previous, updated = getattr(old, name), getattr(policy, name)
+            if name == "memory_min_mb" and previous is None:
+                previous = settings.github_min_available_memory_mb
+            if name == "added_folders":  # folder names belong only on the admin endpoint
+                previous, updated = len(previous), len(updated)
+            await audit.record_event(db, event_kind="host_setting_changed", source=__name__,
+                                     occurred_at=datetime.now(timezone.utc), actor=audit.derive_actor(actor_kind="operator"),
+                                     action_outcome="accepted",
+                                     before_values={"host_setting": name, "host_setting_value": previous},
+                                     after_values={"host_setting": name, "host_setting_value": updated})
+        if not patch:
+            return current()
+        if row is None:
+            db.add(HostPolicyOverride(factory_id=factory_id, values=values))
+        else:
+            row.values = values
+        await db.commit()
+        _overrides = values.copy()
+        return current()

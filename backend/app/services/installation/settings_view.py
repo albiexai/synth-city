@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # Both sets are written out on purpose. A new Settings field fails `classify` until it is listed in one of them.
 SECRET_SETTINGS: frozenset[str] = frozenset({
     "database_url",
+    "host_monitoring",  # contains administrator folder paths; use the protected Host settings API
     "github_token",
     "github_oauth_client_id",
     "github_oauth_client_secret",

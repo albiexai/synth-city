@@ -78,6 +78,8 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/auth/github/device/poll"): Authority("open", reason="Poll a live device sign-in by its opaque handle."),
     ("POST", "/auth/local/complete"): Authority("open", reason="Redeem a one-time code, only on a local request."),
 
+    ("PATCH", "/health/host/settings"): Authority("admin"),
+
     # users
     ("POST", "/users"): Authority("admin", reason="Factory user management."),
     ("PATCH", "/users/{user_id}"): Authority("admin", reason="Factory user management."),

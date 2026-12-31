@@ -14,7 +14,7 @@ from app import database
 from app.config import settings
 from app.models.database import (
     Base, FactoryAuditEvent, FactoryInstance, HostGap, HostGapTeam, HostHold, HostHoldException,
-    HostLevel, HostReading, Project,
+    HostLevel, HostPolicyOverride, HostReading, Project,
 )
 from app.services.host_monitoring_storage import prepare_host_monitoring_start
 from app.services.instance_identity import install_factory_instance, read_factory_instance_id
@@ -22,7 +22,7 @@ from app.services.instance_identity import install_factory_instance, read_factor
 
 pytestmark = pytest.mark.asyncio
 NOW = datetime(2026, 12, 31, 12)
-HOST_TABLES = [HostReading, HostLevel, HostHold, HostHoldException, HostGap, HostGapTeam]
+HOST_TABLES = [HostReading, HostLevel, HostHold, HostHoldException, HostGap, HostGapTeam, HostPolicyOverride]
 
 
 def sqlite_url(path):
@@ -218,3 +218,16 @@ async def test_start_isolates_factory_rows_and_returns_each_disk_and_reason(moni
         await db.flush()
         assert await prepare_host_monitoring_start(db, now=NOW) == []
         assert set(await db.scalars(select(HostHold.factory_id))) == {first}
+
+
+@pytest.mark.parametrize("legacy_db", ["sqlite", "postgresql"], indirect=True)
+async def test_initialize_restores_committed_host_policy(legacy_db, monkeypatch):
+    from app.services import host_settings
+
+    _, session, factory_id = legacy_db
+    monkeypatch.setattr(host_settings, "_overrides", {})
+    await database.init_db()  # additive upgrade of a database without host policy storage
+    async with session.begin() as db:
+        db.add(HostPolicyOverride(factory_id=factory_id, values={"memory_min_mb": 4321}))
+    await database.init_db()
+    assert host_settings.current().memory_min_mb == 4321

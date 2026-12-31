@@ -17,7 +17,7 @@ from sqlalchemy import select
 
 from app.database import AsyncSessionLocal
 from app.models.database import GithubWorkspace
-from app.services import host_reader_process
+from app.services import host_reader_process, host_settings
 from app.services.host_disks import Disk, FolderDisk
 from app.services.host_reader_process import DiskReading, Space
 
@@ -80,8 +80,9 @@ class HostReader:
     async def _read(self) -> None:
         await self._update_workspaces()
         asked_at = monotonic()
+        request = {"workspaces": self._workspaces, "added": host_settings.current().added_folders}
         async with asyncio.timeout(ANSWER_SECONDS):
-            self._process.stdin.write(json.dumps(self._workspaces).encode() + b"\n")
+            self._process.stdin.write(json.dumps(request).encode() + b"\n")
             await self._process.stdin.drain()
             line = await self._process.stdout.readline()
         # Some folders are always watched, so no rows means that the new process could not find them yet.
