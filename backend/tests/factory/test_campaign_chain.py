@@ -209,6 +209,17 @@ def test_unread_links_and_unknown_blockers_stay_visible():
     assert sorted(columns(chain)) == [1, 2, 3, 4, 5]
 
 
+@pytest.mark.parametrize("unknown, incomplete", [
+    ({"status": "unread"}, True),
+    ({"complete": False}, True),
+    ({"status": "unread", "complete": False, "done": True, "states": ("delivered",)}, False),
+    ({}, False),
+], ids=["links_unread", "blocker_unknown", "done_issue", "complete_links"])
+def test_the_longest_chain_can_be_longer_when_a_remaining_issue_has_unknown_links(unknown, incomplete):
+    chain = build_chain([issue(1, **unknown), issue(2, 1)], [])
+    assert chain.longest.incomplete is incomplete
+
+
 def test_no_issues():
     chain = build_chain([], ["api"])
     assert (chain.lanes, chain.stations, chain.links, chain.outside, chain.problems) == (("api",), (), (), (), ())
