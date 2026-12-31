@@ -38,6 +38,7 @@ from app.services.github_app_auth_service import (
     github_app_auth_service,
 )
 from app.services.github_client import GithubClientResponseError
+from app.services.github_stopped_attempt_actor import StoppedAttemptStep, _continuation_step
 from app.services.github_workspace_service import (
     GithubWorkspaceCredentialRevokeError,
     github_workspace_service,
@@ -2155,25 +2156,39 @@ async def test_pr_status_payload_authorities_cannot_be_mixed(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
-@pytest.mark.parametrize(("left", "status"), [(1800, 200), (-1, 409)], ids=["open", "ended before"])
-async def test_an_approved_continuation_outlives_a_gap(client, db, monkeypatch, record, left, status):
-    """The decision before a gap of 13 hours, the acknowledgement by Mail after it (#3450)."""
+@pytest.mark.parametrize(("decided", "left", "status"), [
+    ("before", 1800, 200), ("before", -1, 409), ("after", 1800, 200), ("after", -1, 409),
+], ids=["approved", "approved, ended before", "proposed", "proposed, ended before"])
+async def test_a_continuation_outlives_a_gap(client, db, monkeypatch, record, decided, left, status):
+    """The decision before or after a gap of 13 hours, the acknowledgement by Mail after it (#3450)."""
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
     _stub_continuation_github(monkeypatch)
     proposed = (await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/continuation-requests",
         headers={"X-Synth-City-Session-Token": tokens[1]}, json=_continuation_request_body(item))).json()
-    decided = await client.post(
-        "/api/v1/agent-mail/continuation-decisions", headers={"X-Synth-City-Session-Token": tokens[0]},
-        json={"approval_request_id": proposed["approval"]["id"], "work_item_id": item.id,
-              "dispatch_nonce": item.dispatch_nonce, "decision": "approved", "reason": "Approved before the gap"})
-    assert decided.status_code == 200
+
+    async def decide():
+        return (await client.post(
+            "/api/v1/agent-mail/continuation-decisions", headers={"X-Synth-City-Session-Token": tokens[0]},
+            json={"approval_request_id": proposed["approval"]["id"], "work_item_id": item.id,
+                  "dispatch_nonce": item.dispatch_nonce, "decision": "approved", "reason": "Reviewed"})).status_code
+
+    if decided == "before":
+        assert await decide() == 200
     revision = await db.get(GithubAttemptScopeRevision, proposed["revision"]["id"])
     revision.expires_at = datetime.utcnow() - timedelta(hours=13) + timedelta(seconds=left)
     await db.commit()
     await asleep(db.bind, monkeypatch, record=record)
     await db.refresh(revision)
+    if decided == "after":
+        assert await decide() == status
+        await db.refresh(revision)
+        if status == 409:
+            assert revision.status == "proposed"
+            return
 
+    step = _continuation_step(item, None, revision, datetime.utcnow())
+    assert step is (StoppedAttemptStep.ACKNOWLEDGE if status == 200 else None)
     assert await agent_mail_service._has_pending_continuation_ack(
         db, members[1].id, datetime.utcnow()) is (status == 200)
     acknowledged = await client.post(

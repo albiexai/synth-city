@@ -162,6 +162,16 @@ async def asleep(engine, monkeypatch, *, hours=13, record=True):
     return controller, host
 
 
+async def start_without_database(monkeypatch):
+    """The first check of the controller found no database, so the time away is not known yet."""
+    def broken():
+        raise OSError("disk full")
+
+    controller = TimeAway(broken, Host())
+    await controller.check()
+    monkeypatch.setattr(end_times, "reader", controller)
+
+
 async def started(session):
     return [row.started_at for row in await rows(session, HostGapTeam, HostGapTeam.gap_id, HostGapTeam.preset_id)]
 
@@ -850,6 +860,16 @@ async def test_the_gap_counts_before_it_is_stored(away_db, host, fails):
     broken = False
     await controller.check()
     assert controller.end_time_clock(host.now.wall) == host.now.wall
+
+
+async def test_the_services_ask_the_running_controller(away_db, host):
+    session, _ = away_db
+    await run(session, host)
+    async with TimeAway(session, host).running():
+        slept = host.now.wall
+        host.sleep(13 * HOUR)
+        assert end_times.clock(host.now.wall) < slept + timedelta(minutes=2)
+    assert end_times.clock(host.now.wall) == host.now.wall
 
 
 async def test_no_new_gap_counts_without_the_boot_id(away_db, host):

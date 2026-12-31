@@ -60,7 +60,7 @@ from app.services.github_approval_service import github_approval_service
 from app.utils.peer_process import read_proc_stat
 from tests.agent_teams.ready_round import claim_start, dispatch_ready
 from tests.agent_teams.test_github_verification_service import _database
-from tests.test_host_time_away import asleep
+from tests.test_host_time_away import asleep, start_without_database
 
 
 @pytest_asyncio.fixture
@@ -8544,10 +8544,13 @@ async def test_a_queued_handoff_outlives_a_gap(db, monkeypatch, record):
         handoff_state="queued", handoff_target_slot_id=target.id, handoff_expires_at=slept + timedelta(minutes=10))
     db.add(queued)
     await db.commit()
+    monkeypatch.setattr(agent_mail_service, "send_direct_message", AsyncMock())
+    await start_without_database(monkeypatch)
+    await dispatch_ready(db, scope, [owner, target])
+    assert queued.handoff_state == "queued"
     await asleep(db.bind, monkeypatch, record=record)
     await db.refresh(queued)
     assert await github_dispatch_service.slot_is_busy(db, target.id)
-    monkeypatch.setattr(agent_mail_service, "send_direct_message", AsyncMock())
     await dispatch_ready(db, scope, [owner, target])
     assert (queued.handoff_state, queued.handoff_target_slot_id) == ("pending", target.id)
 

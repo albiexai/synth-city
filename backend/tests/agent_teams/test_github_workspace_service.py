@@ -34,7 +34,7 @@ from app.services.github_workspace_service import (
     GithubWorkspaceService,
     WorktreeConfigSnapshot,
 )
-from tests.test_host_time_away import asleep
+from tests.test_host_time_away import asleep, start_without_database
 
 
 @asynccontextmanager
@@ -1585,6 +1585,8 @@ async def test_a_lease_does_not_grow_old_during_a_gap(
     db.add(_stale_lease(scope, tmp_path, item, leased_at=now - timedelta(hours=silent),
                         lease_last_owner_contact_at=contact and now - timedelta(hours=contact)))
     await db.commit()
+    await start_without_database(monkeypatch)
+    assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
     await asleep(db.bind, monkeypatch, record=record)
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == released
 
