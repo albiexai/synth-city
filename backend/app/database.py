@@ -1011,6 +1011,14 @@ async def _add_host_level_start_ids(conn) -> None:
         await conn.execute(update(levels).where(without, *same).values(start_id=uuid4()))
 
 
+async def _add_host_gap_start_proven(conn) -> None:
+    """#3450: an older gap keeps NULL. Nobody knows its start, so it gives no time."""
+    if conn.dialect.name == "postgresql":
+        await conn.execute(text("ALTER TABLE host_monitoring_gaps ADD COLUMN IF NOT EXISTS start_proven BOOLEAN"))
+    elif "start_proven" not in await _sqlite_columns(conn, "host_monitoring_gaps"):
+        await conn.execute(text("ALTER TABLE host_monitoring_gaps ADD COLUMN start_proven BOOLEAN"))
+
+
 async def _backfill_supervisor_binding_source(conn) -> None:
     unclassified = "supervisor_actor_id IS NOT NULL AND supervisor_binding_source IS NULL"
     has_legacy_bindings = await conn.scalar(text(f"SELECT 1 FROM agent_team_presets WHERE {unclassified} LIMIT 1"))
@@ -1821,6 +1829,7 @@ async def init_db() -> None:
             await conn.run_sync(Base.metadata.create_all)
             await install_factory_instance(conn)
             await _add_host_level_start_ids(conn)
+            await _add_host_gap_start_proven(conn)
             if conn.dialect.name == "postgresql":
                 await conn.execute(text(
                     "ALTER TABLE maintainer_messages ADD COLUMN IF NOT EXISTS urgent BOOLEAN DEFAULT FALSE NOT NULL, "

@@ -48,8 +48,10 @@ async def all_stored() -> bool:
 
 
 async def stored_gaps(db, since: datetime) -> list[tuple[datetime, datetime]]:
+    """Only those with a proven start: without it, nobody knows which work the gap interrupted."""
     return [tuple(row) for row in await db.execute(select(HostGap.started_at, HostGap.ended_at).where(
-        HostGap.factory_id == select(FactoryInstance.instance_id).scalar_subquery(), HostGap.ended_at > since))]
+        HostGap.factory_id == select(FactoryInstance.instance_id).scalar_subquery(), HostGap.ended_at > since,
+        HostGap.start_proven.is_(True)))]
 
 
 def lost_since(gaps: list[tuple[datetime, datetime]], moment: datetime) -> timedelta:

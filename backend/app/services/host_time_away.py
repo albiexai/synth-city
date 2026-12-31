@@ -60,7 +60,7 @@ class Gap(NamedTuple):
     before: Clocks
     after: Clocks
     seconds: float
-    start_known: bool = True
+    start_proven: bool = True
 
     @property
     def told(self) -> bool:
@@ -282,7 +282,7 @@ class TimeAway:
     async def _record(self, db, factory_id: UUID, gap: Gap) -> None:
         row = HostGap(factory_id=factory_id, kind=gap.reason, ended_at=gap.after.wall,
                       started_at=gap.after.wall - timedelta(seconds=gap.seconds), boot_id=self._last.boot_id,
-                      previous_boot_id=gap.before.boot_id or self._last.boot_id)
+                      previous_boot_id=gap.before.boot_id or self._last.boot_id, start_proven=gap.start_proven)
         db.add(row)
         await db.flush()
         await self._add_to_end_times(db, gap)
@@ -303,7 +303,7 @@ class TimeAway:
         when one can have ended before the gap, or can have been set after it, while nobody had noticed the gap."""
         from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL
 
-        if not gap.start_known:
+        if not gap.start_proven:
             return
         lost = timedelta(seconds=gap.seconds)
         began = max(gap.before.wall, gap.after.wall - lost) + timedelta(seconds=DOUBT_SECONDS)

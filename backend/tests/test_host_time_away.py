@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -149,12 +150,13 @@ def stores_fail(patch):
     patch.setattr(TimeAway, "_follow_teams", lambda *_: (_ for _ in ()).throw(RuntimeError("stopped")))
 
 
-async def asleep(engine, monkeypatch, *, hours=13, record=True, set_back=timedelta(), awake=0):
+async def asleep(engine, monkeypatch, *, hours=13, record=True, set_back=timedelta(), awake=0,
+                 blind=False):
     """The factory slept and wakes now. The services read the real clock, so the start of the test is in the past.
 
     The controller is the one that the services ask. ``record`` is None when its store failed, and False when it has
     not noticed the gap. The wall clock can be ``set_back`` at the wake,
-    and the factory can be ``awake`` for some hours since."""
+    and the factory can be ``awake`` for some hours since. ``blind``: until now a controller ran without the boot ID."""
     session = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     async with session.begin() as db:
         if await db.get(FactoryInstance, 1) is None:
@@ -162,6 +164,11 @@ async def asleep(engine, monkeypatch, *, hours=13, record=True, set_back=timedel
     host = Host()
     host.now = host.now._replace(wall=datetime.utcnow() - timedelta(hours=hours + awake) + set_back)
     controller = await run(session, host)
+    if blind:
+        monkeypatch.setattr(module, "BOOT_ID", Path("/dev/null"))  # it holds no ID
+        host.unread, controller = True, TimeAway(session, host)
+        for _ in range(2):
+            await controller.check()
     host.sleep(hours * HOUR)
     host.now = host.now._replace(wall=host.now.wall - set_back)
     with monkeypatch.context() as patch:
@@ -171,6 +178,9 @@ async def asleep(engine, monkeypatch, *, hours=13, record=True, set_back=timedel
             if record is not False:
                 await controller.check()
             host.run(60 if awake else 0)
+    if blind:
+        host.unread, controller = False, TimeAway(session, host)
+        await controller.check()
     monkeypatch.setattr(end_times, "reader", controller)
     return controller, host
 
@@ -903,6 +913,7 @@ async def test_open_end_times_get_the_time_of_the_gap_once(away_db, host, monkey
     for _ in range(2):
         await TimeAway(session, host).check()
     [gap] = await rows(session, HostGap)
+    assert gap.start_proven is True
     assert await end_times_of(session) == before | {
         name: before[name] + timedelta(hours=13) for name in ("proposed", "approved", "queued")}
     assert (gap.kind, gap.ended_at - gap.started_at) == (reason, timedelta(hours=13))

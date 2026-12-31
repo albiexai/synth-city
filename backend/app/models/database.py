@@ -1270,6 +1270,8 @@ class HostGap(Base):
     ended_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     previous_boot_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
     boot_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    # True when the start comes from a reading taken just before the gap. Only then can the gap give time (#3450).
+    start_proven: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
 
 class HostGapTeam(Base):

@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models.database  # noqa: F401
@@ -21,6 +21,7 @@ from app.models.database import (
     AgentTeamSlot,
     GithubWorkItem,
     GithubWorkspace,
+    HostGap,
     TeamGithubScope,
 )
 from app.services.github_rate_limit_service import github_rate_limit_service
@@ -1594,6 +1595,26 @@ async def test_a_lease_does_not_grow_old_during_a_gap(
             assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
     # This pass stores the gap first when it must. So the first pass that can release does it.
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == released
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["not proven", "from before the column"])
+async def test_a_gap_without_a_proven_start_gives_a_lease_no_time(db, tmp_path, dead_owner, monkeypatch, start):
+    scope, _, item = await _context(db, tmp_path / "repo")
+    item.dispatch_status = "escalated"
+    now, silent = datetime.utcnow(), 7 if start == "not proven" else 14
+    db.add(_stale_lease(scope, tmp_path, item, leased_at=now - timedelta(hours=silent)))
+    await db.commit()
+    if start == "not proven":  # a controller without the boot ID ran, then 13 hours of sleep, the lease and 7 hours
+        await asleep(db.bind, monkeypatch, record=False, awake=7, blind=True)
+    else:
+        await asleep(db.bind, monkeypatch)
+        assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
+        await db.execute(update(HostGap).values(start_proven=None))
+        await db.commit()
+    assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 1
+    assert await db.scalar(select(HostGap.start_proven)) is (False if start == "not proven" else None)
 
 
 @pytest.mark.invariant
