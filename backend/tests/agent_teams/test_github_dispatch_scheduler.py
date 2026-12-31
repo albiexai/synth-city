@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.models.database import (
     AgentTeamPreset,
@@ -17,10 +21,11 @@ from app.models.database import (
     TeamGithubScope,
 )
 from app.services.github_dispatch_service import github_dispatch_service
-from app.services.github_dispatch_scheduler import GithubDispatchScheduler
+from app.services.github_dispatch_scheduler import GithubDispatchScheduler, _poll_stage
 from app.services.github_client import GithubClient
 from app.services.github_watcher_service import github_watcher_service
 from app.services.github_workspace_service import github_workspace_service
+from app.services.operations_health_service import operations_health_service
 from tests.agent_teams.test_github_verification_service import _database
 from tests.agent_teams.ready_round import ReadyClient, dispatch_ready
 
@@ -290,6 +295,31 @@ async def test_backlog_failure_does_not_skip_core_stages_or_next_scope(db, monke
     assert dispatch.remind_calls == [first_id, second_id]
     assert reconcile.await_count == 2
     assert "private fixture body" not in caplog.text
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_failed_poll_logs_sqlite_error_name_without_exception_values(monkeypatch, caplog):
+    with closing(sqlite3.connect(":memory:")) as connection:
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            connection.execute("SELECT * FROM private_fixture_table")
+    error = OperationalError("private statement", ("private bound value",), caught.value)
+    service = GithubDispatchScheduler(scheduler=_FakeScheduler())
+
+    async def fail(*_args):
+        _poll_stage.set("monitor_dispatched")
+        raise error
+
+    record_failure = AsyncMock()
+    monkeypatch.setattr(service, "_run_within_limit", fail)
+    monkeypatch.setattr(operations_health_service, "record_poll_failure", record_failure)
+    await service.run_repo_job("o", "r")
+
+    record_failure.assert_awaited_once_with("o", "r", error, "monitor_dispatched")
+    assert "sqlite_errorname=SQLITE_ERROR" in caplog.text
+    assert "monitor_dispatched" in caplog.text
+    for private in ("private_fixture_table", "private statement", "private bound value", "Traceback"):
+        assert private not in caplog.text
 
 
 @pytest.mark.asyncio
