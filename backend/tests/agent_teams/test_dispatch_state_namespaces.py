@@ -34,6 +34,7 @@ PENDING_REASONS = frozenset(
         "dispatch_paused",
         "queued_repo_cap",
         "queued_low_memory",
+        "queued_low_disk",
         "queued_slot_busy",
         "queued_ambiguous_sessions",
         "queued_no_workspace",
@@ -88,6 +89,7 @@ EXPECTED_PR2_PENDING_REASONS = frozenset(
     {
         "queued_repo_cap",
         "queued_low_memory",
+        "queued_low_disk",
         "queued_slot_busy",
         "queued_ambiguous_sessions",
         "queued_no_workspace",
