@@ -2845,13 +2845,15 @@ LATE_CHANGES = {  # what a second session commits after the last ordinary checks
     "approval_round": ("proved", {"approval_round": 9}), "decision": ("decision", {"decision": "rejected"}),
     "amendment_round": ("ended", {"approval_round": 9}), "newer_verdict": None, "hold": None,
 }
+SETTLED_CHANGES = {"review_attempt": ("review", {"dispatch_nonce": "other"}), **{f"watch_{name}": ("watch", {name: value}) for
+    name, value in {"dispatch_nonce": "other", "scope_revision": 9, "pr_number": 9, "owner_slot_id": 9, "head_sha": "f"}.items()}}
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("db", ["concurrent_wal"], indirect=True)
-@pytest.mark.parametrize("change", LATE_CHANGES)
-@pytest.mark.parametrize("base", ["plan", "completed"])
+@pytest.mark.parametrize("base,change", [*((base, name) for base in ("plan", "completed") for name in LATE_CHANGES),
+                                         *(("completed", name) for name in SETTLED_CHANGES)])
 async def test_the_restored_authority_is_the_last_check_before_the_merge(db, healthy_attempt, monkeypatch, base, change):
     from sqlalchemy.ext.asyncio import AsyncSession
     from app.models.database import GithubMergeAttempt, GithubRevisionReview
@@ -2882,7 +2884,7 @@ async def test_the_restored_authority_is_the_last_check_before_the_merge(db, hea
                 if change == "newer_verdict":
                     await _accept_head(other, a, verdict="changes_required")
                 else:
-                    name, values = LATE_CHANGES[change]
+                    name, values = {**LATE_CHANGES, **SETTLED_CHANGES}[change]
                     row = getattr(a, name)
                     await other.execute(update(type(row)).where(type(row).id == row.id).values(**values))
                     await other.commit()

@@ -26,6 +26,7 @@ from app.models.database import (
     GithubAttemptScopeRevision,
     GithubHeadReview,
     GithubOwnerObservationPause,
+    GithubRequiredCheckWatch,
     GithubRevisionReview,
     GithubWorkItem,
     GithubWorkspace,
@@ -3904,12 +3905,19 @@ class GithubVerificationService:
         accepted = await db.scalar(select(table.id).where(*on_head).order_by(table.id.desc()).limit(1))
         latest, conditions = accepted or 0, on_head
         if accepted is None:
-            table = GithubRevisionReview
+            # The same bindings as in the acceptance gate: the review, its completed revision and its check watch.
+            table, watch = GithubRevisionReview, GithubRequiredCheckWatch
             conditions = (table.work_item_id == item.id, table.head_sha == head, table.status == "consumed",
+                table.dispatch_nonce == item.dispatch_nonce,
                 table.settled_by_member_id.is_not(None), exists(select(row.id).where(
                     row.id == table.revision_id, row.work_item_id == item.id, row.dispatch_nonce == item.dispatch_nonce,
-                    row.revision == item.active_scope_revision, row.status == "completed",
-                    row.submitted_head_sha == head, row.expected_lease_token_hash == table.expected_lease_token_hash)))
+                    row.revision == item.active_scope_revision, row.status == "completed", row.completed_at.is_not(None),
+                    row.owner_slot_id == item.owner_slot_id, row.phase == "implementation",
+                    row.submitted_head_sha == head, row.expected_lease_token_hash == table.expected_lease_token_hash)),
+                exists(select(watch.id).where(
+                    watch.id == table.watch_id, watch.work_item_id == item.id, watch.dispatch_nonce == item.dispatch_nonce,
+                    watch.scope_revision == item.active_scope_revision, watch.pr_number == item.pr_number,
+                    watch.owner_slot_id == item.owner_slot_id, watch.head_sha == head)))
             accepted = await db.scalar(select(table.id).where(*conditions).order_by(table.id.desc()).limit(1))
         if accepted is None:
             return None
