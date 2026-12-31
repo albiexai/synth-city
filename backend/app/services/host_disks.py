@@ -3,11 +3,13 @@
 The process that reads the disks (#3441) calls this. Only `locate` touches a folder, one at a time, so that the
 caller can put a time limit on each.
 """
+import errno
 import os
 import pwd
 import re
 import stat
 import subprocess
+from collections import deque
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -112,7 +114,7 @@ def _tmux_processes(command: Sequence[str]) -> set[int] | None:
         return subprocess.run([*command, *arguments], capture_output=True, text=True, timeout=5)
 
     try:
-        answer = run("list-panes", "-a", "-F", "#{pid} #{pane_pid}")
+        answer, rows = run("list-panes", "-a", "-F", "#{pid} #{pane_pid}"), r"(?:[1-9][0-9]* [1-9][0-9]*\n)+"
         if answer.returncode:
             errors = _tmux_errors(answer)  # without the warning that sudo can write first (#3575)
             error = errors[0] if len(errors) == 1 else ""
@@ -123,9 +125,12 @@ def _tmux_processes(command: Sequence[str]) -> set[int] | None:
                 return None
             # A server without sessions, as `tmux -D` runs (#3570). The text alone does not prove that.
             sessions = run("list-sessions", "-F", "#{session_id}")
-            answer = run("display-message", "-p", "#{pid}")
+            answer, rows = run("display-message", "-p", "#{pid}"), r"[1-9][0-9]*\n"
             if sessions.returncode or sessions.stdout or answer.returncode:
                 return None
+        # A cut or empty answer can leave out the pane with another view.
+        if not re.fullmatch(rows, answer.stdout):
+            return None
         return {int(value) for value in answer.stdout.split()}
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -164,6 +169,28 @@ def _place(mounts: list[Mount], path: str) -> tuple[str, str] | None:
     return held.device, os.path.normpath(os.path.join(held.root, os.path.relpath(path, held.point)))
 
 
+def _resolve(path: Path) -> tuple[str, list[str]]:
+    """The real path, and the place of each symlink on the way to it."""
+    current, pending, links = "/", deque(path.absolute().parts[1:]), []
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = os.path.dirname(current)
+            continue
+        step = os.path.join(current, part)
+        if not stat.S_ISLNK(os.lstat(step).st_mode):
+            current = step
+            continue
+        links.append(step)
+        if len(links) > 40:  # Linux pathname link traversal limit.
+            raise OSError(errno.ELOOP, "Too many symbolic links", step)
+        target = Path(os.readlink(step))
+        if target.is_absolute():
+            current = "/"
+        pending.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+    return current, links
+
+
 def locate(folder: Folder, own: list[Mount] | None, views: list[list[Mount]] | None) -> FolderDisk | None:
     """The disk of one folder; None for an optional folder that does not exist. A hung disk blocks this call."""
     def unknown(reason: str) -> FolderDisk:
@@ -172,8 +199,8 @@ def locate(folder: Folder, own: list[Mount] | None, views: list[list[Mount]] | N
     if folder.path is None:
         return unknown("no_path")
     try:
-        path = os.path.realpath(folder.path, strict=True)
-        mode = os.stat(path).st_mode
+        path, links = _resolve(folder.path)
+        mode = os.stat(folder.path).st_mode  # the kernel also refuses what the walk lets through, as ".." after a file
     except FileNotFoundError:
         return None if folder.optional else unknown("not_visible")
     except OSError:
@@ -182,9 +209,10 @@ def locate(folder: Folder, own: list[Mount] | None, views: list[list[Mount]] | N
     held = _mount_of(own, path) if own is not None else None
     if held is None or not wanted(mode):
         return unknown("not_visible")
-    if views is None:
+    if not views:
         return unknown("agents_view_unknown")
-    if any(_place(view, path) != _place(own, path) for view in views):
+    # A private mount can hide a link on the way, so the agents must find each link and the target at the same place.
+    if any(_place(view, step) != _place(own, step) for view in views for step in (*links, path)):
         return unknown("agents_see_differently")
     # A database file and a workspace are on the disk of their parent folder, unless they are mounted themselves.
     if folder.role in ("database", "workspace") and held.point != path:

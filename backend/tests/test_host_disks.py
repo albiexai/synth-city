@@ -157,24 +157,34 @@ def test_a_folder_the_controller_cannot_see_is_unknown(host):
 ])
 def test_a_folder_the_agents_see_differently_is_unknown(host, process, device, root):
     scratch, state = host.folder("scratch"), host.folder("state", "data")
+    shared = host.folder("shared/ws")
+    (scratch.path / "ws").symlink_to("../shared/ws")
+    (scratch.path / "hop").symlink_to(scratch.path / "ws")
+    linked = Folder("added", scratch.path / "hop")  # through two links to a folder outside the private mount
+    assert by_path(host.rows(linked)) == {str(shared.path): ("8:1", None)}
+
     host.see(process, (scratch.path, device, "tmpfs", root))
 
-    assert by_path(host.rows(scratch, state)) == {
-        str(scratch.path): (None, "agents_see_differently"), str(state.path): ("8:1", None),
+    assert by_path(host.rows(scratch, state, linked, shared)) == {
+        str(scratch.path): (None, "agents_see_differently"), str(linked.path): (None, "agents_see_differently"),
+        str(state.path): ("8:1", None), str(shared.path): ("8:1", None),
     }
 
 
-@pytest.mark.parametrize("failure", ["listing", "read", "another user"])
+@pytest.mark.parametrize("failure", ["listing", "read", "another user", "41\n", "41 42\n41 4", "0 42\n", ""])
 def test_without_the_agents_view_folders_are_unknown(host, failure):
     state = host.folder("state", "data")
     if failure == "listing":
         host.tmux["supervisor"] = (1, "", "error connecting to /run/sock (Permission denied)\n")
     elif failure == "read":
         host.tmux["team"] = (0, "41 42\n41 43\n", "")  # process 43 has no readable mount table
-    else:
+    elif failure == "another user":
         host.agent.uid = os.geteuid() + 1  # the listed processes are not the agents
+    else:
+        host.tmux["team"] = (0, failure, "")  # a listing that succeeds without complete server and pane pairs
 
     assert by_path(host.rows(state)) == {str(state.path): (None, "agents_view_unknown")}
+    assert host_disks.locate(state, host_disks.read_mounts("self"), []).reason == "agents_view_unknown"
 
 
 def test_quick_start_without_a_tmux_server_is_unknown(host):
