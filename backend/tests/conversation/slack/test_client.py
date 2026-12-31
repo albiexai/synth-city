@@ -24,12 +24,23 @@ def stored(part_key: str, bot_id: str = "B1", ts: str = SENT.external_message_id
 
 async def test_post_is_plain_text_with_its_key(slack):
     slack.answers["chat.postMessage"] = {"ok": True, "ts": SENT.external_message_id}
-    assert await slack.client().post_message("D1", "*a* <!channel> & b", part_key="7:1") == SENT
+    text = "*a* <!channel> & <!date^1766577600^{time}|12:00 UTC>"
+    assert await slack.client().post_message("D1", text, part_key="7:1") == SENT
     method, token, form = slack.calls[0]
     assert (method, token) == ("chat.postMessage", f"bearer {BOT_TOKEN}")
     assert json.loads(form.pop("metadata")) == stored("7:1")["metadata"]
-    assert form == {"channel": "D1", "text": "*a* &lt;!channel&gt; &amp; b",
+    assert form == {"channel": "D1", "text": "*a* &lt;!channel&gt; &amp; &lt;!date^1766577600^{time}|12:00 UTC&gt;",
                     "mrkdwn": "false", "unfurl_links": "false", "unfurl_media": "false"}
+
+
+async def test_post_renders_only_the_notice_date(slack):
+    slack.answers["chat.postMessage"] = {"ok": True, "ts": SENT.external_message_id}
+    date = "<!date^1766577600^{time}|12:00 UTC>"
+    assert await slack.client().post_message("D1", f"Wait until {date} & <!channel>.",
+                                            part_key="7:1", notice=True) == SENT
+    form = slack.calls[0][2]
+    assert form["text"] == f"Wait until {date} &amp; &lt;!channel&gt;."
+    assert (form["mrkdwn"], form["unfurl_links"], form["unfurl_media"]) == ("true", "false", "false")
 
 
 @pytest.mark.parametrize("answer, result", [
