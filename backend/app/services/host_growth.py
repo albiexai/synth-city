@@ -32,10 +32,26 @@ class GrowthHistory:
         self._samples: dict[str, deque[Sample]] = {}
         self._critical_since: dict[str, float] = {}
         self._limits: GrowthLimits | None = None
+        self._clock_origin: tuple[datetime, float] | None = None
+        self._previous_clock: tuple[datetime, float] | None = None
 
     def clear(self) -> None:
         self._samples.clear()
         self._critical_since.clear()
+        self._clock_origin = self._previous_clock = None
+
+    def _elapsed_at(self, wall: datetime, clock: float) -> datetime:
+        """Use elapsed time for live trends, while rejecting discontinuous wall readings."""
+        if self._previous_clock is not None:
+            last_wall, last_clock = self._previous_clock
+            if not (0 < (wall - last_wall).total_seconds() <= STALE_SECONDS
+                    and 0 < clock - last_clock <= STALE_SECONDS):
+                self.clear()
+        if self._clock_origin is None:
+            self._clock_origin = (wall, clock)  # restored samples use the stored wall times
+        self._previous_clock = (wall, clock)
+        origin, origin_clock = self._clock_origin
+        return origin + timedelta(seconds=clock - origin_clock)
 
     def _record(self, samples: dict[str, Sample]) -> None:
         known = {device: sample for device, sample in samples.items()
@@ -63,8 +79,18 @@ class GrowthHistory:
             if at > through:  # a clock that was ahead cannot establish a continuous trend at this start
                 self.clear()
                 continue
-            self._record({device: Sample(at, values.get("free_bytes"), values.get("total_bytes"))
-                          for _, device, values in round_rows if isinstance(values, dict)})
+            samples = {}
+            seen = set()
+            for _, device, values in round_rows:
+                if device in seen:  # an equal-time duplicate is a known break for this device
+                    self._samples.pop(device, None)
+                    self._critical_since.pop(device, None)
+                seen.add(device)
+                if isinstance(values, dict):
+                    samples[device] = Sample(at, values.get("free_bytes"), values.get("total_bytes"))
+                else:
+                    samples.pop(device, None)
+            self._record(samples)
 
     def observe(self, readings: tuple[DiskReading, ...], now: datetime, clock: float,
                 held: set[str], limits: GrowthLimits) -> dict[str, str | None]:
@@ -72,19 +98,20 @@ class GrowthHistory:
         if self._limits != limits:
             self._critical_since.clear()  # a newly configured limit needs its own continuous proof
             self._limits = limits
-        self._record({row.disk.device: Sample(now, row.space.free_bytes, row.space.total_bytes)
+        elapsed_at = self._elapsed_at(now, clock)
+        self._record({row.disk.device: Sample(elapsed_at, row.space.free_bytes, row.space.total_bytes)
                       for row in readings if row.disk.device and row.space is not None})
         levels = {}
         for device, history in self._samples.items():
             if len(history) < MIN_SAMPLES:
                 continue
             # Use a full hour's actual elapsed time, not the number of samples as a clock.
-            hour_ago = next((sample for sample in reversed(history) if sample.at <= now - HOUR), None)
+            hour_ago = next((sample for sample in reversed(history) if sample.at <= elapsed_at - HOUR), None)
             if hour_ago is None:
                 continue
             current = history[-1]
             growth = hour_ago.free - current.free
-            seconds = (now - hour_ago.at).total_seconds()
+            seconds = (elapsed_at - hour_ago.at).total_seconds()
             critical = growth > 0 and current.free * seconds < growth * limits.critical_hours * 3600
             warning = (history[0].free - current.free > limits.daily_gib * GIB
                        or (growth > 0 and current.free * seconds < growth * limits.warning_hours * 3600))

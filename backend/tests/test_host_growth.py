@@ -228,3 +228,63 @@ async def test_growth_uses_configured_critical_limit_and_hold_switch(watch, monk
     overrides["hold_growth"] = True
     watch.read(disk(free=60 * GIB))
     assert watch.holds().held == {GROWTH}
+
+
+async def test_growth_repeated_timestamp_breaks_live_and_restored_proof(clock, monkeypatch, monitoring_db):
+    _, sessions, factory_id = monitoring_db
+    async with sessions.begin() as db:
+        for minute in range(60):
+            at = NOW - timedelta(minutes=60 - minute)
+            for row in (disk(free=200 * GIB), disk("8:2", "/tmp", free=200 * GIB)):
+                db.add(HostReading(factory_id=factory_id, **host_levels.HostLevels._reading(row, at)))
+    live = recorded_levels(sessions, [])
+    await live.restore(NOW - timedelta(minutes=1))
+    live.observe((disk(free=200 * GIB), disk("8:2", "/tmp", free=200 * GIB)))
+    await live.store()
+    clock.seconds += 60
+    monkeypatch.setattr(host_levels, "_now", lambda: NOW + timedelta(seconds=clock.seconds - 60))
+    live.observe((disk(free=200 * GIB),))  # equal wall timestamp to the last live round
+    await live.store()
+    resumed = recorded_levels(sessions, [])
+    await resumed.restore(NOW)
+    assert len(live._growth._samples["8:1"]) == len(resumed._growth._samples["8:1"]) == 1
+    assert len(resumed._growth._samples["8:2"]) == 61  # distinct disks in the valid round survive
+    for _ in range(59):
+        clock.seconds += 60
+        for watcher in (live, resumed):
+            watcher.observe((disk(free=30 * GIB),))
+            assert growth(watcher) is None and not watcher.holds().held
+    for minute in range(11):
+        clock.seconds += 60
+        for watcher in (live, resumed):
+            watcher.observe((disk(free=10 * GIB),))
+            assert growth(watcher) == ("critical" if minute == 10 else "warning")
+            assert watcher.holds().held == ({GROWTH} if minute == 10 else set())
+
+
+async def test_growth_first_hour_uses_elapsed_time_after_wall_advance(watch, clock, monkeypatch):
+    for _ in range(59):
+        watch.read(disk(free=200 * GIB))
+    monkeypatch.setattr(host_levels, "_now", lambda: NOW + timedelta(seconds=clock.seconds + 60))
+    watch.read(disk(free=30 * GIB))  # only 3540 elapsed seconds since the first sample
+    assert growth(watch) is None and not watch.holds().held
+    watch.read(disk(free=30 * GIB))
+    assert growth(watch) == "warning" and not watch.holds().held
+
+
+@pytest.mark.parametrize("wall_adjustment", [0, -30])
+async def test_growth_projection_uses_elapsed_time_at_strict_critical_limit(watch, clock, monkeypatch, wall_adjustment):
+    watch.observe((disk(free=121 * GIB),))
+    for minute in range(1, 73):
+        if minute == 50:
+            monkeypatch.setattr(host_levels, "_now", lambda: NOW + timedelta(seconds=clock.seconds + wall_adjustment))
+        watch.read(disk(free=(121 - minute) * GIB))
+        assert watch.holds().held == ({GROWTH} if minute == 72 else set())
+
+
+async def test_growth_wall_gap_breaks_proof_even_at_valid_elapsed_cadence(watch, clock, monkeypatch):
+    hour(watch)
+    monkeypatch.setattr(host_levels, "_now", lambda: NOW + timedelta(seconds=clock.seconds + 91))
+    watch.read(disk(free=30 * GIB))  # 151 wall seconds, only 60 elapsed seconds
+    assert growth(watch) is None and not watch.holds().held
+    assert len(watch._growth._samples["8:1"]) == 1
