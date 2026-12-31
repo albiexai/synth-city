@@ -116,16 +116,15 @@ class TimeAway:
             factory_id = await read_factory_instance_id(db)
             note = (HostReading.factory_id == factory_id, HostReading.kind == CLOCKS_KIND)
             if self._first is not None:
-                first, unread = self._first
                 stored = (await db.execute(select(HostReading.values, HostReading.observed_at).where(*note))).first()
                 if stored is not None:
                     values, wall = stored
                     before = Clocks(UUID(values["boot_id"]), values["boot"], values["awake"], wall)
                     self._earlier = values["earlier"]
-                    if gap := find_gap(before, first, unread):
+                    if gap := find_gap(before, *self._first):
                         self._unstored.insert(0, gap)
                         if gap.reason == "computer":
-                            self._earlier += before.boot + gap.seconds - first.boot
+                            self._earlier += before.boot + gap.seconds - gap.after.boot
                 self._first = None
                 if not self._unstored:
                     return  # a start without a gap changes nothing in the database (T-G2)
