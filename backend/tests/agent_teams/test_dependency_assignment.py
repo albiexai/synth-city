@@ -4,6 +4,7 @@ Each change happens after the claim and before the Mail, in a whole round of the
 Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests on PostgreSQL.
 """
 import asyncio
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -510,20 +511,42 @@ async def test_abandoned_claim_is_released_before_it_starts(team, start, host_wa
     assert (found.briefs, found.launches) == ([1], 0)
 
 
-async def test_recovery_keeps_live_start(team, start):
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_recovery_keeps_live_start(team, start, monkeypatch, cancelled):
     team.github.listed = {1: []}
 
     async def another_round(*_args, **_kwargs):
-        row = (await team.seen())[1]
         acquired = await lease(team)
         async with team.store() as db:
             scope = await db.get(TeamGithubScope, team.ids.scope)
             assert await github_dispatch_service._recover_unbriefed_claims(db, scope) == []
-        assert (await team.seen())[1].dispatch_status == "dispatched"
-        assert row.first_brief_at is None and acquired.leased_item_id == row.id
-        assert await lease(team) == acquired
+        row = (await team.seen())[1]
+        assert (row.dispatch_status, row.first_brief_at, acquired.leased_item_id, await lease(team)) == (
+            "dispatched", None, row.id, acquired)
 
-    found = await start(another_round)
+    if cancelled:
+        entered, finish = Event(), Event()
+
+        def worker():
+            entered.set()
+            assert finish.wait(15)
+
+        monkeypatch.setattr(github_workspace_service, "reset_workspace", lambda *_: asyncio.to_thread(worker))
+        running = asyncio.create_task(start())
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            for _ in range(2):
+                running.cancel()
+                await asyncio.sleep(0)
+            await another_round()
+            assert not running.done()
+        finally:
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        found = await start()
+        assert (found.rows[1].dispatch_status, found.briefs, await lease(team)) == ("pending", [], (None, None))
+    found = await start(None if cancelled else another_round)
     assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
 
 

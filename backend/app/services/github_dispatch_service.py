@@ -130,6 +130,27 @@ _START_RECOVERY_GRACE = timedelta(hours=4)
 _CONTROLLER_STARTED = monotonic()
 _ACTIVE_STARTS: set[int] = set()
 _LOCAL_CLAIMS: dict[tuple[int, int], tuple[datetime, int, str]] = {}
+_UNKNOWN_START_EFFECTS: dict[int, float] = {}
+
+
+async def _acquire_for_start(db, scope, item) -> GithubWorkspace | None:
+    """The reset's worker thread can outlive cancellation of its awaiting task."""
+    item_id = item.id
+    work = asyncio.create_task(github_workspace_service.acquire(db, scope, item))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                continue  # the scheduler cancels a late round again until it ends
+        if work.cancelled():
+            _UNKNOWN_START_EFFECTS[item_id] = monotonic() + _START_RECOVERY_GRACE.total_seconds()
+            logger.warning("unbriefed_claim_retained item_id=%s reason=acquisition_cancelled", item_id)
+        else:
+            work.exception()  # retrieve any error before propagating the round's cancellation
+        raise
 
 
 @contextmanager
@@ -1736,9 +1757,12 @@ class GithubDispatchService:
                     and claims.get(key[1]) != _LOCAL_CLAIMS[key]):
                 del _LOCAL_CLAIMS[key]
         handled = []
+        for item_id, until in list(_UNKNOWN_START_EFFECTS.items()):
+            if monotonic() >= until:
+                del _UNKNOWN_START_EFFECTS[item_id]
         for item in rows:
             with _exclusive_start(item.id) as exclusive:
-                if not exclusive or hold_code():
+                if not exclusive or hold_code() or item.id in _UNKNOWN_START_EFFECTS:
                     continue
                 item_id = item.id
                 try:
@@ -2119,7 +2143,7 @@ class GithubDispatchService:
                     busy_slots.add(owner_slot_id)
                 continue
             start_identity = _item_identity(item)
-            workspace = await github_workspace_service.acquire(db, scope, item)
+            workspace = await _acquire_for_start(db, scope, item)
             if workspace is None:
                 from app.services.github_workspace_readiness import explain_workspace_wait
 
