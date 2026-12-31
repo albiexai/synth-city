@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts/supervisor"))
 import maintainer as command  # noqa: E402
 
 ROUTE = settings.api_v1_prefix + MAINTAINER
+REAL_PAUSE = command.PAUSE_SECONDS
 TOKENS = {"north": "north-secret-4f9a1c", "south": "south-secret-77b2de"}
 pytestmark = pytest.mark.invariant
 
@@ -52,7 +53,11 @@ class Factory:
                 assert url.path == ROUTE
                 if kind == "POST":
                     return self.reply(201, {"id": len(fake.sent[-1].text)})
-                assert 0 <= int(parse_qs(url.query)["wait_seconds"][0]) <= 30
+                seconds = int(parse_qs(url.query)["wait_seconds"][0])
+                assert 0 <= seconds <= 30
+                until = time.monotonic() + seconds
+                while not fake.unread and time.monotonic() < until and not fake.open.wait(0.01):
+                    pass
                 page = UnreadMessages(messages=list(fake.unread.values())[:50])
                 self.reply(200, page.model_dump(mode="json"))
 
@@ -83,6 +88,12 @@ class Factory:
 
     def marked(self):
         return [path for method, path in self.seen if path.endswith("/read")]
+
+
+def shell(redirect, factory, folder, *action):
+    """The command in its own process, with one of its outputs closed or full."""
+    return subprocess.run(["sh", "-c", f'exec "$@" {redirect}', "sh", sys.executable, "-IB", command.__file__, *action,
+                           "--factory", factory.name, factory.url, folder / factory.name], input=b"Hello", capture_output=True, timeout=50)
 
 
 def refuse(status, code):
@@ -139,13 +150,34 @@ def test_a_bad_factory_is_named_and_stops_nobody(pair, run, south, problem):
     code, out, err = run("wait", "--timeout", "1", "--json")
     assert code == 1 and json.loads(out)["result"] == "nothing"
     assert [(row["factory"], problem in row["problem"]) for row in json.loads(out)["problems"]] == [("south", True)]
-    assert err.count("south") == 1 and "north" not in err
+    assert err.count("south") == 1 and "north" not in err and json.loads(out)["pending"] == []
 
     threading.Timer(0.3, north.write, (5,)).start()
     started = time.monotonic()
-    code, out, _ = run("wait", "--timeout", "15")
+    code, out, err = run("wait", "--timeout", "15")
     assert code == 0 and time.monotonic() - started < 5
     assert "factory north, team Team north (3), message 5" in out and north.marked() == [f"{ROUTE}/5/read"]
+    if problem == "no answer":  # it can be healthy and hold the question open, so this is no problem
+        assert "factory south: no answer yet" in err
+        north.write(6)
+        answer = json.loads(run("wait", "--json")[1])
+        assert answer["pending"] == ["south"] and answer["problems"] == []
+
+
+@pytest.mark.parametrize(("timeout", "written"), [(1, 0.25), (2, 1.25)])
+def test_a_message_in_the_last_second_is_found(pair, run, monkeypatch, timeout, written):
+    monkeypatch.setattr(command, "PAUSE_SECONDS", REAL_PAUSE)
+    threading.Timer(written, pair[0].write, (1,)).start()
+    code, out, _ = run("wait", "--timeout", str(timeout), only="north")
+    assert code == 0 and "message 1" in out
+    assert len(pair[0].seen) - len(pair[0].marked()) <= timeout + 1  # no fast repeats
+
+
+def test_the_last_question_without_an_answer_is_told(pair, run):
+    north = pair[0]
+    north.answer["GET"] = lambda h: h.reply(200, {"messages": []}) if len(north.seen) == 1 else north.silent(h)
+    code, _, err = run("wait", "--timeout", "1", only="north")
+    assert code == 1 and "factory north: no answer" in err
 
 
 def test_messages_from_both_at_once_are_each_printed_once(pair, run):
@@ -162,21 +194,34 @@ def test_only_a_printed_message_is_marked_and_a_failed_mark_is_told(pair, run, t
     north = pair[0]
     north.write(1, 2)
 
-    def on_a_full_disk(*action):
-        with open("/dev/full", "w") as full:
-            return subprocess.run([sys.executable, "-IB", command.__file__, *action, "--factory", "north", north.url,
-                                   tmp_path / "north"], input=b"Hello", stdout=full, timeout=50).returncode
+    assert shell(">/dev/full", north, tmp_path, "wait").returncode == 3
+    assert shell(">/dev/full", north, tmp_path, "send", "--team", "3").returncode == 0  # it was sent, so nobody repeats it
+    assert len(north.sent) == 1 and north.marked() == [] and len(north.unread) == 2
 
-    assert on_a_full_disk("wait") == 3
-    assert on_a_full_disk("send", "--team", "3") == 0 and len(north.sent) == 1  # it was sent, so nobody repeats it
-    assert north.marked() == [] and len(north.unread) == 2
+    unknown = "message 1 may come again, it is not known if it is marked as read"
+    for answer, said in ((refuse(401, "maintainer_token_expired"), "message 1 will come again, it is not marked as read"),
+                         (refuse(401, "x"), unknown), (refuse(500, "x"), unknown), (lambda h: h.reply(200, {}), unknown),
+                         (lambda _: north.unread.pop(1), unknown)):
+        north.answer["mark"] = answer
+        code, out, err = run("wait", only="north")
+        assert code == 0 and "message 1" in out and "message 2" in out
+        assert said in err and "1 later messages are not marked and will come again" in err
+    assert list(north.unread) == [2]
 
-    north.answer["mark"] = refuse(500, "x")
-    code, out, err = run("wait", only="north")
-    assert code == 0 and "message 1" in out and "message 2" in out
-    assert "2 messages could not be marked as read and will come again" in err
+    north.write(3)
+    north.answer["mark"] = refuse(404, "maintainer_message_not_found")
+    assert run("wait", only="north")[2] == ""
+    assert north.marked()[-2:] == [f"{ROUTE}/2/read", f"{ROUTE}/3/read"]  # gone, so the next one is marked too
     del north.answer["mark"]
-    assert "message 1" in run("wait", only="north")[1] and north.unread == {}
+    assert "message 2" in run("wait", only="north")[1] and north.unread == {}
+
+
+@pytest.mark.parametrize("redirect", ["2>&-", "2>/dev/full"])
+def test_without_an_error_output_the_result_stays_clean(pair, tmp_path, redirect):
+    pair[0].answer["GET"], pair[0].answer["POST"] = refuse(401, "maintainer_token_expired"), refuse(502, "x")
+    for action, result in (("wait",), "no_answer"), (("send", "--team", "3"), "unknown"):
+        done = shell(redirect, pair[0], tmp_path, *action, "--json")
+        assert done.returncode == 2 and json.loads(done.stdout)["result"] == result
 
 
 def test_no_factory_answers(pair, run):

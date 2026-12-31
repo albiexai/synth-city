@@ -310,7 +310,7 @@ bash scripts/synth-city maintainer wait --factory north https://north.example ~/
 echo "The upgrade starts at 18:00." | bash scripts/synth-city maintainer send --factory north https://north.example ~/north.token --team 3
 ```
 
-`wait` ends at the first unread message, or after `--timeout` seconds (3600). It marks a message as read after it printed it. Exit code: 0 message, 1 nothing, 2 no factory answered, 3 wrong call, unsafe file or no output. `send` ends with 0 sent, 1 refused, or 2 unknown: then repeat it with the same text and the printed `--key`, which cannot send it twice. Both have `--json`.
+`wait` ends at the first unread message, or after `--timeout` seconds (3600). It marks a message as read after it printed it, and says so if it does not know whether that worked: then the message may come again. A factory without an answer so far is named as `no answer yet` (`pending` in the JSON). Exit code: 0 message, 1 nothing, 2 no factory answered, 3 wrong call, unsafe file or no output. `send` ends with 0 sent, 1 refused, or 2 unknown: then repeat it with the same text and the printed `--key`, which cannot send it twice. Both have `--json`.
 
 A message is deleted 90 days after it was read. When a maintainer ends, its unread messages in both directions are withdrawn: nobody can read them, also not the next maintainer, and they are deleted 90 days after the end. When only its token has expired, messages wait for the renewal.
 

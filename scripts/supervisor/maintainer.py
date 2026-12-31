@@ -40,6 +40,7 @@ REASONS = {
     "maintainer_message_unsafe_characters": "the text has control characters",
     "maintainer_message_key_reused": "another text was sent with this key",
 }
+NOT_MARKED = "maintainer_token_expired", "maintainer_token_invalid", "maintainer_mixed_credentials", "signin_required"
 
 
 class _Parser(argparse.ArgumentParser):
@@ -83,11 +84,14 @@ def _fits(row, fields):
 def _ask(factory, until, news):
     """Ask one factory until it has a message. It has its own thread, so a slow factory holds up nobody."""
     try:
-        while (left := until - time.monotonic()) > 0:
-            seconds, pause = min(QUESTION_SECONDS, int(left)), PAUSE_SECONDS
+        last = False
+        while not last:
+            asked = time.monotonic()
+            last = asked >= until  # so a message that came during the last pause is found too
+            seconds, pause = min(QUESTION_SECONDS, max(0, int(until - asked))), PAUSE_SECONDS
             try:
                 page = factory.client.get(PATH, factory.headers, {"wait_seconds": seconds},
-                                          timeout=seconds + common.TIMEOUT_SECONDS)
+                                          timeout=GRACE_SECONDS if last else seconds + common.TIMEOUT_SECONDS)
                 rows = page.get("messages") if isinstance(page, dict) else None
                 if not isinstance(rows, list) or not all(_fits(row, FIELDS) for row in rows):
                     raise common.StepError("the answer has an unexpected shape")
@@ -98,8 +102,8 @@ def _ask(factory, until, news):
                 news.put((factory, None, _problem(error)))
                 if error.status in (401, 403):
                     return
-                pause = RETRY_SECONDS
-            time.sleep(max(0, min(pause, until - time.monotonic())))
+                asked, pause = time.monotonic(), RETRY_SECONDS
+            time.sleep(max(0, min(asked + pause, until) - time.monotonic()))
     except Exception as error:  # Its text could hold a value of the request.
         news.put((factory, None, f"the question failed ({type(error).__name__})"))
     finally:
@@ -110,7 +114,7 @@ def wait(factories, args):
     until, news = time.monotonic() + args.timeout, queue.SimpleQueue()
     for factory in factories:
         threading.Thread(target=_ask, args=(factory, until, news), daemon=True).start()
-    running, answered, problems, found = len(factories), set(), {}, []
+    running, answered, problems, found = {factory.name for factory in factories}, set(), {}, []
     while running or found:
         try:
             # After the first message, only take what is already there.
@@ -120,20 +124,22 @@ def wait(factories, args):
         if problem:
             _tell_once(problems, factory.name, problem)
         elif rows is None:
-            running -= 1
+            running.discard(factory.name)
         else:
             answered.add(factory.name)
             problems.pop(factory.name, None)
             if rows:
                 found.append((factory, rows))
-    if not found:
-        for factory in factories:
-            if factory.name not in answered and factory.name not in problems:
-                _tell_once(problems, factory.name, "no answer")
+    pending = sorted(running - answered - problems.keys()) if found else []
+    for name in pending:  # No problem: it can be healthy and hold the question open.
+        _tell(f"factory {name}: no answer yet")
+    for name in () if found else sorted(running - problems.keys()):
+        _tell_once(problems, name, "no answer")
     result = "message" if found else "nothing" if answered else "no_answer"
     if args.json:
         print(json.dumps({
             "result": result, "problems": [{"factory": name, "problem": text} for name, text in problems.items()],
+            "pending": pending,
             "messages": [{"factory": factory.name} | {key: row[key] for key in FIELDS}
                          for factory, rows in found for row in rows]}))
     else:
@@ -150,20 +156,32 @@ def wait(factories, args):
     return {"message": 0, "nothing": 1, "no_answer": 2}[result]
 
 
+def _tell(line):
+    try:
+        print(line, file=sys.stderr)
+    except OSError:  # Nobody can read it, and the result and its exit code count more.
+        sys.stderr = open(os.devnull, "w")
+
+
 def _tell_once(problems, name, problem):
     if problems.get(name) != problem:
-        print(f"factory {name}: {common.printable(problem)}", file=sys.stderr)
+        _tell(f"factory {name}: {common.printable(problem)}")
     problems[name] = problem
 
 
 def _mark(factory, rows):
-    for place, row in enumerate(rows):
+    for place, row in enumerate(rows, 1):
         try:
-            factory.client.post(f"{PATH}/{row['id']}/read", factory.headers)
+            if factory.client.post(f"{PATH}/{row['id']}/read", factory.headers) is not None:
+                raise common.StepError("the answer has an unexpected shape")
         except common.StepError as error:
-            print(f"factory {factory.name}: {len(rows) - place} messages could not be marked as read and will come "
-                  f"again, from message {row['id']} on: {common.printable(_problem(error))}", file=sys.stderr)
-            return
+            if error.status == 404 and error.reason == "maintainer_message_not_found":
+                continue
+            refused = error.status in (400, 401, 403) and error.reason in NOT_MARKED
+            again = ("will come again, it is not marked as read" if refused else
+                     "may come again, it is not known if it is marked as read")
+            later = f" {len(rows) - place} later messages are not marked and will come again." if rows[place:] else ""
+            return _tell(f"factory {factory.name}: message {row['id']} {again}: {common.printable(_problem(error))}.{later}")
 
 
 def send(factories, args):
@@ -186,7 +204,7 @@ def send(factories, args):
         error = error if isinstance(error, common.StepError) else common.StepError("interrupted")
         problem, code = _problem(error), 1 if error.status and error.status < 500 else 2
         repeat = f" It may have been sent. Repeat it with the same text and --key {key}" if code == 2 else ""
-        print(f"factory {factory.name}: not confirmed: {common.printable(problem)}.{repeat}", file=sys.stderr)
+        _tell(f"factory {factory.name}: not confirmed: {common.printable(problem)}.{repeat}")
     try:
         if args.json:
             print(json.dumps({"result": ("sent", "refused", "unknown")[code], "factory": factory.name,
@@ -213,6 +231,7 @@ def _abandon_output():
 
 
 def main(argv=None):
+    sys.stderr = sys.stderr or open(os.devnull, "w")  # Python would write its lines into the normal output.
     parser = _Parser(prog="synth-city maintainer", description=__doc__, allow_abbrev=False,
                      formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -237,10 +256,10 @@ def main(argv=None):
         sys.stdout.reconfigure(errors="backslashreplace")
         return {"wait": wait, "send": send}[args.action](_factories(args.factory), args)
     except common.ConfigError as error:
-        print(error, file=sys.stderr)
+        _tell(error)
         return 3
     except OSError as error:
-        print(f"the output could not be written ({type(error).__name__})", file=sys.stderr)
+        _tell(f"the output could not be written ({type(error).__name__})")
         _abandon_output()
         return 3
     except KeyboardInterrupt:
