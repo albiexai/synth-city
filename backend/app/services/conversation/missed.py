@@ -69,9 +69,10 @@ class MissedSearch:
         missed = skipped = 0
         for done, link_id in enumerate(link_ids):
             try:
-                found, more = await self._read_chat(link_id, oldest, latest)
-                if found:
-                    missed += await to_the_end(self._record(link_id, found, more))
+                found, partial, stopped = await self._read_chat(link_id, oldest, latest)
+                missed += await self._record(link_id, found, partial, oldest)
+                if stopped:
+                    raise stopped
             except _Skip:
                 skipped += 1
             except _Stop:
@@ -81,15 +82,27 @@ class MissedSearch:
                 logger.warning("A Slack chat was not searched (%s)", type(error).__name__)
                 skipped += 1
         if missed or skipped:
-            logger.info("Slack: %d messages did not arrive. %d chats were not searched.", missed, skipped)
+            logger.info("Slack: %d messages did not arrive. %d chats were not searched in full.", missed, skipped)
 
-    async def _record(self, link_id: int, found: list[tuple[str, datetime]], more: bool) -> int:
-        async with self._sessions() as db:
-            return await intake.record_missed(
-                db, link_id, found, at_least=more, proved=self._channel.is_proved, now=self._clock())
+    async def _record(self, link_id: int, found: list[tuple[str, datetime]], partial: bool, oldest: datetime) -> int:
+        """Store in small groups, then tell in one notice. After a stop, the next search tells what is stored."""
 
-    async def _read_chat(self, link_id: int, oldest: datetime, latest: datetime) -> tuple[list, bool]:
-        """The id and time of each message of the owner in the window, and whether a limit left some unread."""
+        async def transaction(work, *values, **more):
+            async with self._sessions() as db:
+                return await work(db, link_id, *values, proved=self._channel.is_proved, now=self._clock(), **more)
+
+        if found:
+            async with self._sessions() as db:
+                found = await intake.unstored(db, link_id, found)
+        for start in range(0, len(found), limits.MISSED_GROUP):
+            group = found[start:start + limits.MISSED_GROUP]  # oldest first
+            if not await to_the_end(transaction(intake.store_missed, group, partial=partial)):
+                return 0
+            await _pause(limits.MISSED_GROUP_PAUSE.total_seconds())
+        return await to_the_end(transaction(intake.tell_missed, partial=partial, oldest=oldest))
+
+    async def _read_chat(self, link_id: int, oldest: datetime, latest: datetime) -> tuple[list, bool, Exception | None]:
+        """The id and time of each message of the owner in the window, whether some stay unread, and why it ended."""
         found: dict[str, datetime] = {}
         threads: list[str] = []
         tries = [0]
@@ -104,13 +117,17 @@ class MissedSearch:
                 threads.extend(message.ts for message in listed if message.has_replies)
             return following
 
-        for _ in range(limits.MISSED_HISTORY_PAGES):
-            if not (cursor := await page(cursor=cursor)):
-                break
-        unread = bool(cursor) or len(threads) > limits.MISSED_THREADS
-        for thread in threads[:limits.MISSED_THREADS]:  # one page of each
-            unread = bool(await page(thread=thread)) or unread
-        return sorted(found.items(), key=lambda entry: entry[1]), unread
+        unread, stopped = False, None
+        try:
+            for _ in range(limits.MISSED_HISTORY_PAGES):
+                if not (cursor := await page(cursor=cursor)):
+                    break
+            unread = bool(cursor) or len(threads) > limits.MISSED_THREADS
+            for thread in threads[:limits.MISSED_THREADS]:  # one page of each
+                unread = bool(await page(thread=thread)) or unread
+        except (_Skip, _Stop) as error:  # what was found until now is still told
+            unread, stopped = True, error
+        return sorted(found.items(), key=lambda entry: entry[1]), unread, stopped
 
     async def _read(self, link_id: int, tries: list[int], **window) -> tuple:
         """One page. Before each try, the link must still be its owner's and the account proved."""

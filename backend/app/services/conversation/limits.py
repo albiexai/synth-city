@@ -24,6 +24,8 @@ MISSED_THREADS = 20  # of each chat
 MISSED_TRIES = 5  # for each chat
 MISSED_LONGEST_WAIT = timedelta(hours=1)  # When Slack asks for more, the search ends.
 MISSED_READ_PAUSE = timedelta(seconds=1.5)
+MISSED_GROUP = 3  # messages that one transaction stores: about 50 ms on SQLite in a trial
+MISSED_GROUP_PAUSE = timedelta(seconds=0.1)  # so that other writers get their turn
 
 # Delivery to the terminal
 KEYSTROKE_PAUSE = timedelta(seconds=60)

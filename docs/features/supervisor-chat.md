@@ -148,7 +148,7 @@ A link connects one chat to one Supervisor. It does not expire, and **signing ou
 - A yes is refused after a lost connection or a restart of the controller since the request. A yes that the Supervisor has not claimed before a restart ends too. Answer the next request.
 - A message that you send in the first 10 seconds after a connection to Slack begins is not delivered, because the clocks of Slack and the factory can differ. You get the notice that the factory was not connected.
 - Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again.
-- The search for messages that never arrived runs only after a new connection. It does not look more than 24 hours back, in a thread that began before that time, or past 500 messages and 20 threads of a chat. A chat that Slack refuses is not searched. After a restore of the database, the notice can also count messages that did arrive.
+- The search for messages that never arrived runs only after a new connection. It does not look more than 24 hours back, in a thread that began before that time, or past 500 messages and 20 threads of a chat. When Slack refuses a part of a chat, or a limit stays, the notice says "At least". If the controller stops during the search, the notice can come after the next connection. After a restore of the database, the notice can also count messages that did arrive.
 - With **Delayed Events** on in your Slack app, Slack can send a message hours later. The factory does not deliver it.
 - A forwarded message that Slack does not mark looks typed.
 - If you remove a chat in the last moment of a delivery, that message still arrives.
