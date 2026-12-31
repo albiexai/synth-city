@@ -42,10 +42,12 @@ export interface StatusActions {
 }
 
 /** The status of one Supervisor: its badge, its facts and, for its owner, the lifecycle controls. */
-export function SupervisorStatusCard({ session, teamName, waiting, name, mine, busy, actions, notice }: {
+export function SupervisorStatusCard({ session, teamName, waiting, name, mine, busy, actions, notice, stoppedBy }: {
   session: SupervisorSession; teamName: string | null; waiting: boolean; name: string; mine: boolean; busy: boolean
   actions?: StatusActions
   notice?: ReactNode
+  /** The admin who stopped it, if the page knows the name. */
+  stoppedBy?: string
 }) {
   const owner = mine && session.my_role === 'type'
   const button = (label: string, icon: ReactNode, onClick: () => void, primary = false) => (
@@ -53,7 +55,10 @@ export function SupervisorStatusCard({ session, teamName, waiting, name, mine, b
   )
   const running = session.state === 'running'
   const ended = hasEnded(session)
-  const sentence = (ended && owner && !session.can_restart ? LAUNCH_AGAIN : SENTENCES)[session.state]
+  const stopper = stoppedBy ? `${stoppedBy}, an admin,` : 'An admin'
+  const plain = (ended && owner && !session.can_restart ? LAUNCH_AGAIN : SENTENCES)[session.state]
+  const sentence = session.stopped_by_admin_id == null ? plain
+    : plain?.replace('This Supervisor is stopped.', `${stopper} stopped this Supervisor.`)
   const startFresh = actions && button('Start fresh', <Play className="mr-2 size-4" />, () => actions.restart('plain'))
   const controls = !owner || !actions ? null
     : running ? <>{button('Restart', <RotateCcw className="mr-2 size-4" />, () => actions.restart('resume'))}{button('Stop', <Square className="mr-2 size-4" />, actions.stop)}</>

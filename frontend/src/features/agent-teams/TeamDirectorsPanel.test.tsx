@@ -320,3 +320,78 @@ it('reserves the Add yourself shortcut for admins even when the member directs t
   await panel().findByRole('combobox', { name: 'Add a Director' })
   expect(panel().queryByRole('button', { name: 'Add yourself as a Director' })).not.toBeInTheDocument()
 })
+
+const KEEPS_RUNNING = /serves only this team\. After the removal it serves no team, but it keeps running/
+const STOP_TOO = 'Remove and stop the Supervisor'
+type Fixture = { id: number; actor_id: number; owner_user_id: number; state: string; serves?: number[] | null }
+const supervisor = (over: Partial<Fixture> = {}): Fixture => ({ id: 21, actor_id: 3, owner_user_id: 1, state: 'running', serves: [7], ...over })
+
+/** The Supervisors change with the removal, as on the server: the team goes from the list of the removed person. */
+function serveSupervisors(before: Fixture[] | Response, answer = () => json({ detail: 'x' }, 500), after: Partial<Fixture> = {}) {
+  let rows = Array.isArray(before) ? before : []
+  return serve(undefined, (call) => {
+    if (call.method === 'DELETE') rows = rows.map((row) => ({ ...row, serves: row.serves?.filter((id) => id !== 7) ?? null, ...after }))
+    if (call.path === 'supervisor-sessions') return Array.isArray(before) ? json(rows) : before
+    if (call.path.endsWith('/stop')) return answer()
+    return undefined
+  })
+}
+const removeOther = async (actor: ReturnType<typeof userEvent.setup>, name: string | RegExp = 'Remove jdirector as a Director') => {
+  await actor.click(await panel().findByRole('button', { name }))
+  const dialog = screen.getByRole('dialog')
+  await waitFor(() => expect(within(dialog).queryByText(/Reading/)).toBeNull())
+  return within(dialog)
+}
+
+it.each([
+  ['an admin', 'admin', 4, 'Remove jdirector as a Director', [supervisor()], KEEPS_RUNNING, true],
+  ['a Director who is no admin', 'member', 2, 'Remove jdirector as a Director', [supervisor()], /Its owner or an admin can stop it/, false],
+  ['the owner', 'member', 2, /^Remove yourself$/, [supervisor({ owner_user_id: 2 })], KEEPS_RUNNING, true],
+  ['a second team', 'admin', 4, 'Remove jdirector as a Director', [supervisor({ serves: [7, 9] })], null, false],
+  ['another person', 'admin', 4, 'Remove jdirector as a Director', [supervisor({ owner_user_id: 2 }), supervisor({ state: 'stopped', serves: null })], null, false],
+  ['a Supervisor that starts now', 'admin', 4, 'Remove jdirector as a Director', [supervisor({ state: 'starting', serves: null })], /could not check/, false],
+  ['a failed read', 'admin', 4, 'Remove jdirector as a Director', json({ detail: 'x' }, 500), /could not check/, false],
+] as const)('says before a removal whether the Supervisor keeps running, and who may stop it: %s', async (_, role, userId, name, rows, text, offered) => {
+  Object.assign(auth, { role, userId })
+  const calls = serveSupervisors(rows as Fixture[] | Response)
+  const { actor } = show()
+  const dialog = await removeOther(actor, name)
+  if (text) expect(dialog.getByText(text)).toBeInTheDocument()
+  else expect(dialog.queryByText(/Supervisor/)).toBeNull()
+  expect(dialog.queryByRole('button', { name: STOP_TOO }) !== null).toBe(offered)
+  await actor.click(dialog.getByRole('button', { name: /^Remove (Director|myself)$/ }))
+  await waitFor(() => expect(writes(calls).map(({ method }) => method)).toEqual(['DELETE'])) // no stop without the choice
+})
+
+it.each([
+  ['stopped', {}, () => json({ state: 'stopped' }), 'The Supervisor is stopped.', 1],
+  ['still stopping', {}, () => json({ state: 'stopping' }), 'The Supervisor is still stopping.', 1],
+  ['refused', {}, () => json({ detail: 'supervisor_identity_unproven' }, 409), 'The Supervisor still runs, or its state is unknown.', 1],
+  // The list that is read after the removal decides. Only an empty one says that no team is left.
+  ['it serves another team by now', { serves: [9] }, undefined, 'The Supervisor now serves another team, so it was not stopped.', 0],
+  ['its teams are null', { serves: null }, undefined, 'The Supervisor still runs, or its state is unknown.', 0],
+  ['its teams are left out', { serves: undefined }, undefined, 'The Supervisor still runs, or its state is unknown.', 0],
+] as const)('removes first, stops only without a team, and reports the real result: %s', async (_, after, answer, text, stops) => {
+  Object.assign(auth, { role: 'admin', userId: 4 })
+  const calls = serveSupervisors([supervisor()], answer, after as Partial<Fixture>)
+  const { actor } = show()
+  const dialog = await removeOther(actor)
+  await actor.click(dialog.getByRole('button', { name: STOP_TOO }))
+  const result = within(await screen.findByRole('dialog', { name: 'jdirector is removed as a Director' }))
+  expect(result.getByText(text, { exact: false })).toBeInTheDocument()
+  expect(result.getByRole('link', { name: 'Open the Supervisor page' })).toHaveAttribute('href', '/supervisor')
+  expect(writes(calls).map(({ method }) => method)).toEqual(['DELETE', ...Array(stops).fill('POST')])
+  await actor.click(result.getAllByRole('button', { name: 'Close' })[0])
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('stops nothing when the removal is refused', async () => {
+  Object.assign(auth, { role: 'admin', userId: 4 })
+  const calls = serve(undefined, (call) => call.method === 'DELETE' ? json({ detail: { code: 'last_team_director' } }, 409)
+    : call.path === 'supervisor-sessions' ? json([supervisor()]) : undefined)
+  const { actor } = show()
+  const dialog = await removeOther(actor)
+  await actor.click(dialog.getByRole('button', { name: STOP_TOO }))
+  expect(await dialog.findByRole('alert')).toHaveTextContent('A team needs at least one Director')
+  expect(writes(calls).map(({ method }) => method)).toEqual(['DELETE'])
+})

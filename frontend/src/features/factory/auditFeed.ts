@@ -11,6 +11,8 @@ export interface FeedContext {
   teams: Record<number, string>;
   /** Agent Mail member names by member id. */
   members: Record<number, string>;
+  /** User names by user id. Absent until they are read. */
+  users?: Record<number, string>;
 }
 
 export interface FeedTeam {
@@ -100,6 +102,16 @@ const KIND_LABELS: Record<string, KindLabel> = {
   approval_decision: { action: "decided on a plan for" },
 };
 
+/** #3564: an admin stopped another person's Supervisor. The other Supervisor events have no text yet. */
+const ADMIN_STOP_ACTIONS: Record<string, string> = {
+  "supervisor_session.stop_requested": "asked to stop another person's Supervisor of",
+  "supervisor_session.stop": "stopped another person's Supervisor of",
+};
+
+export function adminStop(event: AuditEventRead): string | undefined {
+  return event.sanitized_reason === "admin_stop" ? ADMIN_STOP_ACTIONS[event.event_kind] : undefined;
+}
+
 const WORK_STATE_ACTIONS: Record<string, string> = {
   dispatched: "dispatched work on",
   escalated: "stopped work on",
@@ -187,6 +199,12 @@ export function actorName(event: AuditEventRead, members: Record<number, string>
   return "Synth City";
 }
 
+function adminName(event: AuditEventRead, users: Record<number, string> = {}): string {
+  const id = /^user:(\d+)$/.exec(event.actor_reference ?? "");
+  const name = id && users[Number(id[1])];
+  return name ? `${name} (admin)` : "An admin";
+}
+
 function teamOf(event: AuditEventRead, ctx: FeedContext): FeedTeam {
   const stored = snapshotText(event, "team_display_name");
   const key = event.team_context_key ?? null;
@@ -213,7 +231,7 @@ function subjectOf(event: AuditEventRead, team: FeedTeam): FeedSubject | null {
   const issue = snapshotText(event, "issue_number");
   const pr = snapshotText(event, "pr_number");
   const repoText = repo ? (owner ? `${owner}/${repo}` : repo) : null;
-  if (event.event_kind === "team_delete" || event.event_kind === "leader_assignment") {
+  if (event.event_kind === "team_delete" || event.event_kind === "leader_assignment" || adminStop(event)) {
     return { text: `team ${team.name}`, href: team.href };
   }
   if (issue || pr) {
@@ -249,6 +267,8 @@ export function changedFields(before: Record<string, unknown> | null | undefined
 }
 
 function actionOf(event: AuditEventRead, refused: boolean): string {
+  const stopped = adminStop(event);
+  if (stopped) return stopped;
   const label = KIND_LABELS[event.event_kind];
   if (event.event_kind === "work_lifecycle") {
     const status = event.after_values?.["dispatch_status"];
@@ -288,7 +308,7 @@ function makeRow(group: AuditEventRead[], ctx: FeedContext): FeedRow {
     key: `event-${first.id}`,
     occurredAt: first.occurred_at,
     count: group.length,
-    actor: actorName(first, ctx.members),
+    actor: adminStop(first) ? adminName(first, ctx.users) : actorName(first, ctx.members),
     action: subject ? action : action.replace(/ (of|for|on)$/, ""),
     subject,
     refused,

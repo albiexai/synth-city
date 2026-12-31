@@ -8,10 +8,13 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from app.models.database import FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession
+from app.models.database import ConversationMessage, FactoryAuditEvent, FactoryUser, OperationsFinding, SupervisorSession
+from app.services.principal import Principal
 from app.services.supervisor_sessions import reconcile, service, tmux
+from app.services.user_sessions import create_session
+from tests.conversation.conftest import link
 from tests.supervisor_sessions.test_launch import _launch, env as env
 from tests.supervisor_sessions.test_stop_restart import FakePaneProbe, _fake_runtime
 from tests.users.test_user_sessions import signin_config as signin_config
@@ -263,3 +266,24 @@ async def test_proof_guard_removal_is_visible_with_fake_identity(check, alter):
     variant = {}
     exec(compile(source.replace(check, "True"), getsourcefile(original), "exec"), vars(service), variant)
     assert variant["pane_matches"](row, probe, probe.panes(), probe.boot_id())
+
+
+async def test_reconciler_finishes_an_admins_stop_and_tells_the_owner_once(env, monkeypatch):
+    """The pane outlives the request. The page then still names the admin who began the stop."""
+    row = await _launch(env)
+    probe = FakePaneProbe(row)
+    monkeypatch.setattr(env.spawner, "kill_session", lambda name, *, supervisor: {"killed": True})
+    async with env.sessions.begin() as db:
+        await create_session(db, 2, "browser", None)
+        db.add(link(1, actor_id=row.actor_id, receives_unprompted=True))
+    admin = Principal(2, "admin", "session", "api", session_id=1)
+    async with env.sessions() as db:
+        assert (await service.stop(db, admin, row.id, probe=probe, spawner=env.spawner)).state == "stopping"
+        assert await db.scalar(select(func.count(ConversationMessage.id))) == 0, "It has not stopped yet"
+    probe.rows.clear()
+    async with env.sessions() as db:
+        for _ in range(2):
+            await reconcile.reconcile_all(db, probe=probe, now=datetime.now(timezone.utc), spawner=env.spawner)
+        found = await db.get(SupervisorSession, row.id, populate_existing=True)
+        assert (found.state, found.stopped_by_admin_id) == ("stopped", 2)
+        assert await db.scalar(select(func.count(ConversationMessage.id))) == 1
