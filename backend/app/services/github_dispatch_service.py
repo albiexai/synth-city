@@ -41,6 +41,7 @@ from app.models.schemas import MailMessageCreate, _normalize_verifier_role
 from app.services.agent_mail_service import MailDeliveryIntegrityError, agent_mail_service
 from app.services.continuation_phase_guidance import PHASE_GUIDANCE
 from app.services.agent_team_service import LAUNCH_OUTCOME_UNKNOWN, agent_team_service
+from app.services.ready_list_service import has_ready_label
 from app.services.team_communication_policy import (
     HUMAN_REVIEW_SUMMARY_GUIDANCE,
     team_communication_guidance,
@@ -1875,7 +1876,7 @@ class GithubDispatchService:
                             for loaded in (scope, preset, *preset_slots, *pending):
                                 await db.refresh(loaded)
                     continue
-            if item.first_brief_at is not None and scope.dispatch_label not in issue_labels:
+            if item.first_brief_at is not None and not has_ready_label(issue_labels, scope.dispatch_label):
                 await self._escalate_label_removed(db, item, pending_identity, scope.dispatch_label)
                 await db.commit()
                 continue

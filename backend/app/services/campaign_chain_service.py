@@ -22,6 +22,7 @@ from app.services.dependency_rules import BaseTarget, from_json
 from app.services.factory_audit_service import current_context_key
 from app.services.factory_projection_service import FactoryReadError, campaign_view, repository_query
 from app.services.issue_links_service import IssueLinks, load_links
+from app.services.ready_list_service import has_ready_label
 from app.services.work_dependencies import WorkDependencies, load_dependencies
 from app.services.work_item_states import disposition_kind
 
@@ -102,7 +103,8 @@ def _with_states(
         if groups[key] in ("under_way", "attention") or started:
             states = {"needs_attention" if groups[key] == "attention" else "under_way"}
         else:
-            states = set() if {scope.dispatch_label, scope.design_label} & set(issue.labels) else {"label_missing"}
+            labelled = scope.design_label in issue.labels or has_ready_label(issue.labels, scope.dispatch_label)
+            states = set() if labelled else {"label_missing"}
             if issue.evaluation is None:  # nobody has decided: the chain says that the links are not read
                 issue = replace(issue, links=replace(issue.links, status="unread", complete=False))
             # A pending item is judged as not started, also when the stored decision is from before.

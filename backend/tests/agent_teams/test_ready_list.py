@@ -87,6 +87,12 @@ async def test_issue_101_is_listed():
     assert before <= ready.read_started_at <= datetime.utcnow()
 
 
+async def test_the_ready_label_of_another_case_is_listed():
+    """#3670: GitHub has one label for both spellings."""
+    github = FakeGithub([issue(1, labels=[{"name": READY.upper()}]), issue(2, labels=[{"name": "other"}])])
+    assert set((await read(github)).listed) == {1}
+
+
 async def test_1200_labelled_pull_requests_do_not_hide_an_issue():
     pulls = [[issue(page * 100 + row, pull_request={}) for row in range(100)] for page in range(1, 13)]
     assert set((await read(FakeGithub(*pulls, [issue(7)]))).listed) == {7}

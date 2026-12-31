@@ -16,6 +16,7 @@ from app.models.database import GithubWorkItem, GithubWorkspace, TeamGithubScope
 from app.models.schemas import DEFAULT_HEAD_VERIFIER_ROLES, ROLE_TRIM
 from app.services.github_dispatch_service import _ineligible_owner
 from app.services.installation.engine import CheckContext, Fix
+from app.services.ready_list_service import has_ready_label
 
 from . import DATABASE_UNAVAILABLE, DEDICATED, RECOMMENDED, MachineCheck, Reading, read_database
 from .git_github import Scope, github_read, per_scope
@@ -39,7 +40,7 @@ async def _ready_label(ctx: CheckContext) -> list[Reading]:
         if problem is not None:
             return problem
         label = item.scope.dispatch_label
-        if label not in labels:
+        if not has_ready_label(labels, label):
             command = f"gh label create {shlex.quote(label)} -R {shlex.quote(item.repository)}"
             return Reading("fail", "The ready label does not exist on GitHub", {"label": label},
                            Fix(kind="command", text=command), item.subject)

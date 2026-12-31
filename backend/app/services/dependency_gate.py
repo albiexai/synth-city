@@ -28,7 +28,7 @@ from app.services.github_workspace_service import github_workspace_service
 from app.services.issue_links_service import Blocker, IssueLinks, blocker_from, read_links, total_blocked_by
 from app.services.operations_health_service import operations_health_service
 from app.services.other_factory_label_service import OTHER_FACTORY_NOTE, has_other_ready_label
-from app.services.ready_list_service import ReadyList, absent_rows, read_issue, read_ready_list
+from app.services.ready_list_service import ReadyList, absent_rows, has_ready_label, read_issue, read_ready_list
 from app.services.session_recovery import recover_session
 from app.services.unstarted_release import release_unstarted
 from app.services.work_item_states import disposition_kind
@@ -327,7 +327,7 @@ async def check_start(
         outcome = "withdraw"
     elif route.teams != {scope.preset_id}:  # with two teams for one milestone, admission gives it to neither
         outcome = "rerouted"
-    elif scope.dispatch_label not in labels:
+    elif not has_ready_label(labels, scope.dispatch_label):
         outcome = "withdraw"
     elif not started and has_other_ready_label(scope, labels):
         outcome = "other_factory"
