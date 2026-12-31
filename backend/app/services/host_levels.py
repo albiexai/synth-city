@@ -9,7 +9,7 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from time import monotonic
@@ -35,7 +35,8 @@ LIMITS = (("critical", 5 * GIB, 3), ("warning", 20 * GIB, 10))  # level, bytes, 
 BETTER_SECONDS = 300  # a level ends, or steps down, after this long with better readings only
 FIRST_READ_SECONDS = 20.0  # the longest time that the start of the controller waits for the restore and the host
 QUEUE_SECONDS = 600.0  # rounds that are not stored yet are kept and tried again for this long
-STOP_SECONDS = 5.0  # the longest time for the last attempt to store at a stop, all work together
+RETRY_SECONDS = 60.0  # waiting rounds are tried again at least this often, also when the reader gives no round
+STOP_SECONDS = 5.0  # the longest time of a stop: the reader's end, the restore and the last attempt to store
 RESTORE_LIMIT_SECONDS = 300.0  # then the restore of the stored levels is given up
 _RANK = {None: 0, "warning": 1, "critical": 2}
 
@@ -123,6 +124,7 @@ class HostLevels:
                 level.better_since = None
         self._round = clock
         if not readings:
+            self._wake(clock)
             return
         found = {row.disk.device: levels_of(row.space) for row in readings if row.space}
         folders = {row.disk.device: frozenset((folder.role, folder.path) for folder in row.disk.folders)
@@ -145,8 +147,14 @@ class HostLevels:
         levels = self.levels()
         self._untold.append(levels)
         self._rounds.append((clock, [self._reading(row, now) for row in readings], levels))
-        while clock - self._rounds[0][0] > QUEUE_SECONDS:  # the newest state stays, the oldest readings go
-            self._rounds.popleft()
+        self._wake(clock)
+
+    def _wake(self, clock: float) -> None:
+        """Age the queue and wake the writer, also after a failed round: what waits is tried again."""
+        while self._rounds and clock - self._rounds[0][0] > QUEUE_SECONDS:  # the oldest readings go first
+            _, _, levels = self._rounds.popleft()
+            if not self._rounds:  # the newest levels and holds stay, without their old readings
+                self._rounds.append((clock, [], levels))
         self._new.set()
 
     def _change(self, key: tuple[str, str], found: str | None, now: datetime, clock: float) -> None:
@@ -272,7 +280,9 @@ class HostLevels:
     async def _write(self, ended: asyncio.Event) -> None:
         """One write at a time, beside the reader: a slow database does not stop the readings."""
         while not ended.is_set():
-            await self._new.wait()
+            with suppress(TimeoutError):  # a reader that hangs gives no round for a long time
+                async with asyncio.timeout(RETRY_SECONDS):
+                    await self._new.wait()
             self._new.clear()
             if not ended.is_set():
                 await self.store()
@@ -286,17 +296,26 @@ class HostLevels:
         restore = asyncio.create_task(self._restore_at_start(_now()))
         limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._give_up, restore)
         writer = asyncio.create_task(self._write(ended), name="host-levels")
-        try:
-            async with reader.running(first_after=0):
-                first = asyncio.create_task(self._first.wait())
-                await asyncio.wait({restore, first}, timeout=FIRST_READ_SECONDS)
-                first.cancel()
-                yield
-        finally:
+        loop, stop = asyncio.get_running_loop(), None
+
+        def begin_stop() -> tuple[float, asyncio.Task]:
+            """One deadline for all that follows. The last attempt starts beside the end of the reader."""
             reader.on_readings = None
             self._stopping = True
-            last = asyncio.create_task(self._store_last(ended, writer))
-            await asyncio.wait({last}, timeout=STOP_SECONDS)
+            return loop.time() + STOP_SECONDS, asyncio.create_task(self._store_last(ended, writer))
+
+        try:
+            async with reader.running(first_after=0):  # its end has its own limits, below STOP_SECONDS together
+                try:
+                    first = asyncio.create_task(self._first.wait())
+                    await asyncio.wait({restore, first}, timeout=FIRST_READ_SECONDS)
+                    first.cancel()
+                    yield
+                finally:
+                    stop = begin_stop()
+        finally:
+            deadline, last = stop or begin_stop()
+            await asyncio.wait({last}, timeout=max(0.0, deadline - loop.time()))
             limit.cancel()
             self._give_up(restore)
             for task in (last, writer):

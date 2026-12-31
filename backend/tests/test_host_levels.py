@@ -297,12 +297,13 @@ async def test_a_slow_write_loses_no_round_and_no_start(clock, monitoring_db):  
         assert len(list(await db.scalars(select(HostReading)))) == 12
 
 
-async def test_refused_writes_keep_ten_minutes_of_rounds(clock, monitoring_db):  # noqa: F811
+async def test_refused_writes_keep_ten_minutes_of_rounds(clock, monitoring_db, monkeypatch):  # noqa: F811
     _, session, _ = monitoring_db
-    database, recorded = SimpleNamespace(down=True), []
+    database, recorded = SimpleNamespace(down=True, refused=0), []
 
     def sessions():
         if database.down:
+            database.refused += 1
             raise OSError("database")
         return session()
 
@@ -322,12 +323,44 @@ async def test_refused_writes_keep_ten_minutes_of_rounds(clock, monitoring_db): 
     assert stored == [(NOW + timedelta(minutes=minute)).replace(tzinfo=None) for minute in range(2, 13)]
     assert holds == [("8:1", "free_space")]
 
+    async def rows(model):
+        async with session() as db:
+            return len(list(await db.scalars(select(model))))
+
+    database.down = True  # a failed round after longer than the queue: the sample goes, the holds stay
+    levels.observe((disk(device="8:2", **CRITICAL),))
+    clock.seconds += 660
+    levels.observe(())
+    database.down = False
+    await levels.store()
+    assert (await rows(HostReading), await rows(HostHold)) == (11, 2)
+
+    # The running writer tries again while the reader fails: at a failed round, and by its own clock.
+    for failed_round in (True, False):
+        monkeypatch.setattr(host_levels, "RETRY_SECONDS", 60 if failed_round else 0.05, raising=False)
+        clock.seconds += 60
+        before = await rows(HostReading)
+        async with asyncio.timeout(15):
+            async with levels.running(Reader(0, disk(**CRITICAL))):
+                while await rows(HostReading) < before + 1:  # the first round is stored
+                    await asyncio.sleep(0.01)
+                database.down, refused = True, database.refused
+                clock.seconds += 60
+                levels.observe((disk(**CRITICAL),))
+                await until(lambda: database.refused > refused)
+                database.down = False
+                if failed_round:
+                    levels.observe(())
+                while await rows(HostReading) < before + 2:
+                    await asyncio.sleep(0.01)
+
 
 class Reader:
     """A reader that gives one round after `seconds`, or none. With `failed`, a failed round comes first."""
 
-    def __init__(self, seconds=None, *rows, failed=False):
+    def __init__(self, seconds=None, *rows, failed=False, slow_stop=0):
         self.seconds, self.rows, self.failed, self.on_readings = seconds, rows, failed, None
+        self.slow_stop = slow_stop
 
     @asynccontextmanager
     async def running(self, first_after=None):
@@ -337,6 +370,7 @@ class Reader:
         if self.seconds is not None:
             asyncio.get_running_loop().call_later(self.seconds, self.on_readings, self.rows)
         yield
+        await asyncio.sleep(self.slow_stop)  # the child process that takes its time to end
 
 
 async def test_the_start_waits_for_the_first_reading(monitoring_db):  # noqa: F811
@@ -457,7 +491,7 @@ async def test_a_stop_that_cannot_write_is_short_and_counts_the_lost_rounds(
         clock, monitoring_db, monkeypatch, caplog, next_reading):  # noqa: F811
     path, session, _ = monitoring_db
     stop_broken_connections_at_once(session.kw["bind"].sync_engine)  # as the engine of the application (#3185)
-    monkeypatch.setattr(host_levels, "STOP_SECONDS", 0.5)
+    monkeypatch.setattr(host_levels, "STOP_SECONDS", 3.0)
     levels, loop = recorded_levels(session, []), asyncio.get_running_loop()
 
     async def readings():
@@ -467,7 +501,7 @@ async def test_a_stop_that_cannot_write_is_short_and_counts_the_lost_rounds(
     other = sqlite3.connect(path)
     try:
         async with asyncio.timeout(20):
-            async with levels.running(Reader(0, disk(**WARNING))):
+            async with levels.running(Reader(0, disk(**WARNING), slow_stop=2.5)):
                 while not await readings():
                     await asyncio.sleep(0.01)
                 other.execute("BEGIN IMMEDIATE")  # from now the database refuses every write
@@ -475,7 +509,7 @@ async def test_a_stop_that_cannot_write_is_short_and_counts_the_lost_rounds(
                 levels.observe((disk(**CRITICAL),))
                 assert levels.holds().held == {("8:1", "free_space")}
                 stopping = loop.time()
-            assert loop.time() - stopping < 3  # the database would wait 5 seconds
+            assert loop.time() - stopping < 4.5  # one budget: the reader's 2.5 seconds are a part of it
     finally:
         other.close()
     assert [record.message for record in caplog.records if record.name == host_levels.__name__] == [
