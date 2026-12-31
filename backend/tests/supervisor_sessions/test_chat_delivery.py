@@ -170,6 +170,23 @@ async def test_empty_line_gets_text_then_one_enter(chat, provider):
 
 
 @BOTH
+async def test_no_enter_when_reading_the_last_screen_passes_the_limit(chat, monkeypatch, provider):
+    """The screen comes in time, but reading it ends after the limit. A large screen takes time to read (#3673)."""
+    held, reads = chat_delivery.box_holds, []
+    limit = chat_delivery.ENTER_WITHIN_SECONDS.get(provider, chat_delivery.TEXT_SHOWS_SECONDS)
+
+    def slow(*args, **kwargs):
+        reads.append(args)
+        if len(reads) == 3:  # the look directly before the Enter, after the two equal ones
+            chat.clock.now += limit
+        return held(*args, **kwargs)
+
+    monkeypatch.setattr(chat_delivery, "box_holds", slow)
+    assert await chat.deliver() == DeliveryResult("unclear", "text_left_in_line", "no_match")
+    assert len(reads) == 3 and "Enter" not in chat.terminal.steps
+
+
+@BOTH
 async def test_large_colourful_screen_gets_text_then_one_enter(chat, provider):
     terminal = chat.terminal
     terminal.show = lambda name: setattr(terminal, "screen", with_art(screen(provider, name)))
