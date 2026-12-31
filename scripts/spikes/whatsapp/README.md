@@ -19,6 +19,9 @@ The commands without `-dry` connect to WhatsApp. Run them only for the trial.
     go run . -dry -state /tmp/spike-dry -send 3 -every 0 -lose-answer 1
     go run . -dry -state /tmp/spike-dry -files -every 0 -download-after 1s
     go run . -dry -state /tmp/spike-dry-own -own -own-store -send 3 -every 0
+    go run . -dry -state /tmp/spike-dry-own -own -own-store -send 1 -every 0 -kill before-clear
+
+With a buffer option, the dry run uses a session file in that folder. A stand-in replaces the decryption, so it proves nothing about a real message.
 
 ## Message shapes and the receiver (#3554)
 
@@ -106,6 +109,16 @@ The library's buffer needs a folder that was marked before anything else was in 
 Use it only with numbered messages. For an own number, use `-own -own-store` and the folder of that number instead. In a second run of each, replace `-lose-answer 1` with `-kill in-handler`, and run again without it.
 
 The mark does not prove that the account is a test account. The person who runs the trial is responsible for that. The program refuses `-event-buffer` with `-own`, and in a folder without the mark.
+
+### Kill points
+
+Each needs a buffer and fires at a numbered message that gets a row. Run the same command again without `-kill`. A message of protocol 3 reaches none of them.
+
+| Option | The kill comes | After the restart, look for |
+|---|---|---|
+| `-kill before-commit` | before the decryption is committed | whether it arrives again and is `stored` |
+| `-kill after-commit` | after the commit, before the receiver | `stored` |
+| `-kill before-clear` | after the receiver, before the buffer is emptied | `refused_repeat` |
 
 ## Own number: what is accepted and stored
 
