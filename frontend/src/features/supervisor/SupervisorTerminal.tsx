@@ -53,6 +53,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
   const [unavailable, setUnavailable] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [writer, setWriter] = useState<{ sessionId: number; id: string } | null>(null)
+  const [busySession, setBusySession] = useState<number | null>(null)
   const [typeAgain, setTypeAgain] = useState(false)
   const [pasteOpen, setPasteOpen] = useState(false)
   const purpose = mayType ? 'type' : 'watch'
@@ -69,6 +70,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
       let typingOrLost = false
       function recordClose(code: number, reason: string, reconnecting: boolean) {
         setWriter(null)
+        setBusySession(null)
         setPasteOpen(false)
         setNotice('')
         setUnavailable(null)
@@ -90,11 +92,15 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
               setNotice('')
               setWriter(message.readOnly === false && connectionId ? { sessionId: id, id: connectionId } : null)
               if (message.readOnly === false) {
+                setBusySession(null)
                 typingOrLost = true
                 setTypeAgain(false)
               } else if (message.readOnly === true) {
                 typingOrLost = false
               }
+              break
+            case 'writer_status':
+              if (typeof message.busy === 'boolean') setBusySession(message.busy ? id : null)
               break
             case 'writer_busy':
               setWriter(null)
@@ -151,6 +157,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
 
   const disconnected = closed !== null && !closed.reconnecting
   const attached = connected && closed === null
+  const anotherTerminalIsTyping = mayType && attached && !typing && busySession === id
   const live = attached && unavailable === null
   function reconnect() {
     setClosed(null)
@@ -171,7 +178,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
             <Button type="button" size="sm" variant={typing ? 'ghost' : 'secondary'} aria-pressed={!typing}
               className="gap-1" onClick={() => setMode(true)} disabled={!attached}><Eye className="size-4" />Watch</Button>
             <Button type="button" size="sm" variant={typing ? 'default' : 'ghost'} aria-pressed={typing}
-              className="gap-1" onClick={() => setMode(false)} disabled={!attached}><Keyboard className="size-4" />{typeAgain ? 'Type again' : 'Type'}</Button>
+              className="gap-1" onClick={() => setMode(false)} disabled={!attached || anotherTerminalIsTyping}><Keyboard className="size-4" />{typeAgain ? 'Type again' : 'Type'}</Button>
           </div>
         ) : <span className="flex items-center gap-1.5 font-medium"><Eye className="size-4" />Watch only</span>}
         <span className={cn('inline-flex items-center gap-1.5', live ? 'text-success' : 'text-muted-foreground')}>
@@ -184,7 +191,9 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
         {mayType && <Button type="button" size="sm" variant="outline" disabled={!writerId}
           onClick={() => setPasteOpen(true)}><Image aria-hidden="true" />Paste screenshot</Button>}
       </div>
-      {notice && <p role="status" className="border-b bg-muted/40 px-4 py-2 text-sm">{notice}</p>}
+      {(anotherTerminalIsTyping || notice) && <p role="status" className="border-b bg-muted/40 px-4 py-2 text-sm">
+        {anotherTerminalIsTyping ? 'Someone else is typing' : notice}
+      </p>}
       {connected && unavailable !== null && (
         <div role="status" className="flex flex-wrap items-center gap-2 border-b border-warning/40 bg-warning/10 px-4 py-2 text-sm">
           <span><strong>Live output is unavailable.</strong> {unavailable}</span>

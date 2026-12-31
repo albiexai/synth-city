@@ -67,10 +67,10 @@ Each person does this for their own chat.
 
 1. Open **Supervisor** in the factory. In the **Chat** section, select **Link a chat**.
 2. Choose the **Chat app**.
-3. Read the two warnings in the dialog. Then select **Show the code**. If you have more than one Supervisor, the dialog now asks you to choose one. Each choice shows the teams that it serves. Choose the Supervisor for this chat, and select **Show the code** again. The code starts with `link-`. It works once, for 10 minutes.
+3. Read the warnings in the dialog. Then select **Show the code**. If you have more than one Supervisor, the dialog now asks you to choose one. Each choice shows the teams that it serves. Choose the Supervisor for this chat, and select **Show the code** again. The code starts with `link-`. It works once, for 10 minutes.
 4. The code goes into Slack, not into the factory's page. Open your workspace in Slack. Find the factory's app under **Apps** on the left, or search for the name that you gave it. Open its **Messages** tab.
 5. Send the code alone, as a new message. A forwarded or edited message does not work.
-6. Wait on the page. It says `Your Slack chat is linked.`
+6. Slack confirms with `This chat is linked to your Supervisor.` The factory page also shows that the chat is linked.
 
 Never send a code in a channel, and do not give it to another person. The person who sends it can write to your Supervisor.
 
@@ -81,6 +81,7 @@ If the page says **Chat needs a fresh start**, select **Start fresh**. A Supervi
 ## Send the first message
 
 Write an ordinary message in the same Slack chat, for example `What is the team doing?` The Supervisor answers there.
+Codex can read new messages while it works, so it may answer a short question before an earlier, longer one.
 
 - Send typed text, [images, PDF and plain text files](/features/supervisor-chat#images-and-files), alone or together. Other files, voice messages and reactions are not delivered. You get a notice.
 - A plain answer in a thread is delivered as text. The Supervisor's reply comes in the main chat. If you also select **Also send to …**, you get a notice instead. A "yes" in a thread confirms a request only in the thread of that request.

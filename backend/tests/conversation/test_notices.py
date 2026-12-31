@@ -14,7 +14,8 @@ pytestmark = pytest.mark.asyncio
 
 WORDS = "synthetic words of the owner"
 LATER = NOW + timedelta(seconds=15)
-TYPING = "Someone is typing in the terminal. Your message waits until 12:20 UTC."
+SLACK_TIME = "<!date^1798114800^{time}|12:20 UTC>"
+TYPING = f"Someone is typing in the terminal. Your message waits until {SLACK_TIME}."
 
 
 async def receive(sessions, **columns):
@@ -110,13 +111,13 @@ async def test_notice_has_no_message_text(sessions):
         await tell(sessions, message, reason, detail=WORDS)
         texts += await told(sessions, message)
     assert len(texts) == len(notices._TEXTS)
-    assert not [text for text in texts if WORDS in text or "{" in text or "  " in text]
+    assert not [text for text in texts if WORDS in text or "{" in text.replace(SLACK_TIME, "") or "  " in text]
 
 
 @pytest.mark.parametrize("reason, detail, words", [
     ("typing", None, TYPING),
-    ("narrow_terminal", "79", "It has 79 columns and needs 80. Make it wider. Your message waits until 12:20 UTC."),
-    ("no_bracketed_paste", "tmux 3.4", "this terminal runs in tmux 3.4. Your message waits until 12:20 UTC."),
+    ("narrow_terminal", "79", f"It has 79 columns and needs 80. Make it wider. Your message waits until {SLACK_TIME}."),
+    ("no_bracketed_paste", "tmux 3.4", f"this terminal runs in tmux 3.4. Your message waits until {SLACK_TIME}."),
     ("no_bracketed_paste", "tmux ", "this terminal runs in an unknown version of tmux. "),
     ("too_long", None, "longer than 4,000 characters"),
     ("too_many_files", None, "more than 5 files"),
@@ -130,6 +131,14 @@ async def test_notice_names_the_time_and_the_numbers(sessions, reason, detail, w
     message = await receive(sessions)
     await tell(sessions, message, reason, detail=detail)
     assert words in (await told(sessions, message))[0]
+
+
+async def test_wait_notice_keeps_utc_in_whatsapp(sessions):
+    async with sessions.begin() as db:
+        (await db.get_one(ConversationLink, 1)).channel = "whatsapp"
+    message = await receive(sessions)
+    await tell(sessions, message, "typing")
+    assert await told(sessions, message) == ["Someone is typing in the terminal. Your message waits until 12:20 UTC."]
 
 
 async def test_unknown_reason_is_an_error_without_its_value(sessions):

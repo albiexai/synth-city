@@ -98,7 +98,7 @@ class SlackChannel:
             return obstacle
         if part.image:
             return await self._client.share_file(link.chat_key, part.image.external_file_id)
-        return await self._client.post_message(link.chat_key, part.text, part_key=_part_key(part))
+        return await self._client.post_message(link.chat_key, part.text, part_key=_part_key(part), notice=part.notice)
 
     async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | None:
         if obstacle := await self._obstacle(link):

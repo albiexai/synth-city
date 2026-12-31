@@ -14,7 +14,7 @@ import pytest_asyncio
 from sqlalchemy import func, select
 
 from app.models.database import ConversationLink, ConversationMessage, SupervisorSession
-from app.services.conversation import channels, claims, links, replies, seen_sign, sender, signals, worker
+from app.services.conversation import channels, claims, links, outbound, replies, seen_sign, sender, signals, worker
 from app.services.conversation.slack.adapter import SlackChannel
 from app.services.conversation.slack.client import SlackClient
 from tests.conversation.conftest import ACTOR
@@ -106,7 +106,10 @@ async def test_code_links_then_message_then_reply(office):
     async with office.controller():
         async with desk.sessions.begin() as db:
             code, _ = await links.create_code(db, user_id=1, channel="slack", actor_id=ACTOR, now=desk.now)
-        await office.owner_writes(code, chat="D3")
+        sent = await office.owner_writes(code, chat="D3")
+        await office.owner_writes(code, chat="D3", at=sent)
+        await office.chats.posted.get()
+        await office.idle.get()
         await office.owner_writes(WORDS, chat="D3")
         await desk.finish()
         [text] = texts(desk)
@@ -115,9 +118,24 @@ async def test_code_links_then_message_then_reply(office):
     async with desk.sessions() as db:
         link = await db.scalar(select(ConversationLink).order_by(ConversationLink.id.desc()).limit(1))
     assert (link.account_key, link.chat_key, link.sender_key, link.owner_user_id) == ("T1:A1", "D3", "U1", 1)
-    assert [(post["channel"], post["text"]) for post in office.chats.posts] == [("D3", ANSWER)]
+    assert [(post["channel"], post["text"]) for post in office.chats.posts] == [
+        ("D3", "Synth City: This chat is linked to your Supervisor."), ("D3", ANSWER)]
     assert await office.messages() == [
-        ("in", "link_code", "failed"), ("in", "text", "answered"), ("out", "final", "sent")]
+        ("in", "link_code", "failed"), ("out", "notice", "sent"),
+        ("in", "text", "answered"), ("out", "final", "sent")]
+
+
+async def test_sender_keeps_the_date_token_in_a_factory_notice(office):
+    text = "Synth City: Your message waits until <!date^1798114800^{time}|12:20 UTC>."
+    async with office.controller():
+        await office.owner_writes(WORDS, chat="D9", user="U9")
+        async with office.desk.sessions.begin() as db:
+            link = await db.scalar(select(ConversationLink).where(ConversationLink.chat_key == "D1"))
+            await outbound.enqueue(db, link, kind="notice", body=text, now=office.desk.now)
+        await office.chats.posted.get()
+        await office.idle.get()
+    [post] = office.chats.posts
+    assert (post["channel"], post["text"]) == ("D1", text)
 
 
 @pytest.mark.parametrize("text", [WORDS, "link-ABCD2345"], ids=["text", "wrong code"])

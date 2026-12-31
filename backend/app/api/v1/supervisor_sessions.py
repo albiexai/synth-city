@@ -319,6 +319,7 @@ class _TerminalConnection:
         self.ended: asyncio.Future[tuple[int, str]] = asyncio.get_running_loop().create_future()
         self.peer_closed = False
         self.reservation: SupervisorWriterReservation | None = None
+        self.other_terminal_busy = False
         self.batch = InputBatch()
         self.heartbeat_at: float | None = None
         self.access = access_revocation.LiveConnection(
@@ -387,6 +388,17 @@ class _TerminalConnection:
             return reservation
         return None
 
+    async def report_writer_status(self) -> None:
+        if (self.purpose != "type" or self.principal.emergency_key or self.reservation is not None
+                or not await self.check_access()):
+            return
+        async with database.AsyncSessionLocal() as db:
+            busy = await writer.other_terminal_is_typing(db, session_id=self.session.id, holder_ref=self.id,
+                                                         now=datetime.utcnow())
+        if busy != self.other_terminal_busy:
+            self.other_terminal_busy = busy
+            self.offer({"type": "writer_status", "busy": busy})
+
     async def set_mode(self, read_only: bool) -> None:
         if read_only:
             if self.reservation is not None:
@@ -410,6 +422,7 @@ class _TerminalConnection:
             if acquired is None:
                 return
             self.reservation = acquired.reservation
+            self.other_terminal_busy = False
             self.heartbeat_at = asyncio.get_running_loop().time() + writer.WRITER_HEARTBEAT_SECONDS
             _notify_displaced(acquired.displaced)
             # A second acquisition can displace this writer while the first commit returns.
@@ -473,6 +486,8 @@ class _TerminalConnection:
                 self.end(frame["code"], frame["reason"])
             else:
                 await self.socket.send_json(frame)
+                if frame["type"] == "ping":
+                    await self.report_writer_status()
 
     async def run(self) -> None:
         clock = asyncio.get_running_loop().time
@@ -491,6 +506,7 @@ class _TerminalConnection:
             self.subscriber = await self.hub.subscribe(self.id)
             subscribed = True
             if await self.check_access():
+                await self.report_writer_status()
                 tasks = (asyncio.create_task(self.receive()), asyncio.create_task(self.send()))
                 try:
                     done, _ = await asyncio.wait((*tasks, self.ended), return_when=asyncio.FIRST_COMPLETED)
