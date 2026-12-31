@@ -3,8 +3,9 @@ import hashlib
 import json
 import logging
 import re
+from uuid import uuid4
 
-from sqlalchemy import Column, DateTime, Integer, Table, event, select, text
+from sqlalchemy import Column, DateTime, Integer, Table, event, select, text, update
 from sqlalchemy.exc import OperationalError
 from fastapi import Request
 from starlette.requests import HTTPConnection
@@ -994,6 +995,22 @@ async def _make_unique_index_partial(conn, name: str, definition: str) -> None:
     await conn.execute(text(f"CREATE UNIQUE INDEX {name} ON {definition}"))
 
 
+async def _add_host_level_start_ids(conn) -> None:
+    """#3439: an older table of host levels gets the column, and each level without an ID gets one that stays."""
+    from app.models.database import HostLevel
+
+    if conn.dialect.name == "postgresql":
+        await conn.execute(text("ALTER TABLE host_monitoring_levels ADD COLUMN IF NOT EXISTS start_id UUID"))
+    elif "start_id" not in await _sqlite_columns(conn, "host_monitoring_levels"):
+        await conn.execute(text("ALTER TABLE host_monitoring_levels ADD COLUMN start_id CHAR(32)"))
+    levels = HostLevel.__table__
+    keys = tuple(levels.primary_key)
+    without = levels.c.start_id.is_(None)
+    for row in (await conn.execute(select(*keys).where(without))).all():
+        same = [key == value for key, value in zip(keys, row, strict=True)]
+        await conn.execute(update(levels).where(without, *same).values(start_id=uuid4()))
+
+
 async def _backfill_supervisor_binding_source(conn) -> None:
     unclassified = "supervisor_actor_id IS NOT NULL AND supervisor_binding_source IS NULL"
     has_legacy_bindings = await conn.scalar(text(f"SELECT 1 FROM agent_team_presets WHERE {unclassified} LIMIT 1"))
@@ -1791,6 +1808,7 @@ async def init_db() -> None:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             await install_factory_instance(conn)
+            await _add_host_level_start_ids(conn)
             if conn.dialect.name == "postgresql":
                 await conn.execute(text(
                     "ALTER TABLE bridge_session_attachments ADD COLUMN IF NOT EXISTS supervisor_session_id "

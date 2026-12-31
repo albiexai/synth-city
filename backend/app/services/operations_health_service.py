@@ -12,14 +12,14 @@ diagnostic line. Never include file contents.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 from collections import Counter, deque
 from collections.abc import Collection, Mapping, Set
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
+from uuid import UUID
 
 import httpx
 from sqlalchemy import DateTime, String, and_, bindparam, cast, func, literal, or_, select, text, update
@@ -35,7 +35,6 @@ from app.models.database import (
     GithubRequiredCheckWatch,
     GithubWorkItem,
     GithubWorkspace,
-    HostLevel,
     MailMessage,
     MailTeamMember,
     OperationsFinding,
@@ -91,7 +90,7 @@ PLAN_ACK_MINUTES = 10               # an approved plan with no acknowledgement a
 SWEEP_LIMIT = 8                     # PR reads per poll for the merged check
 NOTICE_SUBJECT = "Operations finding"
 _HOST_ENDED = "The level has ended."
-_HOST_KINDS = {"warning": HOST_WARNING, "critical": HOST_CRITICAL}  # by HostLevel.level
+_HOST_KINDS = {"warning": HOST_WARNING, "critical": HOST_CRITICAL}
 _NAME_TAKEN = "another repository has also had that name"
 _SUMMARY_WINDOW = 300
 _SUMMARY_FAILURE_THRESHOLD = 10
@@ -178,6 +177,14 @@ def _visible_finding():
     return True if installation_runner.contributes_health() else OperationsFinding.kind != INSTALLATION_CHECK_FAILED
 
 
+class HostStart(NamedTuple):
+    """One start of a level of the host. Members can see all of it, so it has nothing about the source."""
+
+    start_id: UUID  # random, and the same for as long as the level lasts
+    level: str
+    started_at: datetime
+
+
 @dataclass(frozen=True)
 class _BaseMiss:
     """The merges that the last workspace of an item lacked."""
@@ -253,7 +260,7 @@ class OperationsHealthService:
         self._summary_clock = monotonic
         self._summary_sweep_after = 0.0
         self._summary_sweep = asyncio.Lock()
-        self._host_unsent: dict[str, tuple[str, str, str]] = {}  # subject -> kind, level and time of a start to store
+        self._host_unsent: dict[tuple[str, str], tuple[str, str]] = {}  # kind and subject -> level and time
         self._sweep_cursor: dict[int, int] = {}           # scope id -> last work item id the merged sweep read
         # Every write uses a session of its own, never the caller's: detection cannot discard the poll's pending
         # writes, and it cannot hold SQLite's single write lock against them. Tests replace this factory.
@@ -391,7 +398,7 @@ class OperationsHealthService:
 
     async def _add_host_notices(self, db: AsyncSession, finding: OperationsFinding, now: datetime) -> None:
         """One for each team with a Supervisor. A team without one has the finding on the Overview."""
-        teams = {f"host-level:{finding.subject}:team:{preset_id}": (preset_id, actor_id)
+        teams = {f"{finding.kind}:{finding.subject}:team:{preset_id}": (preset_id, actor_id)
                  for preset_id, actor_id in await db.execute(
                      select(AgentTeamPreset.id, AgentTeamPreset.supervisor_actor_id)
                      .where(AgentTeamPreset.supervisor_actor_id.is_not(None)).order_by(AgentTeamPreset.id))}
@@ -892,32 +899,29 @@ class OperationsHealthService:
         except Exception:  # noqa: BLE001  (diagnostics must leave the poller running)
             self._failed("campaign finish poll finding")
 
-    async def record_host_levels(self, levels: Collection[HostLevel]) -> None:
+    async def record_host_levels(self, levels: Collection[HostStart]) -> None:
         """Keep one finding for each level of the host, and tell the Supervisor of each team once when it starts.
 
         ``levels`` is the complete list of present levels: a level that is not in it has ended. A start that could
         not be stored is kept in memory, also after its end, until a later call can store it.
         """
-        present = set()
-        for level in levels:
-            if (kind := _HOST_KINDS.get(level.level)) is None:
-                continue
-            # Members can read the subject and the detail. So neither names the source, the condition or a value.
-            started = _utc_for_storage(level.started_at)
-            identity = (level.factory_id, level.source_key, level.reason, level.level, started.isoformat())
-            subject = f"host:{hashlib.sha256(repr(tuple(map(str, identity))).encode()).hexdigest()[:16]}"
-            present.add(subject)
-            self._host_unsent[subject] = (kind, level.level, f"{started:%Y-%m-%d %H:%M} UTC")
         try:
+            present = set()
+            for start_id, level, started_at in levels:
+                if (kind := _HOST_KINDS.get(level)) is None:
+                    continue
+                start = (kind, f"host:{UUID(str(start_id))}")
+                self._host_unsent[start] = (level, f"{_utc_for_storage(started_at):%Y-%m-%d %H:%M} UTC")
+                present.add(start)
             async with self._session() as db:
-                for subject, (kind, name, started_at) in tuple(self._host_unsent.items()):
-                    detail = f"The computer of the factory has a problem at the level {name} since {started_at}. "
-                    detail += "An admin must look at it." if subject in present else _HOST_ENDED
-                    await self._open(db, kind=kind, subject=subject, detail=detail)
-                    self._host_unsent.pop(subject, None)
+                for start, (level, started) in tuple(self._host_unsent.items()):
+                    detail = f"The computer of the factory has a problem at the level {level} since {started}. "
+                    detail += "An admin must look at it." if start in present else _HOST_ENDED
+                    await self._open(db, kind=start[0], subject=start[1], detail=detail)
+                    self._host_unsent.pop(start, None)
                 await self._resolve(db, [finding for kind in _HOST_KINDS.values()
                                          for finding in await self._open_findings(db, kind)
-                                         if finding.subject not in present])
+                                         if (finding.kind, finding.subject) not in present])
         except Exception:
             self._failed("levels of the host")
 

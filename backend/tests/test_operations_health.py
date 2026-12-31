@@ -42,7 +42,7 @@ from app.services.github_workspace_service import GithubWorkspaceResetError, git
 from app.services.operations_health_service import (
     ADMISSION_MISSING, ASSIGNED_MEMBER_CANNOT_WAKE, ITEM_SKIPPED, MISSING_ADMISSION_POLLS, PLAN_ACK_MINUTES,
     POLL_ROLLED_BACK, SKIPPED_POLLS, VERIFYING_AFTER_MERGE,
-    VERIFYING_AFTER_MERGE_MINUTES, OperationsHealthService,
+    VERIFYING_AFTER_MERGE_MINUTES, HostStart, OperationsHealthService,
 )
 from tests.agent_teams.ready_round import ReadyClient
 from tests.auth_clients import gated_app, member
@@ -1100,9 +1100,8 @@ def test_each_finding_kind_has_a_decision_about_its_supervisor_notice():
 
 # ---- the levels of the host (#3439) ----
 
-def _level(level="warning", *, minute=0, source="8:77 /srv/secret-disk", reason="free-space-4711"):
-    return HostLevel(factory_id=UUID(int=7), source_key=source, reason=reason, level=level,
-                     started_at=datetime(2026, 12, 31, 2, minute, 5, 678))
+def _level(level="warning", start=1):
+    return HostStart(UUID(int=start), level, datetime(2026, 12, 31, 2, 0, 5, 678))
 
 
 async def _teams(ops, *supervisors):
@@ -1159,39 +1158,63 @@ async def test_a_host_level_sends_one_message_for_each_team_with_a_supervisor(op
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_each_start_of_a_host_level_is_told_once(ops):
+    """All starts have the same clock time. Only their IDs differ."""
     await _teams(ops, 6)
-    other_disk = _level(source="8:78")
     rounds = [
         ([_level()], 1), ([_level()], 1),  # it goes on
-        ([_level("critical", minute=9)], 2), ([], 2),
-        ([_level(minute=20)], 3),  # it ended and starts again
-        ([_level(minute=20), other_disk], 4),  # another disk
-        ([_level(minute=20), other_disk, _level("normal", source="8:79")], 4),
+        ([_level("critical", 2)], 2), ([], 2),
+        ([_level(start=3)], 3),  # it ended and starts again, and the clock shows the old time
+        ([_level(start=3), _level(start=4)], 4), ([_level(start=4)], 4),  # two in one reading, one ends
+        ([_level(start=4), _level("critical", 4)], 5),  # the level counts, also with one ID
+        ([_level(start=4), _level("critical", 4), _level("normal", 5)], 5),
     ]
     for levels, messages in rounds:
         await ops.service.record_host_levels(levels)
-        assert len(await _notices(ops)) == messages
-        assert len(await _findings(ops, status="open")) == len([row for row in levels if row.level != "normal"])
+        assert len({row.delivery_key for row in await _notices(ops)}) == messages
+        assert {(row.kind, row.subject) for row in await _findings(ops, status="open")} == {
+            (f"host_{row.level}", f"host:{row.start_id}") for row in levels if row.level != "normal"}
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("aware", [False, True])
-async def test_a_new_controller_during_a_host_level_sends_nothing_again(ops, aware):
+async def test_a_new_controller_during_a_host_level_sends_nothing_again(ops):
     await _teams(ops, 6)
-    before = _level()
-    if aware:  # the row read back from the database has no time zone
-        before.started_at = before.started_at.replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=1)))
-    await ops.service.record_host_levels([before])
+    async with ops.maker() as db:
+        db.add_all([HostLevel(factory_id=UUID(int=7), source_key=source, reason="free_space", level="critical",
+                              started_at=datetime(2026, 12, 31, 2)) for source in ("one", "two")])
+        await db.commit()
+
+    async def stored():
+        async with ops.maker() as db:
+            return [HostStart(row.start_id, row.level, row.started_at) for row in await db.scalars(select(HostLevel))]
+
+    await ops.service.record_host_levels(await stored())
     restarted = OperationsHealthService()
     restarted._session = ops.maker
 
-    await restarted.record_host_levels([_level()])
-    await restarted.record_host_levels([])  # a caller that did not know the level yet
-    await restarted.record_host_levels([_level()])
+    await restarted.record_host_levels(await stored())
+    await restarted.record_host_levels([])  # a caller that did not know the levels yet
+    await restarted.record_host_levels(await stored())
 
-    assert len(await _notices(ops)) == 1
-    assert [row.status for row in await _findings(ops)] == ["resolved", "open"]
+    assert len(await _notices(ops)) == 2
+    assert [row.status for row in await _findings(ops)] == ["resolved", "resolved", "open", "open"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", [_level()._replace(start_id=None), _level()._replace(started_at=None), HostLevel()])
+async def test_a_wrong_host_level_does_not_reach_the_caller(ops, wrong, caplog):
+    await _teams(ops, 6)
+    await ops.service.record_host_levels([_level(start=8)])
+
+    await ops.service.record_host_levels([_level("critical", 9), wrong])
+    assert "operations detection failed (levels of the host)" in caplog.text
+    assert [row.status for row in await _findings(ops)] == ["open"]  # nothing is closed
+
+    await ops.service.record_host_levels([_level("critical", 9)])
+    assert [(row.kind, row.status) for row in await _findings(ops)] == [
+        ("host_warning", "resolved"), ("host_critical", "open")]
+    assert len(await _notices(ops)) == 2
 
 
 @pytest.mark.invariant
@@ -1242,8 +1265,10 @@ async def test_a_member_sees_no_folder_and_no_number_of_a_host_level(ops):
             for path in ("/api/v1/health/findings", "/api/v1/agent-mail/messages", "/api/v1/health"):
                 answer = await caller.get(path)
                 assert answer.status_code == 200 and "host_critical" in answer.text
-                for secret in ("8:77", "/srv", "secret-disk", "free-space", "4711"):
-                    assert secret not in answer.text
+            finding, = (await caller.get("/api/v1/health/findings")).json()["findings"]
+            assert finding["subject"] == f"host:{UUID(int=1)}"
+            assert finding["detail"] == ("The computer of the factory has a problem at the level critical since "
+                                         "2026-12-31 02:00 UTC. An admin must look at it.")
 
 
 # ---- atomicity and isolation ----
