@@ -162,12 +162,9 @@ def test_recovery_only_attempt_rejects_incomplete_or_invalid_identity():
 
 def test_recovery_only_attempt_requires_explicit_activation():
     assert GithubRecoveryOnlyAttempt.parse("") is None
-    parsed = GithubRecoveryOnlyAttempt.parse(
-        "1:23:875:4173e3b8851fccc8:deck/slot-6/issue-821-4173e3b8851fccc8"
-    )
-    assert parsed == GithubRecoveryOnlyAttempt(
-        1, 23, 875, "4173e3b8851fccc8", "deck/slot-6/issue-821-4173e3b8851fccc8"
-    )
+    for branch in ("deck/slot-6/issue-821-4173e3b8851fccc8", "deck/3f9a1c/slot-6/issue-821-g2"):
+        parsed = GithubRecoveryOnlyAttempt.parse(f"1:23:875:4173e3b8851fccc8:{branch}")
+        assert parsed == GithubRecoveryOnlyAttempt(1, 23, 875, "4173e3b8851fccc8", branch)
 
 
 def test_recovery_only_scheduler_refuses_invalid_configuration(monkeypatch):

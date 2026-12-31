@@ -1,4 +1,4 @@
-"""#3543: an issue with the ready labels of two factories, in whole rounds of the scheduler.
+"""#3543, #3544: two factories on one repository, in whole rounds of the scheduler: the labels and the branch names.
 
 Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests on PostgreSQL.
 """
@@ -6,7 +6,11 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
 
-from app.models.database import AgentTeamSlot, GithubWorkItem, MailMessage, MailTeamMember, TeamGithubScope
+from app.models.database import (
+    AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, MailTeamMember, TeamGithubScope,
+)
+from app.services.github_dispatch_service import github_dispatch_service
+from app.services.instance_identity import read_factory_instance_id
 from app.services.operations_health_service import operations_health_service
 from tests.agent_teams.test_delivery_records import JANUARY
 from tests.agent_teams.test_dependency_poll import AREA, READY, make_team, states, team  # noqa: F401 - with the fixture
@@ -129,3 +133,55 @@ async def test_begun_work_goes_on_and_the_leader_gets_one_message(team, status):
     assert await messages() == ([] if status == "merged" else [
         (leader_id, "Issue #1 also has the ready label of another factory")])
     assert (await lease(team)).leased_item_id == item.id
+
+
+async def characters(controller):
+    async with controller.store() as db:
+        return (await read_factory_instance_id(db)).hex[:6]
+
+
+@pytest.mark.parametrize("ours, theirs", [
+    ([THEIRS], [READY]), ([THEIRS], []), ([], [READY]), ([], []),
+], ids=["both", "ours", "theirs", "neither"])
+async def test_the_same_numbers_in_two_factories(team, other_factory, monkeypatch, ours, theirs):  # noqa: F811
+    """Issue 1 begins here. Later its label gives it to the other factory, which has the same numbers."""
+    await setting(team, *ours)
+    await setting(other_factory, *theirs)
+    assert team.ids == other_factory.ids and await characters(team) != await characters(other_factory)
+    names = set()
+    for controller, label, others in ((team, READY, ours), (other_factory, THEIRS, theirs)):
+        monkeypatch.setattr(operations_health_service, "_session", controller.store)
+        controller.github.listed = {1: []}
+        controller.github.changes[1] = labels(label, AREA)
+
+        row = (await controller.poll())[1]
+
+        factory = f"{await characters(controller)}/" if others else ""
+        name = f"deck/{factory}slot-{controller.ids.builder}/issue-1-g1"
+        assert (row.dispatch_status, row.dispatch_attempt, row.dispatch_head_ref) == ("dispatched", 1, name)
+        async with controller.store() as db:
+            brief = await db.scalar(select(MailMessage.body_markdown).where(MailMessage.subject.contains("issue #1")))
+        assert f"`git switch -c {name}`" in brief
+        names.add(name)
+    assert len(names) == (2 if ours or theirs else 1)  # without the setting: the clash that it prevents
+
+
+@pytest.mark.parametrize("before, after", [([], [THEIRS]), ([THEIRS], [])], ids=["set", "removed"])
+async def test_prepared_work_keeps_its_branch_and_a_retry_gets_the_present_form(team, before, after):  # noqa: F811
+    slot, factory = f"slot-{team.ids.builder}/issue-1-g", await characters(team)
+    old, new = (f"deck/{factory}/{slot}" if names else f"deck/{slot}" for names in (before, after))
+    await setting(team, *after)
+    await team.reserve(1)
+    item_id = (await team.seen())[1].id
+    await team.change(GithubWorkItem, item_id, dispatch_head_ref=f"{old}1")
+    team.github.listed = {1: []}
+
+    row = (await team.poll())[1]
+    assert (row.dispatch_status, row.dispatch_nonce, row.dispatch_head_ref) == ("dispatched", "nonce", f"{old}1")
+
+    await team.change(GithubWorkspace, team.ids.workspace, leased_item_id=None, leased_at=None, lease_token=None)
+    async with team.store() as db:
+        await github_dispatch_service.reset_for_retry(db, await db.get(GithubWorkItem, item_id))
+        await db.commit()
+    row = (await team.poll())[1]
+    assert (row.dispatch_status, row.dispatch_attempt, row.dispatch_head_ref) == ("dispatched", 2, f"{new}2")

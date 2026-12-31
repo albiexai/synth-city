@@ -47,20 +47,20 @@ async def test_the_progress_response_of_a_member_has_no_nonce_field_and_names_th
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenarios", [
     pytest.param((
-        "g1",
+        "deck/slot-1/issue-1-g1",
+        "deck/3f9a1c/slot-1/issue-1-g1",
     ), id="current_public_branch"),
     pytest.param((
-        NONCE,
-        "0123456789abcdef",
+        f"deck/slot-1/issue-1-{NONCE}",
+        "deck/slot-1/issue-1-0123456789abcdef",
     ), id="legacy_private_branch"),
 ])
 async def test_real_branch_lookup_keeps_the_nonce_out_of_public_refs_and_urls(scenarios):
-    for suffix in scenarios:
+    for branch in scenarios:
         with pytest.MonkeyPatch.context() as monkeypatch:
             async with _progress_database(monkeypatch) as db:
                 item, scope, preset, workspace = await seed(db)
                 item_id, preset_id = item.id, preset.id
-                branch = f"deck/slot-1/issue-1-{suffix}"
                 await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id).values(dispatch_head_ref=branch))
                 await db.commit()
                 looked_up = []
@@ -87,7 +87,7 @@ async def test_real_branch_lookup_keeps_the_nonce_out_of_public_refs_and_urls(sc
                 assert body["dispatch_nonce"] is None
                 assert looked_up == [branch]
                 assert body["publication"]["state"] == "current"
-                public_ref = branch if suffix == "g1" else None
+                public_ref = branch if branch.endswith("-g1") else None
                 assert row["dispatch_head_ref"] == public_ref
                 expected_url = f"https://github.com/{scope.repo_owner}/{scope.repo_name}/tree/{public_ref}" if public_ref else None
                 assert body["publication"]["destination_url"] == expected_url
@@ -95,7 +95,7 @@ async def test_real_branch_lookup_keeps_the_nonce_out_of_public_refs_and_urls(sc
                 for public_response in (response, cached, listing):
                     assert NONCE not in public_response.text
                     if public_ref is None:
-                        assert suffix not in public_response.text
+                        assert branch not in public_response.text and branch[-16:] not in public_response.text
 
 
 @pytest.mark.invariant

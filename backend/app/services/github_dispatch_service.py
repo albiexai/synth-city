@@ -66,6 +66,7 @@ from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.github_terminal_revision_service import TerminalRevisionContextChanged, lock_terminal_transition
+from app.services.instance_identity import read_factory_instance_id
 from app.services.other_factory_label_service import (
     OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE, has_other_ready_label, other_ready_labels,
 )
@@ -1171,12 +1172,16 @@ class GithubDispatchService:
             .correlate(None)
             .scalar_subquery()
         )
+        # Two factories count slots and attempts for themselves, so they could choose the same name (#3544). This is the
+        # only place that writes the name. Everything else must take it as it is stored.
+        factory = f"{(await read_factory_instance_id(db)).hex[:6]}/" if other_ready_labels(scope) else ""
+        head_ref = f"deck/{factory}slot-{owner_slot_id}/issue-{item.issue_number}-g"
         values = dict(
             owner_slot_id=owner_slot_id, routing_method=routing_method, dispatch_nonce=nonce,
             delivery_policy=scope_policy(scope).model_dump(mode="json"),
             delivery_policy_revision=scope.delivery_policy_revision,
             dispatch_attempt=next_attempt, unstarted_attempt=next_attempt,
-            dispatch_head_ref=literal(f"deck/slot-{owner_slot_id}/issue-{item.issue_number}-g") + cast(next_attempt, String),
+            dispatch_head_ref=literal(head_ref) + cast(next_attempt, String),
             dispatch_base_ref=base_ref, approval_round_count=1,
         )
         identity = _item_identity(item) if expected_identity is None else expected_identity
