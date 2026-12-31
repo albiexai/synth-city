@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -98,8 +99,19 @@ def _in_use(held: Row | None, idle_seconds: float) -> bool:
     return held is not None and (held.holder_kind != "terminal" or idle_seconds < KEYSTROKE_PAUSE_SECONDS)
 
 
-# Claude Code shows this in a prompt that is open above text in the input line.
-_PROMPT_OVER_TEXT = "Send or clear your message to answer"
+# Claude Code's prompt above text in the input line: its own rule, no output ("●") below it, and this row at its end.
+_RULE_ROW = re.compile(rf"(?:\x1b\[[0-9;]*m)*─{{{MIN_WIDTH},}}")
+_HINT_ROW = re.compile(r"  \x1b\[38;[0-9;]+mSend or clear your message to answer · ctrl\+s to stash\x1b\[39m$")
+_OUTPUT_ROW = re.compile(r"(?:\x1b\[[0-9;]*m)*●")
+
+
+def _prompt_over_text(provider: str, screen: str) -> bool:
+    rows = screen.split("\n")
+    rules = [index for index, row in enumerate(rows) if _RULE_ROW.match(row)]
+    if provider != "claude-code" or len(rules) < 3:
+        return False
+    prompt = rows[rules[-3] + 1:rules[-2]]  # The last two rules are the ones of the input line.
+    return len(prompt) > 2 and bool(_HINT_ROW.match(prompt[-2])) and not any(map(_OUTPUT_ROW.match, prompt))
 
 
 @dataclass(frozen=True)
@@ -117,9 +129,9 @@ async def look_for_prompt(pane: _Pane, *, sessions: Callable, provider: str, idl
     shown = read_chat_screen(provider, look.screen)
     if shown.kind != "prompt":
         return PromptLook(None if shown.kind == "unknown" else False, in_use)
-    # The reader doubts early, for the delivery. The harness's own text can look like a prompt above the input line,
-    # so there only the harness's sentence proves one. ``menu`` is a prompt that the reader does not know.
-    proven = shown.prompt != "menu" and (shown.box is None or _PROMPT_OVER_TEXT in look.screen)
+    # The reader doubts early, for the delivery: above the input line, the Supervisor's own text can look like a prompt.
+    # ``menu`` is a prompt that the reader does not know.
+    proven = shown.prompt != "menu" and (shown.box is None or _prompt_over_text(provider, look.screen))
     return PromptLook(True if proven else None, in_use)
 
 

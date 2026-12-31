@@ -28,6 +28,8 @@ pytestmark = pytest.mark.asyncio
 
 NOTICE = "Synth City: Your Supervisor asks for a permission in its terminal. Open it to answer."
 IDLE = "idle-120x40"
+LIST = ["  1. Yes, merge now", "  2. No"]
+HINT = "  \x1b[38;5;248mSend or clear your message to answer · ctrl+s to stash\x1b[39m"
 
 
 class Owner:
@@ -117,16 +119,19 @@ async def test_one_notice_after_thirty_seconds(owner, provider, prompt):
 
 @pytest.mark.parametrize(("provider", "sentence"), [
     ("claude-code", "● Do you want to proceed?"), ("codex-cli", "• Would you like to run the following command?")])
-@pytest.mark.parametrize("name", [IDLE, "working-120x40"])
-@pytest.mark.parametrize("quoted", [False, True])
-async def test_list_in_the_own_text_of_the_supervisor_is_no_prompt(owner, provider, sentence, name, quoted):
-    """Also not below the sentence of a real prompt. The delivery takes it for one, which only makes it wait."""
+@pytest.mark.parametrize("name", [IDLE, "working-120x40", "unsent_text-120x40"])
+@pytest.mark.parametrize("text", [
+    ["{}Merge now?", *LIST], ["{sentence}", *LIST], ["{sentence} Send or clear your message to answer"],
+    ["{}Send or clear your message to answer", "{sentence}", *LIST], ["{sentence}", *LIST, "", HINT]],
+                         ids=["list", "sentence", "hint in a line", "hint before", "copied hint"])
+async def test_own_text_of_the_supervisor_is_no_prompt(owner, provider, sentence, name, text):
+    """The delivery takes these texts for a prompt, which only makes it wait."""
     owner.terminal.provider = provider
     await owner.desk.change(SupervisorSession, provider=provider)
     owner.terminal.screen = above_line(
-        provider, name, [sentence if quoted else sentence[:2] + "Merge now?", "  1. Yes, merge now", "  2. No", ""])
+        provider, name, [line.format(sentence[:2], sentence=sentence) for line in [*text, ""]])
     assert read_chat_screen(provider, owner.terminal.screen).kind == "prompt"
-    await owner.looks(60)
+    await owner.looks(40)
     assert await owner.notices() == []
 
 
