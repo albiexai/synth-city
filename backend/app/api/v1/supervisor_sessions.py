@@ -469,7 +469,8 @@ class _TerminalConnection:
         limit = self.wanted_since + OLD_VIEWER_SECONDS
         try:
             done = await self.hub.resize(reservation, *self.wanted_size, end_old_viewers=clock() >= limit,
-                                         authorize=self.check_access)
+                                         authorize=self.check_access,
+                                         still_typing=lambda: self.reservation is reservation and not self.ended.done())
         except writer.WriterLost:
             self.writer_lost()
             return

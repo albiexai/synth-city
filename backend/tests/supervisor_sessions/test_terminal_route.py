@@ -54,8 +54,9 @@ class FixtureHub:
         self.writes.extend(items)
         self.watchers[reservation.holder_ref].offer({"type": "fixture_written"})
 
-    async def resize(self, reservation, cols, rows, *, end_old_viewers, authorize):
-        assert await authorize()
+    async def resize(self, reservation, cols, rows, *, end_old_viewers, authorize, still_typing):
+        assert await authorize() and still_typing()
+        self.still_typing = still_typing
         self.resizes.append((cols, rows, end_old_viewers))
         self.old_viewers = self.old_viewers and not end_old_viewers
         self.watchers[reservation.holder_ref].offer({"type": "fixture_resized", "done": not self.old_viewers})
@@ -193,10 +194,12 @@ async def test_busy_owner_tab_and_emergency_takeover(env, terminal_client):
             assert second.receive_json() == {"type": "ping"}
             assert second.receive_json() == {"type": "writer_status", "busy": False}
         assert mode(first, False) == {"type": "mode", "readOnly": False}
+        first.send_json({"type": "resize", "cols": 120, "rows": 40})
+        assert first.receive_json() == {"type": "fixture_resized", "done": True}
         with connect(client, issue(client, emergency, "type"), "type") as operator:
             operator.receive_bytes()
             assert mode(operator, False) == {"type": "mode", "readOnly": False}
-            assert first.receive_json() == {"type": "writer_lost"}
+            assert first.receive_json() == {"type": "writer_lost"} and not hub.still_typing()
             first.send_bytes(b"fixture discarded")
             assert mode(first, True) == {"type": "mode", "readOnly": True}
             client.portal.call(first_subscriber.offer, b"fixture watch output")
@@ -537,6 +540,8 @@ async def test_only_the_person_who_types_changes_the_size(env, terminal_client):
         assert hub.resizes == []
         first.send_json(size)
         assert first.receive_json() == {"type": "fixture_resized", "done": True}
+        one = next(one for one in routes._terminal_connections.values() if one.reservation)  # ended, but not cleaned up yet:
+        assert client.portal.call(lambda: (one.end(1001, "end"), bool(one.reservation), hub.still_typing())) == (None, True, False)
     assert hub.resizes == [(120, 40, False)]
 
 

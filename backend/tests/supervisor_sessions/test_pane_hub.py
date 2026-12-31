@@ -130,10 +130,12 @@ async def harness(layout, monkeypatch):
     tmux, probe = FakeTmux(), FakeProbe()
     clock = SimpleNamespace(now=0.0)
     db = SimpleNamespace(get=AsyncMock(return_value=record), commit=AsyncMock())
+    db.close = AsyncMock()
 
     @asynccontextmanager
     async def session_factory():
         yield db
+        await db.close(db)
 
     hold = AsyncMock(return_value=True)
     release = AsyncMock()
@@ -144,7 +146,7 @@ async def harness(layout, monkeypatch):
         record, layout, session_factory=session_factory, tmux=tmux, probe=probe, clock=lambda: clock.now,
     )
     yield SimpleNamespace(hub=hub, tmux=tmux, probe=probe, clock=clock, record=record, hold=hold, release=release,
-                          authorize=AsyncMock(return_value=True))
+                          authorize=AsyncMock(return_value=True), typing=SimpleNamespace(return_value=True), db=db)
     await hub.close(1001, "fixture_done")
 
 
@@ -1030,7 +1032,8 @@ async def old_and_new(harness):
 
 
 async def resize(harness, reservation, cols=120, rows=40, end_old_viewers=False):
-    return await harness.hub.resize(reservation, cols, rows, end_old_viewers=end_old_viewers, authorize=harness.authorize)
+    return await harness.hub.resize(reservation, cols, rows, end_old_viewers=end_old_viewers,
+                                    authorize=harness.authorize, still_typing=lambda: harness.typing.return_value)
 
 
 @pytest.mark.parametrize(("wanted", "size"), [
@@ -1069,14 +1072,14 @@ async def test_output_of_the_old_size_comes_before_the_new_size(harness, reserva
     assert b"finished screen" in await shown(viewer, 120, 40)
 
 
-@pytest.mark.parametrize("lost", ["hold", "authorize"])
-@pytest.mark.parametrize("step", ["numbers", "_distribute", "verify_process"])
+@pytest.mark.parametrize(("step", "lost"), [("close", "typing"), *(
+    (step, lost) for step in ("numbers", "_distribute", "verify_process") for lost in ("hold", "authorize", "typing"))])
 async def test_resize_needs_the_typing_right_and_the_access_right_before_the_change(
         harness, reservation, monkeypatch, step, lost):
-    """Another person can take over in each step before tmux gets the command. The check of the process is the last one."""
+    """Another person can take over in each step before tmux gets the command. The last one closes the database session."""
     viewers = await old_and_new(harness)
     harness.clock.now = 5
-    owner = pane_hub.PaneHub if step == "_distribute" else pane_hub._Pane
+    owner = {"_distribute": pane_hub.PaneHub, "close": harness.db}.get(step, pane_hub._Pane)
     real, done = getattr(owner, step), []
 
     async def lose(self, *args):
@@ -1093,7 +1096,7 @@ async def test_resize_needs_the_typing_right_and_the_access_right_before_the_cha
         await asyncio.sleep(0)
     with pytest.raises(writer.WriterLost):
         await waiting
-    assert resizes(harness) == [] and harness.hub.last_input_at == 0
+    assert resizes(harness) == [] and harness.hub.last_input_at == 0 and harness.tmux.size == (80, 24)
     assert [await receive(viewer) for viewer in viewers] == [b"waiting"] * 2 and len(harness.hub._subscribers) == 2
 
 

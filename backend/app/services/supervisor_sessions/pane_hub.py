@@ -718,7 +718,7 @@ class PaneHub:
 
     async def resize(
         self, reservation: SupervisorWriterReservation, cols: int, rows: int, *, end_old_viewers: bool,
-        authorize: Callable[[], Awaitable[bool]],
+        authorize: Callable[[], Awaitable[bool]], still_typing: Callable[[], bool],
     ) -> bool:
         """Give the pane the size of the window of the person who types (#3563).
 
@@ -742,9 +742,9 @@ class PaneHub:
                     if reservation.supervisor_session_id != self._pane.bound.session_id or not await authorize():
                         raise writer.WriterLost()
                     async with self._session_factory() as db:
-                        if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref,
-                                                 now=datetime.utcnow()):
-                            raise writer.WriterLost()
+                        held = await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow())
+                    if not held or not still_typing():  # a takeover can finish while the session closes
+                        raise writer.WriterLost()
                     self.last_input_at = self._resized_at = self._clock()  # as after a key, chat waits
 
                 with suppress(PaneGone):  # a lost pane also refuses the next command

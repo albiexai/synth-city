@@ -198,7 +198,7 @@ async def test_real_pane_takes_the_size_and_keeps_it_for_a_new_hub(server, layou
         viewer = await hub.subscribe("viewer")
         assert await next_size(viewer) == real_size()
         for wanted, size in (((180, 50), (180, 50)), ((40, 10), (80, 24)), ((150, 45), (150, 45))):
-            assert await hub.resize(reservation, *wanted, end_old_viewers=False, authorize=allowed)
+            assert await hub.resize(reservation, *wanted, end_old_viewers=False, authorize=allowed, still_typing=lambda: True)
             assert await next_size(viewer) == real_size() == size
     finally:
         await hub.close(1001, "fixture_done", release_writer=False)

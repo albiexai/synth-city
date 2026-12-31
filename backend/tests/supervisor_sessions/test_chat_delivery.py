@@ -496,7 +496,7 @@ async def test_the_size_changes_after_a_delivery_and_the_next_one_waits(chat, mo
 
     def ask():
         asked.append(asyncio.create_task(chat.hub.resize(
-            reservation, 200, 50, end_old_viewers=True, authorize=AsyncMock(return_value=True))))
+            reservation, 200, 50, end_old_viewers=True, authorize=AsyncMock(return_value=True), still_typing=lambda: True)))
 
     chat.terminal.at["paste", 1] = ask
     assert await chat.deliver() == DELIVERED
