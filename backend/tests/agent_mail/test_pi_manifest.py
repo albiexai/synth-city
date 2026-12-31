@@ -2,6 +2,8 @@
 import asyncio
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,6 +18,24 @@ def sync_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("script", [
+    "scripts/tool-catalog-schemas.py",
+    "scripts/generate-pi-mail-manifest.py",
+    "integrations/pi-agent-mail/sync_manifest.py",
+])
+def test_standalone_checks_without_pythonpath(script, tmp_path):
+    root = Path(__file__).resolve().parents[3]
+    result = subprocess.run(
+        [sys.executable, str(root / script), "--check"],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
 
 
 @pytest.mark.invariant
