@@ -63,8 +63,8 @@ class Factory:
 
             do_GET = do_POST = handle_one
 
-            def reply(self, status, body=None, **headers):
-                data = b"" if body is None else json.dumps(body).encode()
+            def reply(self, status, body="", **headers):
+                data = b"" if body == "" else json.dumps(body).encode()
                 self.send_response(status)
                 for key, value in {"Content-Length": len(data), **headers}.items():
                     self.send_header(key, str(value))
@@ -143,7 +143,8 @@ def run(pair, tmp_path, capsys, monkeypatch):
     (lambda f: f.silent, "no answer"),
     (lambda f: refuse(401, "maintainer_token_expired"), "the token has expired"),
     (lambda f: refuse(503, "restarting"), "HTTP 503"),
-    (lambda f: lambda handler: handler.reply(200, {"messages": [{"id": "1/../2"}]}), "unexpected shape")])
+    (lambda f: lambda handler: handler.reply(200, {"messages": [{"id": "1/../2"}]}), "unexpected shape"),
+    (lambda f: lambda handler: handler.reply(204), "not JSON")])
 def test_a_bad_factory_is_named_and_stops_nobody(pair, run, south, problem):
     north, bad = pair
     bad.answer["GET"] = south(bad)
@@ -201,12 +202,13 @@ def test_only_a_printed_message_is_marked_and_a_failed_mark_is_told(pair, run, t
     unknown = "message 1 may come again, it is not known if it is marked as read"
     for answer, said in ((refuse(401, "maintainer_token_expired"), "message 1 will come again, it is not marked as read"),
                          (refuse(401, "x"), unknown), (refuse(500, "x"), unknown), (lambda h: h.reply(200, {}), unknown),
+                         (lambda h: h.reply(202, None), unknown),
                          (lambda _: north.unread.pop(1), unknown)):
         north.answer["mark"] = answer
         code, out, err = run("wait", only="north")
         assert code == 0 and "message 1" in out and "message 2" in out
         assert said in err and "1 later messages are not marked and will come again" in err
-    assert list(north.unread) == [2]
+    assert list(north.unread) == [2] and north.marked() == [f"{ROUTE}/1/read"] * 6  # it stops at an unknown result
 
     north.write(3)
     north.answer["mark"] = refuse(404, "maintainer_message_not_found")
@@ -281,7 +283,8 @@ def test_send_names_its_target_and_its_result(pair, run):
 
 
 @pytest.mark.parametrize("answer", [
-    refuse(502, "x"), lambda handler: handler.reply(201, {}), lambda handler: None, "interrupted"])
+    refuse(502, "x"), lambda handler: handler.reply(201, {}), lambda handler: handler.reply(200, {"id": 5}),
+    lambda handler: None, "interrupted"])
 def test_an_unknown_result_gives_the_key_for_a_safe_repeat(pair, run, answer, monkeypatch):
     client = command.common.Client
     post = client.post

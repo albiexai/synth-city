@@ -172,8 +172,7 @@ def _tell_once(problems, name, problem):
 def _mark(factory, rows):
     for place, row in enumerate(rows, 1):
         try:
-            if factory.client.post(f"{PATH}/{row['id']}/read", factory.headers) is not None:
-                raise common.StepError("the answer has an unexpected shape")
+            factory.client.post(f"{PATH}/{row['id']}/read", factory.headers, 204)
         except common.StepError as error:
             if error.status == 404 and error.reason == "maintainer_message_not_found":
                 continue
@@ -196,7 +195,8 @@ def send(factories, args):
         raise common.ConfigError("the text is not UTF-8") from None
     key, number, problem, code = args.key or uuid.uuid4().hex, None, None, 0
     try:
-        answer = factory.client.post(PATH, factory.headers, {"team_id": args.team, "text": text, "idempotency_key": key})
+        answer = factory.client.post(PATH, factory.headers, 201,
+                                     {"team_id": args.team, "text": text, "idempotency_key": key})
         if not _fits(answer, {"id": int}):
             raise common.StepError("the answer has an unexpected shape")
         number = answer["id"]

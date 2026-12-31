@@ -180,17 +180,21 @@ class Client:
         url = self.base_url + path + ("?" + urllib.parse.urlencode(params) if params else "")
         return self._ask(urllib.request.Request(url, headers=headers or {}, method="GET"), timeout)
 
-    def post(self, path, headers, payload=None):
+    def post(self, path, headers, expected, payload=None):
+        """``expected`` is the one status that confirms it. With any other success the result is unknown."""
         body = b"" if payload is None else json.dumps(payload).encode()
         headers = {**headers, "Content-Type": "application/json"}
-        return self._ask(urllib.request.Request(self.base_url + path, data=body, headers=headers, method="POST"))
+        return self._ask(urllib.request.Request(self.base_url + path, data=body, headers=headers, method="POST"),
+                         expected=expected)
 
-    def _ask(self, request, timeout=None):
+    def _ask(self, request, timeout=None, expected=None):
         started = time.monotonic()
         try:
             with self._opener.open(request, timeout=timeout or TIMEOUT_SECONDS) as answer:
+                if expected not in (None, answer.status):
+                    raise StepError(f"unexpected HTTP {answer.status}")
                 body = _body(answer, started, timeout)
-                if answer.status == 204:
+                if expected == 204:
                     return None
         except urllib.error.HTTPError as error:
             raise StepError(f"HTTP {error.code}", error.code, _reason(error, started)) from None
