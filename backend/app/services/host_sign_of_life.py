@@ -152,6 +152,12 @@ class LoopProgress:
         self._limits = limits.copy()
         self._completed.clear()
 
+    def expect_optional(self, name: str, limit: float) -> None:
+        # Only the production lifespan enables monitoring; optional loops register when started.
+        if self._limits:
+            self._limits[name] = limit
+            self._completed.pop(name, None)
+
     def completed(self, name: str) -> None:
         if name in self._limits:
             self._completed[name] = self._clock()

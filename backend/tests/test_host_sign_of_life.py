@@ -266,14 +266,15 @@ async def test_memory_round_does_not_refresh_disk_reader_and_off_memory_is_exemp
 
     now = [0.0]
     fake = sign.LoopProgress(clock=lambda: now[0])
-    fake.configure({"host-memory": 180, "host-reader": 180})
+    fake.configure({"host-reader": 180})
     monkeypatch.setattr(host_levels, "loop_progress", fake)
     levels = host_levels.HostLevels(None, memory_reader=lambda: None)
-    assert levels.memory_sampling_enabled
-    assert not host_levels.HostLevels(None).memory_sampling_enabled
     observed = asyncio.Event()
     monkeypatch.setattr(levels, "observe_memory", lambda reading: observed.set())
     fake.completed("host-reader")
+    assert fake.ready()  # optional memory loop is off
+    fake.expect_optional("host-memory", 180)
+    assert not fake.ready()
     now[0] = 181
     task = asyncio.create_task(levels._sample_memory())
     try:

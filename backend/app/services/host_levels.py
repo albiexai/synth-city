@@ -222,10 +222,6 @@ class HostLevels:
                     for name, values in reading.pressure.items())
         self._enqueue_round(rows, clock)
 
-    @property
-    def memory_sampling_enabled(self) -> bool:
-        return bool(self._memory_reader)
-
     async def _sample_memory(self) -> None:
         while True:
             self.observe_memory(self._memory_reader())
@@ -406,7 +402,10 @@ class HostLevels:
         restore = asyncio.create_task(self._restore_at_start(_now()))
         limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._give_up, restore)
         writer = asyncio.create_task(self._write(ended), name="host-levels")
-        memory = asyncio.create_task(self._sample_memory(), name="host-memory") if self.memory_sampling_enabled else None
+        memory = None
+        if self._memory_reader:
+            loop_progress.expect_optional("host-memory", 180)
+            memory = asyncio.create_task(self._sample_memory(), name="host-memory")
         loop, stop = asyncio.get_running_loop(), None
 
         def begin_stop() -> tuple[float, asyncio.Task]:
