@@ -32,6 +32,7 @@ The work is in the [v4.8 milestone](https://github.com/albiexai/synth-city/miles
 
 - **Team kits:** layered harness configuration per installation, team, role or slot, provisioned into the agents' harnesses (#979).
 - **A dedicated installer** that sets up the accounts, services, sign-in and first admin of a shared factory.
+- **Installation with Docker,** to be explored: the whole factory in one container (#3683).
 - **A team's own GitHub identity** (#1964).
 - **Migration** from a Quick start install to a dedicated one, keeping users, teams and history.
 - **Push instead of poll** for clients (#1903), and heavy work off the request path (#1652), so a shared factory stays responsive with many clients.
