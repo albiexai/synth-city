@@ -1,7 +1,6 @@
 """#2707: the team summary names what someone must do about a dependency, in the words of the reader who asks."""
 from __future__ import annotations
 
-import re
 from dataclasses import replace
 from datetime import timedelta, timezone
 from types import SimpleNamespace
@@ -24,7 +23,7 @@ from tests.agent_teams.test_dependency_rules import COMPLETED, NOT_PLANNED, OPEN
 from tests.auth_clients import agent, anonymous, emergency_key
 from tests.factory.conftest import factory_store  # noqa: F401 - the fixture
 from tests.factory.test_factory_projection_reasons import (  # noqa: F401 - with the fixtures
-    CANCELLED_SECRET, decision, held, person, problems, with_secrets, world,
+    CANCELLED_SECRET, decision, held, person, problems, secrets_named, with_secrets, world,
 )
 from tests.factory.test_work_campaign_count import START, add, change, numbers, work
 
@@ -237,7 +236,8 @@ async def test_limited_reader_after_a_full_reader(world, monkeypatch, kind, full
         for caller in ((full, limited) if full_first else (limited, full)) * 2:
             answer = await summary(caller, world, pane if caller is limited else {}, cached=True)
             moments.add(answer.json()["checked_at"])
-            assert bool(re.search(r"o/other|4321|secret title", answer.text)) is (caller is full)
+            named = secrets_named(answer.json())  # the summary gives the repository and number, never the title
+            assert (all(named[:2]) if caller is full else not any(named)), named
             other = "o/other#4321" if caller is full else "an issue in another repository"
             assert [each["text"] for each in answer.json()["dependency_problems"]] == [
                 "o/other#4321 and #2 wait for each other" if caller is full else f"#2 and {other} wait for each other",
