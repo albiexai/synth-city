@@ -1,5 +1,7 @@
 """Claude native activity fixtures. No harness, credentials, or live database."""
+from collections import OrderedDict
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -414,6 +416,113 @@ def test_claude_lookback_byte_budget_stays_unknown(native, monkeypatch):
     assert sum(reads) == claude._MAX_HISTORY_BYTES
     assert len(reads) <= 8
     assert metadata.get("event_source") is None
+    for _ in range(3):
+        start = len(reads)
+        assert native["observe"]().reason == "native_history_limit"
+        assert sum(reads[start:]) <= claude._MAX_HISTORY_BYTES
+
+
+def _turn_beyond_history_limit(native, monkeypatch, *, completed):
+    monkeypatch.setattr(claude, "_TAIL_BYTES", 512)
+    monkeypatch.setattr(claude, "_MAX_HISTORY_BYTES", 4096)
+    progress = [native["row"]("user", -2, message={"role": "user", "content": [
+        {"type": "tool_result", "content": "x" * 512},
+    ]}) for _ in range(12)]
+    rows = [native["user"], native["tool"], *progress]
+    if completed:
+        rows.extend([native["end"], native["duration"]])
+    native["write"](rows)
+    assert native["log"].stat().st_size > 2 * claude._MAX_HISTORY_BYTES
+
+
+def _observe_until_proven(native, reads):
+    for _ in range(12):
+        start = len(reads)
+        provenance = {}
+        result = native["observe"](provenance=provenance)
+        assert sum(reads[start:]) <= claude._MAX_HISTORY_BYTES
+        if result.state != "unknown":
+            return result, provenance
+        assert result.reason == "native_history_limit"
+        assert "event_source" not in provenance
+    pytest.fail("The fixture's full turn was never proved within the observation budget")
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("completed", [True, False])
+def test_claude_long_snapshot_requires_ordered_proof(native, monkeypatch, completed):
+    _turn_beyond_history_limit(native, monkeypatch, completed=completed)
+    reads = _track_reads(monkeypatch)
+
+    result, provenance = _observe_until_proven(native, reads)
+
+    if completed:
+        assert (result.state, result.reason) == ("idle", "native_turn_completed")
+        assert result.observed_at == datetime.fromisoformat(native["end"]["timestamp"])
+        assert provenance["event_source"] == "claude_end_turn"
+        before = len(reads)
+        again = {}
+        assert native["observe"](provenance=again) == result
+        assert again["event_id"] == provenance["event_id"]
+        assert len(reads) == before
+    else:
+        assert (result.state, result.reason) == ("working", "native_progress")
+        assert "event_source" not in provenance
+
+
+@pytest.mark.invariant
+def test_claude_long_snapshot_requires_fresh_proof_after_restart(native, monkeypatch):
+    _turn_beyond_history_limit(native, monkeypatch, completed=True)
+    reads = _track_reads(monkeypatch)
+    original, original_provenance = _observe_until_proven(native, reads)
+    assert original.state == "idle"
+
+    # A restarted controller has no in-memory state, while Claude and its log remain in place.
+    monkeypatch.setattr(claude, "_RECOVERY", OrderedDict())
+    assert native["observe"]().reason == "native_history_limit"
+    rebuilt, rebuilt_provenance = _observe_until_proven(native, reads)
+    assert rebuilt == original
+    assert rebuilt_provenance["event_id"] == original_provenance["event_id"]
+
+    # A new long turn can already be running when the controller comes back.
+    with native["log"].open("a") as stream:
+        prompt = native["row"]("user", -.4, message={"role": "user", "content": "More fixture work."})
+        stream.write(json.dumps(prompt) + "\n")
+        for _ in range(12):
+            progress = native["row"]("assistant", -.1, message={
+                "role": "assistant", "stop_reason": "tool_use", "content": "x" * 512,
+            })
+            stream.write(json.dumps(progress) + "\n")
+    monkeypatch.setattr(claude, "_RECOVERY", OrderedDict())
+    assert native["observe"]().reason == "native_history_limit"
+    current, current_provenance = _observe_until_proven(native, reads)
+    assert current.state == "working"
+    assert "event_source" not in current_provenance
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("change", ["replace", "truncate", "rewrite"])
+def test_claude_changed_snapshot_drops_retained_proof(native, monkeypatch, change):
+    _turn_beyond_history_limit(native, monkeypatch, completed=True)
+    reads = _track_reads(monkeypatch)
+    original, _ = _observe_until_proven(native, reads)
+    assert original.state == "idle"
+    log = native["log"]
+    if change == "replace":
+        replacement = log.with_suffix(".replacement")
+        replacement.write_bytes(log.read_bytes())
+        replacement.replace(log)
+    elif change == "truncate":
+        native["write"]()
+    else:
+        original_stat = log.stat()
+        log.write_bytes(log.read_bytes().replace(b"xxx", b"yyy", 1))
+        os.utime(log, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+
+    provenance = {}
+    result = native["observe"](provenance=provenance)
+    assert (result.state, result.reason) == ("unknown", "binding_changed")
+    assert "event_source" not in provenance
 
 
 @pytest.mark.invariant
