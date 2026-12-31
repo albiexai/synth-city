@@ -58,6 +58,7 @@ async def _make_timed_attempt(db, monkeypatch, tmp_path):
     scope.enabled = True
     slots = list((await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == scope.preset_id).order_by(AgentTeamSlot.position))).all())
     item.created_at = item.updated_at = item.dispatched_at = START
+    item.first_brief_at = START
     workspace = GithubWorkspace(scope_id=scope.id, path=str(tmp_path), leased_item_id=item.id,
                                 lease_token="timeout-fixture", leased_at=START, lease_last_owner_contact_at=START)
     db.add(workspace)

@@ -8,9 +8,11 @@ import logging
 import re
 import secrets
 import subprocess
-from collections.abc import AsyncIterator, Awaitable, Collection, Iterable
+from collections.abc import AsyncIterator, Awaitable, Collection, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from sqlalchemy import ColumnElement, String, and_, cast, exists, func, literal, or_, select, update
@@ -120,6 +122,32 @@ _START_IDENTITY_FIELDS = (
     "dispatch_nonce", "dispatch_attempt", "dispatch_head_ref", "dispatch_base_ref", "dispatched_at",
     "created_at", "handoff_state", "handoff_target_slot_id",
 )
+
+# The supported factory has one controller process. Across its concurrent rounds,
+# age is never evidence that a running start has ended. After a restart, allow
+# four hours for the old start's bounded git, helper, HTTP and round operations.
+_START_RECOVERY_GRACE = timedelta(hours=4)
+_CONTROLLER_STARTED = monotonic()
+_ACTIVE_STARTS: set[int] = set()
+_LOCAL_CLAIMS: dict[tuple[int, int], tuple[datetime, int, str]] = {}
+_UNKNOWN_START_EFFECTS: dict[int, float] = {}
+
+
+def _quarantine_start_effects(item_id: int) -> None:
+    _UNKNOWN_START_EFFECTS.setdefault(item_id, monotonic() + _START_RECOVERY_GRACE.total_seconds())
+    logger.warning("unbriefed_claim_retained item_id=%s reason=acquisition_cancelled_or_changed", item_id)
+
+
+@contextmanager
+def _exclusive_start(item_id: int) -> Iterator[bool]:
+    if item_id in _ACTIVE_STARTS:
+        yield False
+        return
+    _ACTIVE_STARTS.add(item_id)
+    try:
+        yield True
+    finally:
+        _ACTIVE_STARTS.discard(item_id)
 
 
 def _what_is_polled(scope: TeamGithubScope) -> tuple[str, str, str, str, frozenset[str]]:
@@ -1562,6 +1590,9 @@ class GithubDispatchService:
         await context_key_for(db, "team", preset_id)
         await context_key_for(db, "scope", scope_id)
         await context_key_for(db, "item", item_id)
+        # Record this exact claim before commit, including when the commit's
+        # acknowledgement is lost. A rollback leaves no matching claim to recover.
+        _LOCAL_CLAIMS[(scope_id, item_id)] = (item.dispatched_at, owner_slot_id, routing_method)
         await db.commit()
         return True
 
@@ -1706,6 +1737,99 @@ class GithubDispatchService:
             )
         return handled
 
+    async def _recover_unbriefed_claims(self, db: AsyncSession, scope: TeamGithubScope) -> list[int]:
+        """Return abandoned claims before selecting new work. A recovered item starts in a later round."""
+        from app.services.github_coordination_service import hold_code
+        from app.services.start_evidence import classify_start, read_start_evidence
+        from app.services.unstarted_release import release_unstarted, reservation_of
+
+        scope_id = scope.id
+        observed_at = datetime.utcnow()
+        rows = (await db.scalars(select(GithubWorkItem).where(
+            GithubWorkItem.scope_id == scope_id, GithubWorkItem.dispatch_status == "dispatched",
+            GithubWorkItem.first_brief_at.is_(None),
+        ).execution_options(populate_existing=True))).all()
+        claims = {item.id: (item.dispatched_at, item.owner_slot_id, item.routing_method) for item in rows}
+        for key in list(_LOCAL_CLAIMS):
+            if (key[0] == scope_id and key[1] not in _ACTIVE_STARTS and _LOCAL_CLAIMS[key][0] < observed_at
+                    and claims.get(key[1]) != _LOCAL_CLAIMS[key]):
+                del _LOCAL_CLAIMS[key]
+        handled = []
+        for item_id, until in list(_UNKNOWN_START_EFFECTS.items()):
+            if monotonic() >= until:
+                del _UNKNOWN_START_EFFECTS[item_id]
+        for item in rows:
+            with _exclusive_start(item.id) as exclusive:
+                if not exclusive or hold_code():
+                    continue
+                item_id = item.id
+                try:
+                    await db.refresh(item)
+                    when = item.dispatched_at
+                    if when is None or item.owner_slot_id is None or not item.routing_method:
+                        logger.warning("unbriefed_claim_retained item_id=%s reason=incomplete_claim", item_id)
+                        continue
+                    local_claim = _LOCAL_CLAIMS.get((scope_id, item_id)) == (when, item.owner_slot_id, item.routing_method)
+                    if not local_claim and (
+                            datetime.utcnow() - when < _START_RECOVERY_GRACE
+                            or monotonic() - _CONTROLLER_STARTED < _START_RECOVERY_GRACE.total_seconds()):
+                        continue
+                    workspace = await github_workspace_service.get_leased_workspace(db, item_id)
+                    if workspace is not None:
+                        await db.refresh(workspace)
+                    reservation = reservation_of(item, workspace)
+                    helper = github_workspace_service.group_access_state(item_id, reservation.acquisition)
+                    if helper == "live":
+                        continue
+                    if helper == "unknown":
+                        _quarantine_start_effects(item_id)
+                    if item_id in _UNKNOWN_START_EFFECTS:
+                        continue
+                    evidence = next(((row, facts) for row, facts in await read_start_evidence(db)
+                                     if row.id == item_id), None)
+                    fences = (
+                        GithubWorkItem.brief_message_id.is_(None), GithubWorkItem.ack_received_at.is_(None),
+                        GithubWorkItem.ack_evidence_message_id.is_(None), GithubWorkItem.ack_approver_member_id.is_(None),
+                        GithubWorkItem.launch_id.is_(None), GithubWorkItem.pr_number.is_(None),
+                        GithubWorkItem.active_scope_revision == 0, GithubWorkItem.handoff_state.is_(None),
+                        GithubWorkItem.retry_requested_at.is_(None), GithubWorkItem.escalation_reason.is_(None),
+                        GithubWorkItem.retry_count == 0, ~exists(select(GithubApprovalRequest.id).where(
+                            GithubApprovalRequest.work_item_id == item_id)),
+                        GithubWorkItem.unstarted_attempt.is_not_distinct_from(item.unstarted_attempt),
+                        GithubWorkItem.approval_round_count == item.approval_round_count,
+                    )
+                    await db.refresh(item)
+                    current_workspace = await github_workspace_service.get_leased_workspace(db, item_id)
+                    if current_workspace is not None:
+                        await db.refresh(current_workspace)
+                    if (hold_code() or reservation != reservation_of(item, current_workspace)
+                            or item.dispatch_status != "dispatched" or item.first_brief_at is not None):
+                        continue
+                    if (not local_claim and current_workspace is not None and current_workspace.leased_at is not None
+                            and datetime.utcnow() - current_workspace.leased_at < _START_RECOVERY_GRACE):
+                        continue
+                    attempt_state(item)  # a partially prepared attempt is unknown, and leaves its lease
+                    if (evidence is None or classify_start(*evidence) != "not_started"
+                            or not await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.id == item_id, *fences))
+                            or current_workspace is not None and (
+                                current_workspace.scope_id != scope_id or current_workspace.leased_at is None
+                                or not current_workspace.lease_token
+                                or current_workspace.leased_owner_pid is not None
+                                or current_workspace.leased_owner_proc_start is not None
+                                or current_workspace.lease_last_owner_contact_at is not None)):
+                        logger.warning("unbriefed_claim_retained item_id=%s reason=unknown_start_evidence", item_id)
+                        continue
+                    if hold_code():
+                        continue
+                    handled.append(item_id)
+                    if await release_unstarted(db, scope, replace(reservation, own_claim=True),
+                            then=dict(dispatch_status="pending", pending_reason=None, status_note=None), only_if=fences):
+                        _LOCAL_CLAIMS.pop((scope_id, item_id), None)
+                except Exception as error:  # no failed read/write proves that the reservation can be released
+                    await recover_session(db, error, discard=True)
+                    logger.warning("unbriefed_claim_retained item_id=%s error_type=%s", item_id, type(error).__name__)
+        return handled
+
     async def _escalate_label_removed(
         self, db: AsyncSession, item: GithubWorkItem, identity: tuple, label: str,
     ) -> None:
@@ -1789,6 +1913,15 @@ class GithubDispatchService:
         require_autonomy: bool = False,
         *, gate_round: GateRound,
     ) -> None:
+        """Only issues admitted by the dependency gate in this round can start."""
+        with ExitStack() as active:
+            await self._dispatch_pending(db, scope, preset_slots, classify, launcher, require_autonomy,
+                                         gate_round=gate_round, active=active)
+
+    async def _dispatch_pending(
+        self, db: AsyncSession, scope: TeamGithubScope, preset_slots: list[AgentTeamSlot],
+        classify, launcher, require_autonomy: bool, *, gate_round: GateRound, active: ExitStack,
+    ) -> None:
         """``gate_round``: only what the dependency gate let go in this round starts, and each issue is read again."""
         from app.services.dependency_hold_service import waiting_item
 
@@ -1805,6 +1938,7 @@ class GithubDispatchService:
             await self._advance_queued_handoffs(db, scope, require_autonomy=require_autonomy)
         # Before the pause and Leader checks: this only gives back, and those must not hide the reason.
         release_retried = await self._retry_failed_releases(db, scope)
+        release_retried.extend(await self._recover_unbriefed_claims(db, scope))
         still_reserved = GithubWorkItem.pending_reason.is_not_distinct_from(WORKSPACE_NOT_RELEASED)
         pause = select(AgentTeamPreset.id).where(
             AgentTeamPreset.id == scope.preset_id, AgentTeamPreset.dispatch_paused.is_(True),
@@ -1872,6 +2006,7 @@ class GithubDispatchService:
         busy_slots: set[int] = set()
         session_notes: dict[int, str | None] = {}
         for item in pending:
+            active.close()
             # A discovery failure or lost pane stays unsafe for this poll.
             # Recheck previously clear slots for each later item.
             session_notes = {slot_id: note for slot_id, note in session_notes.items() if note is not None}
@@ -2003,6 +2138,8 @@ class GithubDispatchService:
             issue_details_by_number[item.issue_number] = check.issue  # for the brief
             # Claim before acquire/reset/configure. A second invocation cannot
             # reset a workspace already used by a committed start intent.
+            if not active.enter_context(_exclusive_start(item.id)):
+                continue
             if not await self._claim_dispatch_start(
                 db, scope, item, owner_slot_id=owner_slot_id,
                 routing_method=method, require_autonomy=require_autonomy, checked=waiting,
@@ -2011,7 +2148,13 @@ class GithubDispatchService:
                     busy_slots.add(owner_slot_id)
                 continue
             start_identity = _item_identity(item)
-            workspace = await github_workspace_service.acquire(db, scope, item)
+            item_id = item.id
+            try:
+                workspace = await github_workspace_service.acquire(db, scope, item)
+            except asyncio.CancelledError:
+                if github_workspace_service.group_access_state(item_id) in ("absent", "unknown"):
+                    _quarantine_start_effects(item_id)
+                raise
             if workspace is None:
                 from app.services.github_workspace_readiness import explain_workspace_wait
 
@@ -2129,6 +2272,8 @@ class GithubDispatchService:
                     start=CheckedStart(check, polled, scope.preset_id, acquisition, require_autonomy,
                                        waiting.reservation.mark_event_id),
                 )
+                if item.first_brief_at is not None:
+                    _LOCAL_CLAIMS.pop((scope.id, item.id), None)
                 if not await self._start_remains_current(
                     db, scope, item, prepared_identity, workspace, acquisition,
                     require_autonomy=require_autonomy,
@@ -3990,6 +4135,8 @@ class GithubDispatchService:
             db,
             GithubWorkItem.scope_id == scope.id,
             GithubWorkItem.dispatch_status == "dispatched",
+            # Unbriefed claims belong to the start/release pass, not owner-contact timers.
+            GithubWorkItem.first_brief_at.is_not(None),
             GithubWorkItem.pr_number.is_(None),
             GithubWorkItem.active_scope_revision == 0,
             or_(GithubWorkItem.handoff_state.is_(None), GithubWorkItem.handoff_state == "accepted"),
