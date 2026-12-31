@@ -742,12 +742,15 @@ describe("guided repository setup", () => {
   );
 
   // invariant
-  it("shows an external collision for a scope resumed by team activation and requires acknowledgement", async () => {
+  // The controller compares ready labels with casefold(): GitHub has one label for both spellings (#3731).
+  it.each([
+    ["shared-label", "shared-label"], ["shared-label", "Shared-Label"], ["straße", "STRASSE"],
+  ])("shows an external collision for a scope resumed by team activation and requires acknowledgement (%s, %s)", async (ours, theirs) => {
     const team = teamFixture(false);
     const externalTeam = { id: 20, name: "External team", autonomy_enabled: true, leader_slot_id: 201, updated_at: "2026-10-05T00:00:00Z", slots: [] };
     const ownScope = scopeFixture(55, 12, false, "synthetic-product", "albiex-synth-city-ready");
-    const sibling = scopeFixture(56, 12, true, "other-repo", "shared-label");
-    const external = scopeFixture(77, 20, true, "other-repo", "shared-label");
+    const sibling = scopeFixture(56, 12, true, "other-repo", ours);
+    const external = scopeFixture(77, 20, true, "other-repo", theirs);
     const allScopes = [ownScope, sibling, external];
     mocks.apiClient.mockImplementation((endpoint: string) => {
       if (endpoint.startsWith("factory/setup-preflight")) return Promise.resolve({
@@ -775,6 +778,26 @@ describe("guided repository setup", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: /Prospective overlap/ }));
     expect(screen.getByRole("button", { name: "Switch on the team" })).toBeEnabled();
     expect(mocks.updateAgentTeamPreset).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Albiex-Synth-City-Ready", "team 20/scope 77"],
+    ["albıex-synth-city-ready", "none found in loaded data"], // casefold() keeps the dotless i apart from i
+  ])("names a potential overlap for the ready label %s as the controller does", async (label, expected) => {
+    mockReadyPreflightAndRoster();
+    const externalTeam = { id: 20, name: "External team", autonomy_enabled: true, leader_slot_id: 201, updated_at: "2026-10-05T00:00:00Z", slots: [] };
+    mocks.fetchAgentTeamPresets.mockResolvedValue({ presets: [externalTeam] });
+    mocks.fetchTeamGithubScopes.mockResolvedValue({ scopes: [scopeFixture(77, 20, true, "synthetic-product", label)] });
+    render(<MemoryRouter><RepositorySetupPage /></MemoryRouter>);
+    fireEvent.change(screen.getByLabelText("Repository owner"), { target: { value: "example" } });
+    fireEvent.change(screen.getByLabelText("Repository name"), { target: { value: "synthetic-product" } });
+    fireEvent.change(screen.getByLabelText("Primary checkout path"), { target: { value: "/synthetic/checkout" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check access and labels" }));
+    const next = screen.getByRole("button", { name: "Continue to configuration" });
+    await waitFor(() => expect(next).toBeEnabled());
+    fireEvent.click(next);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(screen.getByText(/Potential enabled overlaps/)).toHaveTextContent(expected);
   });
 
   // invariant

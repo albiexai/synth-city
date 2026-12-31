@@ -182,6 +182,12 @@ function buildActivationSnapshot(scopes: TeamGithubScope[], teams: AgentTeamPres
   });
 }
 
+// Compares ready labels as the controller does with Python's casefold(): upper case between two lower cases gives
+// the same pairs, for example "straße" and "STRASSE". casefold() keeps the dotless i apart from i, so it stays.
+function foldLabel(label: string) {
+  return label.split("\u0131").map((part) => part.toLowerCase().toUpperCase().toLowerCase()).join("\u0131");
+}
+
 function findActivationOverlaps(
   targets: TeamGithubScope[], scopes: TeamGithubScope[], teams: AgentTeamPreset[],
 ): ScopeOverlap[] {
@@ -200,7 +206,7 @@ function findActivationOverlaps(
       if (!targetIds.has(first.id) && !targetIds.has(second.id)) continue;
       if (first.repo_owner.toLowerCase() !== second.repo_owner.toLowerCase() ||
           first.repo_name.toLowerCase() !== second.repo_name.toLowerCase() ||
-          first.dispatch_label !== second.dispatch_label) continue;
+          foldLabel(first.dispatch_label) !== foldLabel(second.dispatch_label)) continue;
       // An active collision exists now. A prospective overlap appears after this action.
       const active = first.enabled && second.enabled &&
         activeTeamIds.has(first.preset_id) && activeTeamIds.has(second.preset_id);
@@ -638,7 +644,8 @@ function RepositorySetup({ address }: { address: string | null }) {
   };
   const matchingOverlap = useMemo(() => scopes.filter((item) =>
     item.enabled && item.repo_owner.toLowerCase() === draft.owner.trim().toLowerCase() &&
-    item.repo_name.toLowerCase() === draft.repo.trim().toLowerCase() && item.dispatch_label === draft.dispatch.trim()
+    item.repo_name.toLowerCase() === draft.repo.trim().toLowerCase() &&
+    foldLabel(item.dispatch_label) === foldLabel(draft.dispatch.trim())
   ), [scopes, draft.owner, draft.repo, draft.dispatch]);
 
   async function checkPrerequisites() {
