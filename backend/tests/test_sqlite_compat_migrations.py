@@ -2665,6 +2665,29 @@ async def test_supervisor_writer_reservations_arrive_with_their_live_writer_inde
 
 
 @pytest.mark.asyncio
+async def test_the_maintainer_table_reaches_an_older_database_with_one_active_row():
+    """#3228: a database from v4.7 gets the table at startup, and its index alone refuses a second active maintainer."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("DROP TABLE factory_maintainers"))
+            for _ in range(2):
+                await conn.run_sync(Base.metadata.create_all)
+                await _run_sqlite_compat_migrations(conn)
+            row = ("INSERT INTO factory_maintainers (display_name, token_sha256, created_at, token_issued_at, "
+                   "expires_at, ended_at) VALUES ('Fixture', :digest, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, "
+                   "CURRENT_TIMESTAMP, :ended)")
+            for digest in ("first", "second"):
+                await conn.execute(text(row), {"digest": digest, "ended": datetime(2026, 12, 31)})
+            await conn.execute(text(row), {"digest": "active", "ended": None})
+            with pytest.raises(IntegrityError):
+                await conn.execute(text(row), {"digest": "second-active", "ended": None})
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_conversation_tables_and_chat_revision_reach_an_older_database():
     """#2739: a database from before v4.7 gets the five tables, and a session that was there has no chat."""
     tables = [f"conversation_{name}" for name in ("confirmations", "parts", "messages", "link_codes", "links")]
