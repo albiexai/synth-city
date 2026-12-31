@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -22,18 +22,20 @@ import mcp_shim.agent_mail_server as shim
 from app.api.v1 import read_authority
 from app.config import settings
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, Campaign, DependencyDisplayDecision, GithubRepositoryName, GithubWorkItem,
-    TeamGithubScope,
+    AgentTeamPreset, AgentTeamSlot, Campaign, DependencyDisplayDecision, GithubApprovalRequest,
+    GithubAttemptScopeRevision, GithubRepositoryName, GithubWorkItem, MailMessage, TeamGithubScope,
 )
 from app.services import factory_projection_service as projection
-from app.services import shared_read_cache, work_dependencies
+from app.services import end_times, heavy_read_admission as admission_module, host_settings, shared_read_cache, work_dependencies
 from app.services.dependency_projection import HIDDEN_TEXT
 from app.services.dependency_rules import BaseTarget, HoldReason, to_json
 from app.services.github_dispatch_service import (
     ESCALATION_REASONS, RESTORING_HOST_HOLDS_NOTE, github_dispatch_service,
 )
 from app.services.host_levels import Holds, host_levels
+from app.services.host_memory import MEMORY_KEY
 from app.services.issue_links_service import Blocker
+from app.services.operations_health_service import operations_health_service
 from app.services.supervisor_caller import SESSION_HEADER, SupervisorCaller
 from tests.agent_teams.test_dependency_rules import NOT_PLANNED, OPEN, issue, judge
 from tests.auth_clients import admin, agent, anonymous, emergency_key, gated_app, member
@@ -208,6 +210,135 @@ async def test_work_that_the_host_holds_says_why(world, monkeypatch, as_person):
         1: DISK_WAIT, 2: MEMORY_WAIT, 3: UNREAD_WAIT}
     assert rows[4]["reason_code"] == "owner_ack_required" and rows[6]["reason_code"] == "dependency_hold"
     assert {rows[number]["actor"] for number in (1, 2, 3)} == {"unknown"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_person", [member, admin])
+@pytest.mark.parametrize("settled_baseline", [False, True])
+async def test_approved_continuation_waits_for_host_before_delivery(factory_store, monkeypatch, as_person, settled_baseline):
+    read_clock = 0.0
+    monkeypatch.setattr(shared_read_cache, "READ_TTL_SECONDS", 0)
+    monkeypatch.setattr(shared_read_cache, "monotonic", lambda: read_clock)
+    monkeypatch.setattr(admission_module, "monotonic", lambda: read_clock)
+    monkeypatch.setattr(shared_read_cache, "heavy_read_admission", admission_module.HeavyReadAdmission())
+    monkeypatch.setattr(operations_health_service, "_session", factory_store.maker)
+    monkeypatch.setattr(projection, "hold_code", lambda: None)
+    policy = host_settings.current().model_copy(update={"hold_memory": True, "memory_min_mb": 1024})
+    monkeypatch.setattr(host_settings, "current", lambda: policy)
+    exceptions = frozenset()
+    monkeypatch.setattr(host_levels, "exceptions", lambda: exceptions)
+    observe = Mock()
+    monkeypatch.setattr(end_times, "observe_host_hold", observe)
+    holds = Holds(False, frozenset({("private-device", "free_space")}))
+    available = 1
+    monkeypatch.setattr(host_levels, "holds", lambda: holds)
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: available)
+    ids = factory_store.ids
+    now = projection.utc_now().replace(tzinfo=None)
+    async with factory_store.maker() as db:
+        item = await db.get(GithubWorkItem, ids.by_status["escalated"])
+        revision = await db.get(GithubAttemptScopeRevision, ids.revision)
+        reason = "integration_update_conflict" if settled_baseline else "review_rounds_exhausted"
+        item.escalation_reason = reason
+        item.owner_slot_id = revision.owner_slot_id
+        if settled_baseline:
+            revision.status, revision.origin_kind, revision.completed_at = "completed", "scope_amendment", now
+            item.active_scope_revision = revision.revision
+            revision = GithubAttemptScopeRevision(work_item_id=item.id, dispatch_nonce=item.dispatch_nonce,
+                revision=revision.revision + 1, owner_slot_id=revision.owner_slot_id, owner_member_id=revision.owner_member_id,
+                phase="implementation", execution_target="workspace", summary=PRIVATE, allowed_paths=[], allowed_actions=[],
+                allowed_commands=[], prohibited_actions=[], tool_fallbacks={}, baseline_head_sha="a" * 40,
+                baseline_tree_sha="b" * 40, originating_escalation_reason=reason, expected_workspace_id=ids.workspace,
+                expected_lease_token_hash=PRIVATE, max_failed_heads=1)
+            db.add(revision)
+        else:
+            item.active_scope_revision = 0
+        revision.originating_escalation_reason = reason
+        revision.status = "approved"
+        revision.approved_at, revision.expires_at = now, now + timedelta(hours=1)
+        decision = MailMessage(body_markdown=PRIVATE)
+        db.add(decision)
+        await db.flush()
+        approval = GithubApprovalRequest(work_item_id=item.id, request_kind="continuation",
+            dispatch_nonce=item.dispatch_nonce, approval_round=1, owner_member_id=revision.owner_member_id,
+            leader_member_id=ids.members[2], request_fingerprint=PRIVATE, status="approved",
+            scope_revision_id=revision.id, decision_message_id=decision.id)
+        db.add(approval)
+        await db.flush()
+        revision.approval_request_id = approval.id
+        item_id, number, scope = item.id, item.issue_number, item.scope_id
+        revision_id, approval_id, decision_id = revision.id, approval.id, decision.id
+        await db.commit()
+
+    async def shown(caller):
+        nonlocal read_clock
+        # Refill the real read budget independently of test-machine speed.
+        read_clock += 60
+        listing = await caller.get(WORK, params={"scope_id": scope, "issue_number": number})
+        read_clock += 60
+        detail = await caller.get(f"{WORK}/{item_id}")
+        assert listing.status_code == detail.status_code == 200, (listing.text, detail.text)
+        row, = listing.json()["items"]
+        result = row["waiting"]
+        assert result == detail.json()["work_item"]["waiting"]
+        if settled_baseline:
+            for projected in (row, detail.json()["work_item"]):
+                assert projected["item"]["active_scope_revision"] == 1
+                assert projected["item"]["active_scope_status"] == "completed"
+        assert PRIVATE not in json.dumps(result) and "private-device" not in json.dumps(result)
+        return result
+
+    with gated_app(factory_store.maker) as app:
+        async with factory_store.maker() as db, as_person(app, db) as caller:
+            for current_holds, code, summary in (
+                (holds, "continuation_low_disk", "A disk of the host is low on space, filling fast, or read-only. The approved continuation waits."),
+                (Holds(False, frozenset()), "continuation_low_memory", "The host is low on memory. The approved continuation waits."),
+                (Holds(True, frozenset()), "continuation_host_unread", "The factory reads the host after a start. The approved continuation waits until then."),
+            ):
+                holds = current_holds
+                assert await shown(caller) == {"actor": "controller", "reason_code": code, "summary": summary, "name": None}
+
+            holds, available = Holds(False, frozenset()), 4096
+            assert (await shown(caller))["reason_code"] == "attempt_escalated"
+            holds = Holds(False, frozenset({MEMORY_KEY}))
+            exceptions = frozenset({MEMORY_KEY})
+            assert (await shown(caller))["reason_code"] == "attempt_escalated"
+            exceptions = frozenset()
+            # Delivered continuations still need acknowledgment even while the host is held.
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, delivery_message_id=decision_id, delivered_at=now)
+            result = await shown(caller)
+            assert (result["actor"], result["reason_code"]) == ("owner", "continuation_ack_required")
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, delivery_message_id=None, delivered_at=None,
+                         status="proposed")
+            await change(factory_store, GithubApprovalRequest, approval_id, status="pending")
+            result = await shown(caller)
+            assert (result["actor"], result["reason_code"]) == ("leader", "approval_pending")
+            await change(factory_store, GithubApprovalRequest, approval_id, status="approved")
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, status="approved", expires_at=now-timedelta(seconds=1))
+            # The host hold can still credit the elapsed expiry; genuine expiry must hide the wait.
+            with monkeypatch.context() as during_hold:
+                during_hold.setattr(end_times, "open_after", lambda at: at - timedelta(minutes=2))
+                assert (await shown(caller))["reason_code"] == "continuation_low_memory"
+            assert (await shown(caller))["reason_code"] == "attempt_escalated"
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, expires_at=now+timedelta(hours=1), dispatch_nonce="stale")
+            assert (await shown(caller))["reason_code"] == "attempt_escalated"
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, dispatch_nonce=item.dispatch_nonce,
+                         origin_kind="scope_amendment")
+            assert (await shown(caller))["reason_code"] == "attempt_escalated"
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, origin_kind="continuation",
+                         recovery_checkpoint_stage="ack_hold")
+            result = await shown(caller)
+            assert (result["actor"], result["reason_code"]) == ("operator", "attempt_escalated")
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, recovery_checkpoint_stage=None,
+                         originating_escalation_reason="abandoned_by_operator")
+            await change(factory_store, GithubWorkItem, item_id, escalation_reason="abandoned_by_operator")
+            assert (await shown(caller))["reason_code"] == "abandoned_by_operator"
+            await change(factory_store, GithubWorkItem, item_id, escalation_reason=reason)
+            await change(factory_store, GithubAttemptScopeRevision, revision_id, originating_escalation_reason=reason)
+            monkeypatch.setattr(projection, "hold_code", lambda: "paused")
+            result = await shown(caller)
+            assert (result["actor"], result["reason_code"]) == ("operator", "attempt_escalated")
+            observe.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -40,14 +40,17 @@ from app.services.github_dispatch_difficulty import difficulty_from_labels, tier
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_dispatch_service import (
-    ESCALATION_REASONS, RESTORING_HOST_HOLDS_NOTE, _eligible_owner_condition, reserved_work_condition,
+    ESCALATION_REASONS, RESTORING_HOST_HOLDS_NOTE, _eligible_owner_condition, github_dispatch_service, reserved_work_condition,
 )
 from app.services.github_plan_refusal_service import current_plan_refusal_id
-from app.services.github_stopped_attempt_actor import StoppedAttemptStep, stopped_attempt_policy, stopped_attempt_step
+from app.services.github_stopped_attempt_actor import (
+    StoppedAttemptStep, approved_continuation_awaits_delivery, stopped_attempt_policy, stopped_attempt_step,
+)
 from app.services.github_watcher_service import _blocked_admission_numbers, matches_milestone_route, milestone_routes
 from app.services.github_work_item_disposition_service import disposition_condition, pending_dispatch_allowed
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
+from app.services.host_levels import host_levels
 from app.services.initial_path_wait import InitialPathReason, initial_path_reason
 from app.services.other_factory_label_service import OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE, issues_elsewhere
 from app.services.providers import get_providers
@@ -81,6 +84,9 @@ REASON_SUMMARIES = {
     "queued_low_disk": "A disk of the host is low on space, filling fast, or read-only. New work waits.",
     "queued_low_memory": "The host is low on memory. New work waits.",
     "queued_host_unread": "The factory reads the host after a start. New work waits until then.",
+    "continuation_low_disk": "A disk of the host is low on space, filling fast, or read-only. The approved continuation waits.",
+    "continuation_low_memory": "The host is low on memory. The approved continuation waits.",
+    "continuation_host_unread": "The factory reads the host after a start. The approved continuation waits until then.",
     "pr_draft": "The pull request is a draft. The owner must mark it ready.",
     "pr_readiness_unavailable": "Pull request readiness could not be verified.",
     "independent_review_hold": "The pull request is held for independent review.",
@@ -473,7 +479,15 @@ def _queued_code(item) -> str:
     return "queued_low_memory" if item.pending_reason == "queued_low_memory" else "work_queued"
 
 
+def _continuation_host_reason() -> str | None:
+    reason = github_dispatch_service._host_wait_reason(observe=False)
+    if reason == "queued_low_disk":
+        return "continuation_host_unread" if host_levels.holds().restoring else "continuation_low_disk"
+    return "continuation_low_memory" if reason == "queued_low_memory" else None
+
+
 def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=None, auto_merge=False,
+            continuation_host_reason=None,
             workspace_wait_counts: tuple[int, int] | None = None, verifying_facts=None, now=None,
             dependencies: wire.DependencyInfo | None = None):
     status = item.dispatch_status
@@ -485,6 +499,9 @@ def waiting(item, legacy, owner_session, *, stopped_step=None, display_state=Non
     if status in FINISHED_STATUSES:
         return None
     if status in ATTENTION_STATUSES:
+        if continuation_host_reason is not None:
+            return wire.WaitingActor(actor="controller", reason_code=continuation_host_reason,
+                                     summary=REASON_SUMMARIES[continuation_host_reason])
         actor = stopped_step.actor if stopped_step else "operator"
         if stopped_step is StoppedAttemptStep.DECIDE:
             code = "approval_pending"
@@ -641,6 +658,13 @@ async def work_projections(db, rows, now, owner_positions=None, dependencies: Wo
             if intake(scope, team, runtime).state == "eligible"
         })
     routing_time = naive_utc(utc_now())
+    continuation_waits = {
+        item.id for item, scope, _ in rows
+        if scope.continuation_enabled and authority[item.id].display_state is None
+        and approved_continuation_awaits_delivery(
+            item, authority[item.id].pending_approval, authority[item.id].approved_continuation, hold, now=routing_time)
+    }
+    continuation_host_reason = _continuation_host_reason() if continuation_waits else None
     observed_heads = {item.id: observed_head(item) for item, _, _ in rows}
     head_reviews = await load_active_head_reviews(db, [
         item.id for item, _, _ in rows
@@ -659,7 +683,7 @@ async def work_projections(db, rows, now, owner_positions=None, dependencies: Wo
             display_state=auth.display_state,
             continuation_failed_head_count=auth.failed_head_count)
         stopped_step = stopped_attempt_step(
-            item, auth.pending_approval, auth.pending_revision or auth.active_revision, hold, recovery_attempt,
+            item, auth.pending_approval, auth.pending_revision or auth.approved_continuation or auth.active_revision, hold, recovery_attempt,
             now=routing_time)
         slot = slots_by_id.get(item.owner_slot_id)
         if slot is not None and slot.preset_id != team.id:
@@ -725,6 +749,7 @@ async def work_projections(db, rows, now, owner_positions=None, dependencies: Wo
                 source="explicit_assignment" if team.leader_slot_id == leader_slot.id else "unknown") if leader_slot else None,
             waiting=waiting(item, legacy, owner_session, stopped_step=stopped_step, display_state=auth.display_state,
                             auto_merge=scope.merge_policy == "auto",
+                            continuation_host_reason=continuation_host_reason if item.id in continuation_waits else None,
                             workspace_wait_counts=workspace_waits.get(scope.id),
                             verifying_facts=dataclasses.replace(verifying_facts[item.id], owner_name=slot.display_name if slot else None)
                             if item.id in verifying_facts else None, now=routing_time, dependencies=depends),
