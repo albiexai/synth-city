@@ -3,7 +3,10 @@ import { parseServerTime } from '@/lib/serverTime'
 
 type Space = { free_bytes: number; total_bytes: number; free_files: number | null; total_files: number | null; read_only: boolean }
 type Folder = [role: string, path: string | null]
-type Stored = { source_key: string; kind: string; observed_at: string; values: (Space & { main?: boolean; folders?: Folder[] }) | null }
+type Sample = { observed_at: string; values: (Space & { main?: boolean; folders?: Folder[] }) | null }
+/** `latest`: in a bounded report (#3687) `values` is the worst sample of a half hour, and the newest point of a
+ * series has the latest one beside it. */
+type Stored = Sample & { source_key: string; kind: string; latest?: Sample }
 type Current = { source_key: string | null; main: boolean; folders: Folder[]; values: Space | null }
 type Level = { source_key: string; reason: string; level: string; started_at: string }
 export type HostReport = {
@@ -22,7 +25,7 @@ export type Disk = {
   key: string; name: string; phrase: string; folders: string; space: Space | null
   chip: { tone: Tone; text: string }
   series: Point[]; trend: string; lastHour: string | null; day: string | null
-  heldSince: number | null; lastKnown: string | null
+  heldSince: number | null; held: string; lastKnown: string | null
 }
 export type HostState = { tone: Tone; title: string; lines: string[] }
 
@@ -39,6 +42,11 @@ const when = (value: string) => parseServerTime(value).getTime()
 
 export function readHostReport(signal: AbortSignal) {
   return apiClient<HostReport>('health/host', { signal, cache: 'no-store' })
+}
+
+/** The newest sample of one series, oldest first: the latest one of a bounded report, else the last point. */
+function latestOf(series: Stored[]): Sample | undefined {
+  return series.find(point => point.latest)?.latest ?? series.at(-1)
 }
 
 function names(key: string, main: boolean, folders: Folder[]) {
@@ -73,7 +81,7 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
   // Without a current reading, the newest stored one of each disk is all there is.
   const rows = report.current_readings?.map(row => ({ ...row, key: row.source_key ?? `folder:${row.folders[0]?.[1] || row.folders[0]?.[0]}` }))
     ?? [...stored].map(([key, list]) => {
-      const values = list.at(-1)!.values
+      const values = latestOf(list)!.values
       return { key, main: values?.main ?? false, folders: values?.folders ?? [], values }
     })
   const views = rows.map((row): Disk => {
@@ -88,7 +96,12 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
       : { tone: 'ok', text: 'OK' }
     const total = row.values?.total_bytes ?? 0
     const day = change(series, total, 24 * HOUR)
-    const known = [...history].reverse().find(reading => reading.values)
+    const newest = latestOf(history)
+    const known = newest?.values ? newest : [...history].reverse().find(reading => reading.values)
+    // An old or partial read cannot say that a disk holds nothing now.
+    const holds = report.current_holds.held.some(([source]) => source === row.key)
+    const from = since ? `since ${clockTime(when(since))}` : 'yes'
+    const unsure = old || report.current_holds.restoring || (report.left_out?.current_holds ?? 0) > 0
     return {
       key: row.key, ...names(row.key, row.main, row.folders), space: row.values, chip, series,
       folders: row.folders.map(folderText).join(', '),
@@ -96,6 +109,7 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
       day: day && day.hours >= 24 ? day.text : null,
       lastHour: change(series, total, HOUR)?.text ?? null,
       heldSince: since ? when(since) : null,
+      held: holds ? (old ? `At the last read: ${from}` : from.replace(/^./, first => first.toUpperCase())) : unsure ? 'Not known' : 'Not now',
       lastKnown: !row.values && known?.values
         ? `Last reading at ${clockTime(when(known.observed_at))}: ${amount(known.values.free_bytes / GIB)} GiB free` : null,
     }
@@ -142,10 +156,15 @@ function age(ms: number) {
   return minutes < 120 ? `${minutes} minute${minutes === 1 ? '' : 's'}` : `${Math.round(minutes / 60)} hours`
 }
 
+const LEFT_OUT = 'The report left some disks, folders or levels out.'
+// `readings` also counts the samples that went into one bin, so it is not a missing part.
+const leftOut = (report: HostReport) => ['series', 'current_readings', 'current_folders', 'current_levels', 'current_holds']
+  .some(name => (report.left_out?.[name] ?? 0) > 0)
+
 /** The first lines of the page. Only a complete, current report without a level says "healthy". */
 function hostState(report: HostReport, disks: Disk[], now: number): HostState {
   const { restoring, held } = report.current_holds
-  const times = report.readings.filter(reading => reading.kind === 'disk').map(reading => when(reading.observed_at))
+  const times = report.readings.filter(reading => reading.kind === 'disk').map(reading => when((reading.latest ?? reading).observed_at))
   const newest = times.length ? Math.max(...times) : null
   const unreadable = report.current_readings ? disks.filter(disk => !disk.space) : []
   const unread = unreadable.length ? [`${unreadable.map(disk => disk.folders).join(', ')} cannot be read.`,
@@ -178,15 +197,12 @@ function hostState(report: HostReport, disks: Disk[], now: number): HostState {
     const found = problem(disks, first.source_key, first.reason, warning)
     return { tone: 'warning', title: capital(found.sentence), lines: [found.detail, 'New work continues.'].filter(Boolean) }
   }
-  const left = report.left_out ?? {}
-  // `readings` also counts the samples that went into one bin, so it is not a missing part.
-  if (['series', 'current_readings', 'current_folders', 'current_levels', 'current_holds'].some(name => left[name] > 0)) {
-    return { tone: 'unknown', title: 'The page does not show the whole host', lines: ['The report left some disks, folders or levels out.'] }
-  }
-  const memory = report.readings.filter(reading => reading.kind === 'memory')
-    .sort((a, b) => when(a.observed_at) - when(b.observed_at)).at(-1)
+  if (leftOut(report)) return { tone: 'unknown', title: 'The page does not show the whole host', lines: [LEFT_OUT] }
+  const memory = latestOf(report.readings.filter(reading => reading.kind === 'memory')
+    .sort((a, b) => when(a.observed_at) - when(b.observed_at)))
   if (!memory) return { tone: 'ok', title: 'The disks are healthy', lines: ['No disk holds new work. The report has no memory reading.'] }
-  if (!memory.values || newest === null || newest - when(memory.observed_at) >= STALE_MS) {
+  // Against the clock too: two old times can agree with each other.
+  if (!memory.values || Math.max(now, newest ?? 0) - when(memory.observed_at) >= STALE_MS) {
     return { tone: 'unknown', title: 'The memory cannot be read', lines: ['Unknown never counts as healthy.'] }
   }
   return { tone: 'ok', title: 'The host is healthy', lines: ['Nothing holds new work.'] }
@@ -196,9 +212,15 @@ function hostState(report: HostReport, disks: Disk[], now: number): HostState {
 export function hostView(report: HostReport, now: number, readAt: number, failed: boolean): { state: HostState; disks: Disk[] } {
   const aged = now - readAt > STALE_MS
   const disks = diskViews(report, failed || aged || !report.current_readings)
-  if (!failed && !aged) return { state: hostState(report, disks, now), disks }
+  if (!failed && !aged) {
+    const state = hostState(report, disks, now)
+    // A hold or a level does not take away that a part of the host is not shown.
+    if (leftOut(report) && !state.lines.includes(LEFT_OUT)) state.lines.push(LEFT_OUT)
+    return { state, disks }
+  }
   const lines = [failed ? 'The host report could not be read.' : 'Select Reload to read the host again.',
     `The values below are from ${clockTime(readAt)}.`]
   if (report.current_holds.held.length) lines.push('At that time, new work was on hold.')
+  if (leftOut(report)) lines.push(LEFT_OUT)
   return { disks, state: { tone: 'unknown', title: failed ? 'The state of the host is not known' : 'This page is out of date', lines } }
 }

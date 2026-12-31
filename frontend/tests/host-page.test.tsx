@@ -36,6 +36,12 @@ const report = (disks: Disk[], extra: Record<string, unknown> = {}) => ({
 const memory = { source_key: 'memory', kind: 'memory', observed_at: ago(0), values: { free_bytes: 9 * GIB, total_bytes: 15 * GIB } }
 const limits = { free_warning_gib: 20, free_critical_gib: 5, free_warning_percent: 10, free_critical_percent: 3 }
 
+/** A memory point of a bounded report (#3687): the worst sample of its half hour, with the latest one beside it. */
+const binned = (minutes: number, latestMinutes: number, values: typeof memory.values | null = memory.values) =>
+  ({ ...memory, observed_at: ago(minutes / 60), latest: { observed_at: ago(latestMinutes / 60), values } })
+const withMemory = (point: unknown, extra: Record<string, unknown> = {}) =>
+  report([root], { step_seconds: 1800, readings: [stored(root, 0), point], ...extra })
+
 const serve = (body: () => unknown) => fixtureFetch(path => {
   if (path === 'health/host/settings') return jsonResponse(limits)
   expect(path).toBe('health/host')
@@ -62,6 +68,25 @@ describe('Host page', () => {
       ['The memory cannot be read'], { 'Main disk': 'OK' }],
     ['memory that was last read long ago', report([root], { readings: [stored(root, 0), { ...memory, observed_at: ago(5 / 60) }] }),
       ['The memory cannot be read'], { 'Main disk': 'OK' }],
+    ['bounded: an unreadable latest memory sample over a readable worst one', withMemory(binned(1, 0, null)),
+      ['The memory cannot be read'], {}],
+    ['bounded: an old latest memory sample', withMemory(binned(0, 5)), ['The memory cannot be read'], {}],
+    ['bounded: a readable latest memory sample and an older worst one', withMemory(binned(20, 0)), ['The host is healthy'], {}],
+    ['bounded: a memory hold while the latest sample is unreadable',
+      withMemory(binned(1, 0, null), { current_holds: { restoring: false, held: [['memory', 'memory']] } }),
+      ['New work is on hold: memory is low'], {}],
+    // The points of a bounded report have no folders: the latest sample has them, and it is the newer one.
+    ['bounded: old readings', report([], { current_readings: null, step_seconds: 1800, readings: [{ ...stored(tmp, 20 / 60),
+      values: space(tmp), latest: { observed_at: ago(7 / 60), values: stored(tmp, 0).values } }] }),
+      ['The last reading is 7 minutes old.'], { 'Temporary files': 'Out of date' }],
+    // The two stored rows agree with each other: only the clock shows that they are old.
+    ['old stored memory beside live disk readings', report([root], { readings: [stored(root, 7 / 60), { ...memory, observed_at: ago(7 / 60) }] }),
+      ['The memory cannot be read'], {}],
+    ['a warning while a disk is left out', report([root], { current_levels: [level(root, 'growth', 'warning')], left_out: { current_readings: 1 } }),
+      ['The main disk fills unusually fast', 'left some disks, folders or levels out'], { 'Main disk': 'Warning' }],
+    ['a hold while a disk is left out', report([full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
+      current_levels: [level(full, 'free_space', 'critical')], left_out: { current_readings: 1 } }),
+      ['New work is on hold', 'left some disks, folders or levels out'], {}],
     ['one hold', report([root, full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
       current_levels: [level(full, 'free_space', 'critical')] }),
     ['New work is on hold: the disk for temporary files is almost full', '0.9 GiB free of 39 GiB', '/var/tmp',
@@ -160,9 +185,12 @@ describe('Host page', () => {
     expect(band()).not.toHaveTextContent('healthy')
     expect(disk('Main disk')).toBeInTheDocument()  // the old values stay, marked as old
     expect(within(disk('Main disk')).getByTestId('host-chip')).toHaveTextContent('Out of date')
+    fireEvent.click(screen.getByRole('button', { name: 'Details: Main disk' }))
+    expect(screen.getByText('Held new work').parentElement).toHaveTextContent('Not known')
     body = report([root], { step_seconds: 1800 })
     fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
     await pass(0)
     expect(band()).toHaveTextContent('The disks are healthy')
+    expect(screen.getByText('Held new work').parentElement).toHaveTextContent('Not now')
   })
 })

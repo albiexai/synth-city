@@ -68,7 +68,7 @@ export function DiskHistory({ disk, limits, now, step, binned }: { disk: Disk; l
     ['Used space, last hour', disk.lastHour ?? 'Not recorded yet'],
     ['Files that can still be made', disk.space?.free_files == null ? 'Not counted on this disk'
       : new Intl.NumberFormat(undefined, { notation: 'compact', compactDisplay: 'long', maximumFractionDigits: 1 }).format(disk.space.free_files)],
-    ['Held new work', disk.heldSince === null ? 'Not now' : `Since ${clockTime(disk.heldSince)}`],
+    ['Held new work', disk.held],
   ]
   return <div className="space-y-3 border-t border-dashed pt-3">
     <h3 className="text-sm font-semibold">Free space, last 48 hours (GiB){binned && ': worst value of each half hour'}</h3>
