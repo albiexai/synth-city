@@ -213,7 +213,7 @@ function hostState(report: HostReport, disks: Disk[], now: number | null): HostS
   return { tone: 'ok', title: 'The host is healthy', lines: ['Nothing holds new work.'] }
 }
 
-/** What is known of the read behind a view. `elapsed`: the time since it arrived. */
+/** What is known of the read behind a view. `elapsed`: the time since it was asked for. */
 export type Read = { serverAt: number | null; readAt: number; elapsed: number; failed: boolean }
 
 export function hostView(report: HostReport, { serverAt, readAt, elapsed, failed }: Read): { state: HostState; disks: Disk[] } {

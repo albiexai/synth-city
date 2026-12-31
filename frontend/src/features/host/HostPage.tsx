@@ -41,11 +41,12 @@ function HostReportView() {
 
   useEffect(() => {
     const controller = new AbortController()
+    // The age counts from here: the answer can be on its way for any time after its Date.
+    const sent = { wall: Date.now(), mono: performance.now() }
     void readHostReport(controller.signal).then(({ report, serverAt }) => {
       if (controller.signal.aborted) return
-      const arrived = { wall: Date.now(), mono: performance.now() }
-      setClock(arrived)
-      setRead({ report, serverAt, readAt: arrived.wall, mono: arrived.mono, failed: false })
+      setClock({ wall: Date.now(), mono: performance.now() })
+      setRead({ report, serverAt, readAt: sent.wall, mono: sent.mono, failed: false })
     }).catch(() => { if (!controller.signal.aborted) setRead(value => ({ ...value, failed: true })) })
     // The limit lines are extra: without the settings the page draws none.
     void readHostSettings(controller.signal).then(value => { if (!controller.signal.aborted) setSettings(value) }).catch(() => {})

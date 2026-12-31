@@ -44,13 +44,16 @@ const withMemory = (point: unknown, extra: Record<string, unknown> = {}) =>
 
 /** How far the browser clock is from the server clock, and the Date of an answer: the server's, none, or a text. */
 let skew = 0, dated: boolean | string = true
+/** How long an answer takes. Its Date is that of the start: the least age that its values can have. */
+let delay = 0
 const serve = (body: () => unknown) => fixtureFetch(path => {
   if (path === 'health/host/settings') return jsonResponse(limits)
   expect(path).toBe('health/host')
   const value = body()
   if (value instanceof Response) return value
   const headers: Record<string, string> = dated === false ? {} : { Date: dated === true ? new Date(Date.now() - skew).toUTCString() : dated }
-  return new Response(JSON.stringify(value), { headers })
+  const answer = new Response(JSON.stringify(value), { headers })
+  return delay ? new Promise<Response>(resolve => setTimeout(() => resolve(answer), delay)) : answer
 })
 const open = () => renderRoute(<HostPage />, '/host', '/host')
 const band = () => screen.getByTestId('host-state')
@@ -58,7 +61,7 @@ const disk = (name: string) => screen.getByRole('group', { name })
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
 
 beforeEach(() => {
-  auth.role = 'admin'; auth.rolePending = false; skew = 0; dated = true
+  auth.role = 'admin'; auth.rolePending = false; skew = 0; dated = true; delay = 0
   vi.useFakeTimers({ now: NOW, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
@@ -106,6 +109,8 @@ describe('Host page', () => {
       ['The age of the report cannot be checked.'], {}, { dated: 'soon' }],
     ['an answer without a server time, with a hold', report([full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
       current_levels: [level(full, 'free_space', 'critical')] }), ['New work is on hold'], {}, { dated: false }],
+    ['a slow answer: the time that it took counts', report([root], { readings: [stored(root, 130 / 3600), { ...memory, observed_at: ago(130 / 3600) }] }),
+      ['The memory cannot be read'], {}, { delay: 30_000 }],
     ['one hold', report([root, full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
       current_levels: [level(full, 'free_space', 'critical')] }),
     ['New work is on hold: the disk for temporary files is almost full', '0.9 GiB free of 39 GiB', '/var/tmp',
@@ -136,12 +141,12 @@ describe('Host page', () => {
       ['The factory has not read the host yet'], {}],
     ['a report that left disks out', report([root], { left_out: { readings: 40, series: 2 } }),
       ['The page does not show the whole host'], { 'Main disk': 'OK' }],
-  ] as [string, unknown, string[], Record<string, string>, { skew?: number; dated?: boolean | string }?][])('states %s', async (_, body, texts, chips, clock) => {
-    skew = clock?.skew ?? 0; dated = clock?.dated ?? true
+  ] as [string, unknown, string[], Record<string, string>, { skew?: number; dated?: boolean | string; delay?: number }?][])('states %s', async (_, body, texts, chips, clock) => {
+    skew = clock?.skew ?? 0; dated = clock?.dated ?? true; delay = clock?.delay ?? 0
     vi.setSystemTime(NOW + skew)
     serve(() => body)
     open()
-    await pass(0)
+    await pass(delay)
     for (const text of texts) expect(band()).toHaveTextContent(text)
     if (!texts[0].endsWith('healthy')) expect(band()).not.toHaveTextContent(/is healthy|are healthy/)
     for (const [name, chip] of Object.entries(chips)) expect(within(disk(name)).getByTestId('host-chip')).toHaveTextContent(chip)
