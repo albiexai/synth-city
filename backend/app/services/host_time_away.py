@@ -8,7 +8,9 @@ A virtual machine that its host pauses may count that time on no clock. Such a p
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -17,7 +19,7 @@ from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import LargeBinary, cast, func, select, update
 
 from app.database import AsyncSessionLocal
 from app.models.database import (
@@ -87,6 +89,20 @@ def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None
     return Gap("sleep" if slept * 2 >= away else "controller", before, after, away)
 
 
+def _read_note(stored: bytes | None, observed_at: bytes) -> tuple[dict, Clocks] | None:
+    """The values and the clocks of the stored note, or None when it cannot be read."""
+    try:
+        values = json.loads(stored)
+        before = Clocks(UUID(values["boot_id"]), float(values["boot"]), float(values["awake"]),
+                        datetime.fromisoformat(observed_at.decode()))
+        values["earlier"] = float(values["earlier"])
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+        return None
+    if not all(0 <= number < math.inf for number in (before.boot, before.awake, values["earlier"])):
+        return None
+    return values, before
+
+
 class TimeAway:
     def __init__(self, sessions, clocks=read_clocks) -> None:
         self._sessions, self._clocks = sessions, clocks
@@ -117,25 +133,36 @@ class TimeAway:
             note = (HostReading.factory_id == factory_id, HostReading.kind == CLOCKS_KIND)
             if self._first is not None:
                 if self._found is None:  # before anybody can answer
-                    self._found = ((await db.execute(select(HostReading.values, HostReading.observed_at).where(
-                        *note))).first(), *await self._answers_until_now(db))
-                stored = self._found[0]
+                    # As bytes: damaged data must not fail the read, only _read_note.
+                    row = (await db.execute(select(
+                        cast(HostReading.values, LargeBinary), cast(HostReading.observed_at, LargeBinary),
+                    ).where(*note))).first()
+                    self._found = (row is not None, row and _read_note(*row), *await self._answers_until_now(db))
+                stored, last_note = self._found[:2]
                 if now.boot_id is None:  # Compare later. The next controller must know that this one ran.
-                    if stored is not None and now is not self._first:
+                    if last_note and now is not self._first:
                         await db.commit()
-                        await db.execute(update(HostReading).where(*note).values(values={**stored[0], "unknown": True}))
+                        await db.execute(update(HostReading).where(*note).values(
+                            values={**last_note[0], "unknown": True}))
                         await db.commit()
                     return
-                if stored is not None:
-                    values, wall = stored
-                    before = Clocks(UUID(values["boot_id"]), values["boot"], values["awake"], wall)
+                damaged = stored and not last_note
+                if last_note:
+                    values, before = last_note
                     self._earlier = values["earlier"]
                     if gap := find_gap(before, self._first._replace(boot_id=now.boot_id), "unknown" in values):
                         self._unstored.insert(0, gap)
                         if gap.reason == "computer":
                             self._earlier += before.boot + gap.seconds - gap.after.boot
+                elif damaged:  # No outage is guessed from it, and a new note takes its place now (#3646).
+                    # The counter goes on from the newest open team: a reminder can be late, never early or lost.
+                    newest = await db.scalar(select(func.max(HostGapTeam.elapsed))
+                                             .join(HostGap, HostGap.id == HostGapTeam.gap_id)
+                                             .where(HostGap.factory_id == factory_id, HostGapTeam.started_at.is_(None)))
+                    self._earlier = max(0.0, (newest or 0.0) - now.boot)
+                    logger.warning("host_time_away_note_unreadable")  # never its content
                 self._first = None
-                if not self._unstored:
+                if not (self._unstored or damaged):
                     return  # a start without a gap changes nothing in the database (T-G2)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
             values = {"boot_id": str(now.boot_id), "boot": now.boot, "awake": now.awake, "earlier": self._earlier}
@@ -164,7 +191,7 @@ class TimeAway:
                       previous_boot_id=gap.before.boot_id or self._last.boot_id)
         db.add(row)
         await db.flush()
-        _, inbox, sessions = self._found
+        *_, inbox, sessions = self._found
         for team in (await db.scalars(select(AgentTeamPreset).order_by(AgentTeamPreset.id))).all():
             if gap.reason == "computer":  # sleep and a stop of the controller end no agent
                 signs = {str(session): str(sign) for preset, session, sign in sessions if preset == team.id}
