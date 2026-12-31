@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.models.base import stop_broken_connections_at_once
 from app.models.database import HostHold, HostLevel, HostReading
@@ -498,6 +498,13 @@ async def test_a_stop_that_cannot_write_is_short_and_counts_the_lost_rounds(
         async with session() as db:
             return len(list(await db.scalars(select(HostReading))))
 
+    engine, threads = session.kw["bind"], set()  # the worker threads of the connections that this case uses
+
+    def used(connection, *_):
+        driver = connection.driver_connection
+        threads.add(getattr(driver, "_thread", driver))  # before aiosqlite 0.22 the connection is the thread
+
+    event.listen(engine.sync_engine, "checkout", used)
     other = sqlite3.connect(path)
     try:
         async with asyncio.timeout(20):
@@ -512,6 +519,10 @@ async def test_a_stop_that_cannot_write_is_short_and_counts_the_lost_rounds(
             assert loop.time() - stopping < 4.5  # one budget: the reader's 2.5 seconds are a part of it
     finally:
         other.close()
+    # The stop does not wait for what still runs. Let it end while this loop runs: a worker thread reports to it.
+    assert any(thread.is_alive() for thread in threads)  # else the wait below checks nothing
+    await engine.dispose()
+    await until(lambda: not any(thread.is_alive() for thread in threads))
     assert [record.message for record in caplog.records if record.name == host_levels.__name__] == [
         "Host levels: 1 rounds were not stored"]
 
