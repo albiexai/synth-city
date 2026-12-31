@@ -306,16 +306,18 @@ class TimeAway:
         if not gap.start_proven:
             return
         lost = timedelta(seconds=gap.seconds)
-        began = max(gap.before.wall, gap.after.wall - lost) + timedelta(seconds=DOUBT_SECONDS)
+        doubt = timedelta(seconds=DOUBT_SECONDS)
+        began = max(gap.before.wall, gap.after.wall - lost) + doubt
+        newest = min(gap.before.wall, gap.after.wall - doubt)  # the wall clock can have gone back at the wake
         item, revision = GithubWorkItem, GithubAttemptScopeRevision
         for queued in await db.scalars(select(item).where(
                 item.handoff_state == "queued", item.handoff_expires_at > began,
-                item.handoff_expires_at <= began + HANDOFF_QUEUE_TTL).order_by(item.id).with_for_update()):
+                item.handoff_expires_at <= newest + HANDOFF_QUEUE_TTL).order_by(item.id).with_for_update()):
             queued.handoff_expires_at += lost
         lifetime = timedelta(seconds=settings.github_continuation_proposal_expiry_seconds)
         for waiting in await db.scalars(select(revision).where(
                 revision.status.in_(("proposed", "approved")), revision.acknowledged_at.is_(None),
-                revision.expires_at > began, revision.expires_at <= began + lifetime,
+                revision.expires_at > began, revision.expires_at <= newest + lifetime,
         ).order_by(revision.id).with_for_update()):
             waiting.expires_at += lost
         await db.flush()

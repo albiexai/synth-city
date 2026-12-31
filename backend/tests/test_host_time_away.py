@@ -919,11 +919,16 @@ async def test_open_end_times_get_the_time_of_the_gap_once(away_db, host, monkey
     assert (gap.kind, gap.ended_at - gap.started_at) == (reason, timedelta(hours=13))
 
 
-async def test_an_end_time_that_is_set_after_the_wake_gets_nothing(away_db, host):
+@pytest.mark.parametrize(("sleep", "clock", "longer"), [
+    (HOUR, 0, {"proposed", "approved", "queued"}),
+    (HOUR, -HOUR, {"proposed", "queued"}), (180, -600, {"proposed", "queued"})],  # "approved" can be a new one then
+    ids=["clock right", "clock an hour back", "clock back by more than the sleep"])
+async def test_an_end_time_that_is_set_after_the_wake_gets_nothing(away_db, host, sleep, clock, longer):
     session, _ = away_db
     controller = await run(session, host)
     item = await add_end_times(session, host.now.wall)
-    host.sleep(HOUR)
+    host.sleep(sleep)
+    host.set_clock(clock)
     async with session.begin() as db:  # the reader has not noticed the sleep yet
         db.add(revision_row(item, 20, "new", status="proposed", expires_at=host.now.wall + timedelta(hours=1)))
         db.add(GithubWorkItem(
@@ -934,7 +939,7 @@ async def test_an_end_time_that_is_set_after_the_wake_gets_nothing(away_db, host
     host.run(20)
     await controller.check()
     after = await end_times_of(session)
-    assert {name for name in after if after[name] != before[name]} == {"proposed", "approved", "queued"}
+    assert {name for name in after if after[name] != before[name]} == longer
 
 
 @pytest.mark.parametrize("kind", ["sleep", "computer"])
