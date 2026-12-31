@@ -97,7 +97,12 @@ describe('Host problem on Overview', () => {
       if (path === 'factory/overview') return jsonResponse(overviewWith({}))
       if (path === 'agent-teams/presets') return jsonResponse({ presets: [] })
       if (path === 'health') return jsonResponse(health)
-      if (path === 'health/host') return jsonResponse(detail, status)
+      if (path === 'health/host') {
+        if (detail instanceof Promise) return detail
+        const response = jsonResponse(detail, status)
+        response.headers.set('Date', new Date(now).toUTCString())
+        return response
+      }
       if (path === 'health/findings') return jsonResponse({ findings: [finding, { ...finding, id: 2, kind: 'poll_rolled_back', detail: 'Existing nonhost finding' }] })
       return jsonResponse({ repositories: [], items: [], has_more: false })
     })
@@ -124,6 +129,27 @@ describe('Host problem on Overview', () => {
     const adminReads = requests.filter(({ path }) => path === 'health/host')
     expect(adminReads.length).toBeGreaterThan(0)
     expect(adminReads.every(({ query }) => query.get('summary') === 'true')).toBe(true)
+  })
+
+  it.each(['warning', 'critical'] as const)('shows admin %s without a hold when only raw memory is held', async (level) => {
+    hostRole.role = 'admin'
+    serveHost({ health: 'degraded', host_problem: { level, holding: false } }, {
+      ...report, current_levels: [{ ...report.current_levels[0], level }],
+      current_holds: { restoring: false, held: [['memory', 'memory']] },
+    })
+    await open()
+    expect(card()).not.toHaveTextContent(/new work is on hold/i)
+    expect(card()).toHaveTextContent(/1 GiB free/)
+    expect(card()).toHaveTextContent(/new work continues|does not hold new work/i)
+  })
+
+  it('uses the server clock even when the browser clock is far ahead', async () => {
+    hostRole.role = 'admin'
+    vi.setSystemTime(new Date(Date.parse(now) + 10 * 3600_000))
+    serveHost({ health: 'degraded', host_problem: problem })
+    await open()
+    expect(card()).toHaveTextContent(/1 GiB free/)
+    expect(card()).not.toHaveTextContent(/out of date|details are unavailable/i)
   })
 
   it.each([{ reason: 'memory', free: 2 * gib, total: 16 * gib, text: /2048 MiB available|2,048 MiB available/ },
@@ -160,10 +186,27 @@ describe('Host problem on Overview', () => {
     expect(requests.some(({ path }) => path === 'health/host')).toBe(false)
   })
 
+  it('counts time waiting for a compact response before presenting its numbers', async () => {
+    hostRole.role = 'admin'
+    vi.setSystemTime(new Date(now))
+    let answer!: (response: Response) => void
+    const pending = new Promise<Response>(resolve => { answer = resolve })
+    serveHost({ health: 'degraded', host_problem: problem }, pending)
+    await open()
+    expect(card()).toHaveTextContent(/reading current host details/i)
+    vi.setSystemTime(new Date(Date.parse(now) + 180_000))
+    const response = jsonResponse(report)
+    response.headers.set('Date', new Date(now).toUTCString())
+    await act(async () => { answer(response); await Promise.resolve() })
+    await settle()
+    expect(card()).toHaveTextContent(/details are unavailable/i)
+    expect(card()).not.toHaveTextContent(/GiB|private/i)
+  })
+
   it('labels an old compact report without treating its numbers as current', async () => {
     hostRole.role = 'admin'
     serveHost({ health: 'degraded', host_problem: problem }, { ...report,
-      observed_at: new Date(Date.now() - 300_000).toISOString(), current_readings: null })
+      observed_at: new Date(Date.now() - 300_000).toISOString() })
     await open()
     expect(card()).toHaveTextContent(/out of date|details.*unavailable|cannot be read/i)
     expect(card()).not.toHaveTextContent(/healthy|GiB|private/i)

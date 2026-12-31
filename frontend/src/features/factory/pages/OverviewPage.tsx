@@ -36,7 +36,6 @@ export function OverviewPage() {
   const admin = role === "admin" && !rolePending;
   const hostHealth = useObservation<{ health: string; host_problem?: HostProblem }>(state.data ? "health" : null);
   const hostProblem = hostHealth.error ? undefined : hostHealth.data?.host_problem;
-  const hostDetails = useObservation<unknown>(admin && hostProblem ? "health/host?summary=true" : null);
   const filtered = Boolean(query);
   // The status line opens the Automation details and moves focus to their summary.
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -154,7 +153,6 @@ export function OverviewPage() {
     presetList.data === null || needsReads.some((item) => item.data === null && item.error === null);
   // Every read that fills the sections above the Automation details. A read that failed has answered.
   const layoutPending = summariesLoading || Boolean(state.data && waiting(hostHealth)) ||
-    Boolean(admin && hostProblem && waiting(hostDetails)) ||
     (matching.length > 0 && (waiting(liveList) || fallbackStates.some(waiting) || healthStates.some(waiting)));
   useEffect(() => {
     if (detailsAsked === 0 || layoutPending) return;
@@ -180,7 +178,7 @@ export function OverviewPage() {
           onClick={() => void Promise.all([
             state.refresh(), presetList.refresh(), refreshSummaries(),
             liveList.refresh(), refreshFallback(), refreshHealth(), campaignTiles.refresh(),
-            hostHealth.refresh(), hostDetails.refresh(),
+            hostHealth.refresh(),
           ])}
         >
           Refresh
@@ -197,7 +195,7 @@ export function OverviewPage() {
         />
       )}
       {/* Read only after the overview itself loaded, so a failing overview stays one request. */}
-      {hostProblem && <HostProblemCard problem={hostProblem} admin={admin} details={hostDetails} />}
+      {hostProblem && <HostProblemCard problem={hostProblem} admin={admin} />}
       {state.data && <OperationsFindings hideHost={Boolean(hostHealth.data?.health && !hostHealth.error)} />}
       {state.data && (
         <>
