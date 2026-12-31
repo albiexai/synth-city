@@ -3527,8 +3527,10 @@ class GithubDispatchService:
             _require_handoff_tier(target.capability_tier, item.issue_difficulty)
             if await self.slot_is_busy(db, accepting_slot_id, exclude_item_id=item.id, include_queued_handoffs=False):
                 raise ResumeAttemptError("handoff_target_busy", "The handoff target has other work")
+            offer = dict(dispatch_nonce=item.dispatch_nonce, owner_slot_id=expected_old_owner_slot_id,
+                         handoff_target_slot_id=accepting_slot_id)
             if reason := self._host_wait_reason():
-                raise ResumeAttemptError(reason, "The host holds new work")
+                raise ResumeAttemptError(reason, await self._requeue_held_handoff(db, item_id, offer, actor))
             active_revision = None
             if item.active_scope_revision > 0:
                 active_revision = (
@@ -3550,6 +3552,7 @@ class GithubDispatchService:
             old_owner_slot_id = expected_old_owner_slot_id
             expected_leased_at = workspace.leased_at
             lease_token = workspace.lease_token
+            push_token_expires_at = workspace.push_token_expires_at
             config_workspace = GithubWorkspace(
                 id=workspace.id,
                 path=workspace.path,
@@ -3790,10 +3793,18 @@ class GithubDispatchService:
                        "worktree_identity": "not_attempted",
                        "restoration": "not_needed"}
             if reason := self._host_wait_reason():
-                await db.rollback()
-                raise ResumeAttemptError(reason, "The host holds new work")
+                raise ResumeAttemptError(reason, await self._requeue_held_handoff(db, item_id, offer, actor))
+            revoked, detail = False, None
+
+            async def settle_refusal(exc: BaseException) -> None:
+                nonlocal detail
+                if revoked and push_token_expires_at is not None:
+                    await self._keep_push_revocation(db, workspace_id, lease_token, push_token_expires_at)
+                if isinstance(exc, ResumeAttemptError):
+                    detail = await self._requeue_held_handoff(db, item_id, offer, actor)
+
             try:
-                await github_workspace_service.revoke_push_token(
+                revoked = await github_workspace_service.revoke_push_token(
                     scope,
                     workspace,
                     owner_slot_id=old_owner_slot_id,
@@ -3823,7 +3834,7 @@ class GithubDispatchService:
                         effects["restoration"] = "restored"
                     except GithubWorkspaceConfigError as restore_exc:
                         effects["restoration"] = "restore_failed"
-                        detail = (
+                        repair = (
                             "Handoff failed and the prior worktree identity could "
                             f"not be restored: {restore_exc}"
                         )
@@ -3831,19 +3842,79 @@ class GithubDispatchService:
                             db,
                             workspace_id=workspace_id,
                             item_id=item_id,
-                            detail=detail,
+                            detail=repair,
                         )
+                        await settle_refusal(exc)
                         if not isinstance(exc, Exception):
                             raise exc from restore_exc
-                        raise HandoffExternalEffectError(detail, effects) from restore_exc
+                        raise HandoffExternalEffectError(repair, effects) from restore_exc
+                await settle_refusal(exc)
                 if not isinstance(exc, Exception):
                     raise
                 if isinstance(exc, GithubWorkspaceCredentialRevokeError):
                     raise
                 raise HandoffExternalEffectError(
-                    f"handoff identity update failed: {exc}", effects) from exc
+                    detail or f"handoff identity update failed: {exc}", effects) from exc
         await db.refresh(item)
         await db.refresh(workspace)
+
+    async def _requeue_held_handoff(self, db: AsyncSession, item_id: int, offer: dict, actor: dict | None) -> str:
+        """#3713: roll back an acceptance that a host hold refuses, and let the promotion offer the handoff again.
+
+        Only this offer, and only while the queue can offer it. Otherwise it stays as it is. Returns the answer.
+        """
+        await db.rollback()
+        now, detail = datetime.utcnow(), "The host holds new work"
+        try:
+            requeued = await db.execute(
+                update(GithubWorkItem)
+                .where(
+                    GithubWorkItem.id == item_id,
+                    *(getattr(GithubWorkItem, name) == value for name, value in offer.items()),
+                    GithubWorkItem.handoff_state == "pending",
+                    GithubWorkItem.retry_requested_at.is_(None),
+                    GithubWorkItem.escalation_reason.is_distinct_from("review_rounds_exhausted"),
+                    occupied_work_condition(),
+                )
+                .values(handoff_state="queued", handoff_expires_at=now + HANDOFF_QUEUE_TTL, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            if requeued.rowcount == 1:
+                if actor is not None:
+                    item = await db.get(GithubWorkItem, item_id, populate_existing=True)
+                    await self._record_handoff_reassignment(
+                        db, item, actor=actor, source="github_dispatch_service.accept_handoff")
+                detail += ". The handoff is queued and will be offered again after the hold."
+            await db.commit()
+        except Exception as error:
+            logger.warning("Handoff of work item %s: not queued after the hold refused it: %s", item_id, type(error).__name__)
+            await recover_session(db, error, discard=True)
+            return "The host holds new work"
+        return detail
+
+    @staticmethod
+    async def _keep_push_revocation(
+        db: AsyncSession, workspace_id: int, lease_token: str, expires_at: datetime,
+    ) -> None:
+        """#3713: GitHub confirmed the revocation, and the rollback took its record back. The next acceptance needs it.
+
+        The caller holds ``config_lock``. A new lease or a new token keeps its own end time.
+        """
+        try:
+            await db.execute(
+                update(GithubWorkspace)
+                .where(
+                    GithubWorkspace.id == workspace_id,
+                    GithubWorkspace.lease_token == lease_token,
+                    GithubWorkspace.push_token_expires_at == expires_at,
+                )
+                .values(push_token_expires_at=None, updated_at=datetime.utcnow())
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+        except Exception as error:
+            logger.warning("Workspace %s: the push revocation could not be kept: %s", workspace_id, type(error).__name__)
+            await recover_session(db, error, discard=True)
 
     @staticmethod
     async def _items_in_turn(db: AsyncSession, *filters: ColumnElement[bool]) -> AsyncIterator[GithubWorkItem]:
