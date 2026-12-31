@@ -24,7 +24,7 @@ from tests.agent_teams.test_agent_team_campaign import store_readings
 from tests.agent_teams.test_dependency_rules import COMPLETED, ELSEWHERE, NOT_PLANNED, OPEN, REOPENED, issue, judge
 from tests.auth_clients import agent, anonymous, member
 from tests.factory.test_factory_projection_reasons import (  # noqa: F401  (two teams, one with a private repository)
-    SECRETS, acting_for, decision, with_secrets, world,
+    acting_for, decision, names_number, secrets_named, with_secrets, world,
 )
 from tests.factory.test_work_campaign_count import (  # noqa: F401  (fixtures and helpers of the Work page tests)
     END, START, add, campaign_team, change, client, github_down, page, read, work,
@@ -364,7 +364,8 @@ async def test_hidden_outside_blocker(world, monkeypatch):
         answer = await supervisor.get(CHAIN.format(world.campaign), headers=pane)
 
     assert answer.status_code == 200, answer.text
-    assert not [secret for secret in (*SECRETS, "2468", "hidden name") if secret in answer.text]
+    assert not any(secrets_named(answer.json()))
+    assert not names_number(answer.json(), 2468) and "hidden name" not in answer.text
     body = answer.json()
     assert body["outside"] == [
         {"id": "outside-1", "hidden": False, "repository": "o/r", "issue_number": 5, "title": "issue 5",
@@ -393,7 +394,7 @@ async def test_two_readers_in_both_orders(world, monkeypatch, full_first):
         for caller in ((full, limited) if full_first else (limited, full)) * 2:
             answer = await caller.get(CHAIN.format(world.campaign), headers=pane if caller is limited else {})
             assert answer.status_code == 200, answer.text
-            assert [secret in answer.text for secret in SECRETS] == [caller is full] * 3
+            assert secrets_named(answer.json()) == [caller is full] * 3
             assert answer.json()["outside"][0]["hidden"] is (caller is limited)
     assert reads.await_count == 1
 
