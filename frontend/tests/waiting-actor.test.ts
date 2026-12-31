@@ -14,6 +14,10 @@ describe("waitingSentence", () => {
     expect(waitingSentence({ ...waiting("unknown"), reason_code: "dependency_hold" })).toBe("The summary.");
     // The reason is a whole sentence with what to do.
     expect(waitingSentence({ ...waiting("human"), reason_code: "other_factory_label" })).toBe("The summary.");
+    // #3451: the host holds new work. The text says so by itself.
+    for (const reason_code of ["queued_low_disk", "queued_low_memory", "queued_host_unread"]) {
+      expect(waitingSentence({ ...waiting("unknown"), reason_code })).toBe("The summary.");
+    }
   });
 
   it.each([
