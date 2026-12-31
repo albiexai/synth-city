@@ -31,12 +31,14 @@ export function FreshStart({ busy, onStart }: { busy: boolean; onStart: () => vo
  * Link a chat: the warning, then a one-time code that the owner sends from that chat. The code is only in this state,
  * so it is gone when the dialog closes.
  */
-export function LinkChatDialog({ channels, initialChannel, userId, freshStartActor, busy, onStartFresh, onLinked, onClose }: {
+export function LinkChatDialog({ channels, initialChannel, userId, freshStartActor, askingActors, busy, onStartFresh, onLinked, onClose }: {
   channels: ChatChannel[]
   initialChannel: string
   userId: number
   /** The owner's running Supervisor that cannot chat yet, or null. */
   freshStartActor: number | null
+  /** The owner's running Supervisors in the mode "Ask in the terminal". */
+  askingActors: number[]
   busy: boolean
   onStartFresh: () => Promise<ErrorText | null>
   onLinked: () => void
@@ -111,6 +113,7 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
   const seconds = Math.ceil((code?.left ?? 0) / 1000)
   const label = channelLabel(channel)
   const needsFreshStart = freshStartActor !== null && (actorId === null || actorId === freshStartActor)
+  const asks = actorId === null ? askingActors.length > 0 : askingActors.includes(actorId)
   return (
     <Dialog open onOpenChange={(next) => { if (!next) onClose() }}>
       <DialogContent className={cn(MODAL_SIZES.MD, 'overflow-y-auto')}>
@@ -135,6 +138,7 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
           <div className="space-y-2 text-sm">
             <p>Admins, and Directors of every team this Supervisor serves, can watch its terminal. Your conversation is visible there.</p>
             <p>Every agent on this factory’s shared system account, including other people’s Supervisors, can open this chat’s files.</p>
+            {asks && <p>Each chat answer needs a permission in the Supervisor’s terminal, unless your own settings already allow it.</p>}
             <p>This link does not expire. Signing out everywhere does not remove it.</p>
           </div>
           {needsFreshStart && <FreshStart busy={busy} onStart={() => { setRefusal(null); void onStartFresh().then(setRefusal) }} />}

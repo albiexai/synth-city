@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -72,6 +73,66 @@ class _Look:
     bracketed: bool
     version: str
     screen: str = field(repr=False)
+
+
+async def _read_pane(pane: _Pane) -> _Look:
+    """The state of the pane and its screen, in one tmux command."""
+    target = pane.bound.pane_id
+    output = await pane.command(f"display-message -p -t {target} '{_STATE}' ; capture-pane -p -e -t {target}")
+    state, _, screen = output.decode("utf-8", "replace").partition("\n")
+    # Before tmux 3.7 the sign of bracketed paste is empty.
+    mode, width, height, sign, version = (state.split(" ", 4) + [""] * 5)[:5]
+    return _Look(mode, width, height, sign == "1", version, screen)
+
+
+async def _read_holder(sessions: Callable, session_id: int) -> Row | None:
+    """The live reservation of the session, whoever holds it."""
+    async with sessions() as db:
+        alive = datetime.utcnow() - timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS)
+        return (await db.execute(select(Reservation.id, Reservation.holder_kind, Reservation.holder_ref).where(
+            Reservation.supervisor_session_id == session_id, Reservation.released_at.is_(None),
+            Reservation.heartbeat_at >= alive))).one_or_none()
+
+
+def _in_use(held: Row | None, idle_seconds: float) -> bool:
+    """Somebody writes in the terminal now. An open terminal without a key for a minute does not count."""
+    return held is not None and (held.holder_kind != "terminal" or idle_seconds < KEYSTROKE_PAUSE_SECONDS)
+
+
+# Claude Code's prompt above text in the input line: its own rule, no output ("●") below it, and this row at its end.
+_RULE_ROW = re.compile(rf"(?:\x1b\[[0-9;]*m)*─{{{MIN_WIDTH},}}")
+_HINT_ROW = re.compile(r"  \x1b\[38;[0-9;]+mSend or clear your message to answer · ctrl\+s to stash\x1b\[39m$")
+_OUTPUT_ROW = re.compile(r"(?:\x1b\[[0-9;]*m)*●")
+
+
+def _prompt_over_text(provider: str, screen: str) -> bool:
+    rows = screen.split("\n")
+    rules = [index for index, row in enumerate(rows) if _RULE_ROW.match(row)]
+    if provider != "claude-code" or len(rules) < 3:
+        return False
+    prompt = rows[rules[-3] + 1:rules[-2]]  # The last two rules are the ones of the input line.
+    return len(prompt) > 2 and bool(_HINT_ROW.match(prompt[-2])) and not any(map(_OUTPUT_ROW.match, prompt))
+
+
+@dataclass(frozen=True)
+class PromptLook:
+    open: bool | None  # None: the screen proves neither a prompt nor its end
+    in_use: bool = False
+
+
+async def look_for_prompt(pane: _Pane, *, sessions: Callable, provider: str, idle_seconds: float) -> PromptLook:
+    """Only read whether the harness waits at a prompt. The screen comes last, so it is the newest."""
+    in_use = _in_use(await to_the_end(_read_holder(sessions, pane.bound.session_id)), idle_seconds)
+    look = await _read_pane(pane)
+    if look.mode != "0" or not look.width.isdecimal() or int(look.width) < MIN_WIDTH:
+        return PromptLook(None, in_use)
+    shown = read_chat_screen(provider, look.screen)
+    if shown.kind != "prompt":
+        return PromptLook(None if shown.kind == "unknown" else False, in_use)
+    # The reader doubts early, for the delivery: above the input line, the Supervisor's own text can look like a prompt.
+    # ``menu`` is a prompt that the reader does not know.
+    proven = shown.prompt != "menu" and (shown.box is None or _prompt_over_text(provider, look.screen))
+    return PromptLook(True if proven else None, in_use)
 
 
 @dataclass
@@ -153,7 +214,7 @@ class ChatDelivery:
     async def _with_writer(self) -> DeliveryResult:
         """Wait without a write to the database. Then borrow the owner's reservation or take one."""
         held = await to_the_end(self._held())
-        if held and (held.holder_kind != "terminal" or self.clock() - self.last_input_at < KEYSTROKE_PAUSE_SECONDS):
+        if _in_use(held, self.clock() - self.last_input_at):
             return self._busy(held.holder_kind)
         if blocked := self._blocked(await self._look()):
             return self._stop(*blocked)
@@ -167,12 +228,7 @@ class ChatDelivery:
         return await self._deliver(taken.reservation.id, self.holder_ref)
 
     async def _held(self) -> Row | None:
-        """The live reservation of the session, whoever holds it."""
-        async with self.sessions() as db:
-            alive = datetime.utcnow() - timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS)
-            return (await db.execute(select(Reservation.id, Reservation.holder_kind, Reservation.holder_ref).where(
-                Reservation.supervisor_session_id == self.pane.bound.session_id, Reservation.released_at.is_(None),
-                Reservation.heartbeat_at >= alive))).one_or_none()
+        return await _read_holder(self.sessions, self.pane.bound.session_id)
 
     async def _take(self) -> writer.Acquired:
         async with self.sessions() as db:
@@ -262,13 +318,7 @@ class ChatDelivery:
         return look if self.clock() <= deadline else None
 
     async def _look(self) -> _Look:
-        """The state of the pane and its screen, in one tmux command."""
-        target = self.pane.bound.pane_id
-        output = await self.pane.command(f"display-message -p -t {target} '{_STATE}' ; capture-pane -p -e -t {target}")
-        state, _, screen = output.decode("utf-8", "replace").partition("\n")
-        # Before tmux 3.7 the sign of bracketed paste is empty.
-        mode, width, height, sign, version = (state.split(" ", 4) + [""] * 5)[:5]
-        return _Look(mode, width, height, sign == "1", version, screen)
+        return await _read_pane(self.pane)
 
     def _blocked(self, look: _Look) -> tuple[str, str | None] | None:
         """Why nothing may be typed now. None only for a proven empty line that takes a block."""

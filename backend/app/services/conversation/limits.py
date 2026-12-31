@@ -39,6 +39,12 @@ WORKER_TICK = timedelta(seconds=2)
 # Notices
 WAITING_NOTICE_DELAY = timedelta(seconds=15)
 WAITING_NOTICES_PER_MESSAGE = 3
+# The notice that the Supervisor has a message and waits at a prompt (#3566)
+PROMPT_SHOWN = timedelta(seconds=30)
+PROMPT_LOOK_INTERVAL = timedelta(seconds=3)
+PROMPT_LOOKS_APART = timedelta(seconds=10)  # After a longer time without a look, PROMPT_SHOWN starts again.
+PROMPT_NOTICE_PAUSE = timedelta(minutes=10)  # between two notices for one message
+PROMPT_MESSAGE_AGE = timedelta(hours=2)  # after the delivery
 
 # Replies
 REPLY_MAX_CHARS = 20_000
