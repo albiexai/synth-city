@@ -18,6 +18,7 @@ The commands without `-dry` connect to WhatsApp. Run them only for the trial.
     go run . -dry -state /tmp/spike-dry -send 3 -every 0
     go run . -dry -state /tmp/spike-dry -send 3 -every 0 -lose-answer 1
     go run . -dry -state /tmp/spike-dry -files -every 0 -download-after 1s
+    go run . -dry -state /tmp/spike-dry-own -own -own-store -send 3 -every 0
 
 ## Message shapes and the receiver (#3554)
 
@@ -30,7 +31,9 @@ The receiver stands where the factory will stand. It stores and syncs the id and
 | Kinds | From the phone send a photo, a screenshot, an HD photo, a picture as a document, three pictures with one caption, a GIF and a view-once photo. |
 | Replies | Reply to a message of the program, then to a message of your own. Read `quoted_ours`. |
 | Changes | Edit a caption. Delete a picture. |
-| Lost answer | `go run . -lose-answer 1` Send a numbered message. See if it arrives again and is `refused_repeat`. |
+| Lost answer | Needs a buffer, see below. Add `-lose-answer 1`, send a numbered message, stop, and run again without it. If it arrives again, it is `refused_repeat`. |
+
+Without a buffer a second delivery cannot be decrypted and does not reach the program. Then `answer_lost` is its only record, and `received.jsonl` has it once.
 
 ## Files and downloads (#3600)
 
@@ -73,7 +76,7 @@ Use a second folder, so that the two links stay apart:
 
 1. Repeat steps 2, 3 and 6 in the "message yourself" chat. Add `-own` and this `-state` folder to each command.
    Count the program's own messages that it reads as `input`. The number must be 0.
-2. Write in five other chats and one group. Each must be `dropped` in the results.
+2. Write in five other chats and one group. The `not_accepted` numbers in `counts` must grow, and the results must not change.
 3. With the phone locked, record whether a reply shows a notification.
 4. Keep the phone offline for 3 days, or longer. Record whether the link ends.
 
@@ -85,17 +88,34 @@ Use a second folder, so that the two links stay apart:
     go run . -unlink -state ~/.local/state/synth-whatsapp-spike-own
     go run . -unlink -state ~/.local/state/synth-whatsapp-spike-buffer
 
-## The event buffer: a separate experiment
+## The buffer: three ways (#3598)
 
-The buffer is off by default. When it is on, the session file holds decrypted message text until the handler succeeds.
+| Way | Option | For |
+|---|---|---|
+| Off | none | every account |
+| Our own store | `-own -own-store` | an owner's own number |
+| The library's buffer | `-event-buffer` | a test account only |
 
-Turn it on only with test accounts and numbered messages. Use its own folder:
+With a buffer, the session file holds decrypted message text until the handler succeeds. Our store holds only a message of the own account to itself. The library's buffer holds every message.
 
-    go run . -event-buffer -state ~/.local/state/synth-whatsapp-spike-buffer -kill in-handler
+The library's buffer needs a folder that was marked before anything else was in it. The command asks you to type a fixed sentence:
 
-Send a numbered message from the phone. Then run the same command without `-kill`.
+    go run . -new-test-folder -state ~/.local/state/synth-whatsapp-spike-buffer
+    go run . -event-buffer -state ~/.local/state/synth-whatsapp-spike-buffer
 
-The program refuses `-event-buffer` with `-own`.
+The mark does not prove that the account is a test account. The person who runs the trial is responsible for that. The program refuses `-event-buffer` with `-own`, and in a folder without the mark.
+
+## Own number: what is accepted and stored
+
+This applies to every `-own` run, with and without a buffer.
+
+- Only a message that WhatsApp marks as sent by the own account to itself is accepted.
+- Every other message is only counted. Nothing else is recorded about it.
+- The file `counts` has the deliveries by buffer mode and protocol version: `accepted`, `not_accepted`, and `no_destination`, which is the part without a destination.
+- A message of protocol 3 is not accepted, also with our own store: the program cannot prove its destination to the filter. The trial must show if protocol 3 occurs for notes to yourself at all (`v3`).
+- Contact names and chat settings are not stored. Message keys are stored for the own chat only.
+- Ids and encryption state stay. Thus private and group messages of other chats can still be read with the session file.
+- A run does not delete what an earlier version stored. Use a new folder.
 
 ## Dependencies
 

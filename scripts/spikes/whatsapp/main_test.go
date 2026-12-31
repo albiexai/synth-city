@@ -23,6 +23,16 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// marked makes a folder for a test account, as a person does.
+func marked(t *testing.T, dir string) string {
+	t.Helper()
+	typed = strings.NewReader(testSentence + "\n")
+	if err := run(context.Background(), []string{"-new-test-folder", "-state", dir}); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // linked gives a folder the session file that an unlink needs.
 func linked(t *testing.T, dir string) string {
 	t.Helper()
@@ -76,12 +86,13 @@ func TestOnlyTheChosenChatPasses(t *testing.T) {
 		in   incoming
 		pass bool
 	}{
-		"own chat":             {true, incoming{Chat: fakeSelf, FromMe: true}, true},
-		"own: other chat":      {true, incoming{Chat: other, Alt: fakeSelf, FromMe: true}, false},
-		"own: not from me":     {true, incoming{Chat: fakeSelf}, false},
-		"own: group":           {true, incoming{Chat: fakeSelf, Group: true, FromMe: true}, false},
-		"own: history":         {true, incoming{Chat: fakeSelf, FromMe: true, Kind: "history"}, false},
-		"own: protocol":        {true, incoming{Chat: fakeSelf, FromMe: true, Kind: "protocol"}, false},
+		"own chat":             {true, incoming{Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true}, true},
+		"own: other chat":      {true, incoming{Chat: other, Alt: fakeSelf, Sender: fakeSelf, SentTo: other, FromMe: true}, false},
+		"own: not device-sent": {true, incoming{Chat: fakeSelf, Sender: fakeSelf, FromMe: true}, false},
+		"own: not from me":     {true, incoming{Chat: fakeSelf, Sender: other, SentTo: fakeSelf}, false},
+		"own: group":           {true, incoming{Chat: "1@g.us", Group: true, Sender: fakeSelf, SentTo: "1@g.us", FromMe: true}, false},
+		"own: history":         {true, incoming{Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true, Kind: "history"}, false},
+		"own: protocol":        {true, incoming{Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true, Kind: "protocol"}, false},
 		"separate: peer":       {false, incoming{Chat: fakeOwner}, true},
 		"separate: other":      {false, incoming{Chat: other}, false},
 		"separate: group":      {false, incoming{Chat: fakeOwner, Group: true}, false},
@@ -132,7 +143,7 @@ func TestKillPointThenRestart(t *testing.T) {
 		}
 
 		next, f2 := start(t, dir, true)
-		next.message(incoming{ID: id, Chat: fakeSelf, FromMe: true, Kind: "text", Text: "spike-1"})
+		next.message(incoming{ID: id, Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true, Kind: "text", Text: "spike-1"})
 		if next.seen[id] {
 			t.Errorf("%s: our own reply was read as input", tc.point)
 		}
@@ -330,7 +341,7 @@ func TestRealRunLifecycle(t *testing.T) {
 		return ctx
 	}
 	ctx := soon()
-	if err := run(ctx, []string{"-state", t.TempDir(), "-event-buffer"}); err != nil || ctx.Err() == nil {
+	if err := run(ctx, []string{"-state", marked(t, t.TempDir()), "-event-buffer"}); err != nil || ctx.Err() == nil {
 		t.Errorf("a real run must stay connected until it is stopped: %v", err)
 	}
 	if !buffered || lib.closed != 1 {
@@ -452,7 +463,7 @@ func TestOwnModeStaysWithItsFolder(t *testing.T) {
 	if err := errors.Join(do("-own", "-state", mine), do("-state", theirs)); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"-state", mine, "-event-buffer"}, {"-own", "-state", theirs}} {
+	for _, args := range [][]string{{"-state", mine}, {"-own", "-state", theirs}} {
 		if err := do(args...); err == nil || !strings.Contains(err.Error(), "other -own setting") {
 			t.Errorf("%v: %v", args, err)
 		}
@@ -611,7 +622,8 @@ func TestStateFolderHoldsNoTextNameOrKey(t *testing.T) {
 	s.ours["mine"] = 1
 	quote := &waE2E.ContextInfo{StanzaID: new("mine"), QuotedMessage: &waE2E.Message{Conversation: new("MARKER")}}
 	s.message(convert(&events.Message{Info: types.MessageInfo{ID: "A",
-		MessageSource: types.MessageSource{Chat: types.NewJID("15550002222", types.DefaultUserServer), IsFromMe: true}},
+		MessageSource:  types.MessageSource{Chat: selfID, Sender: selfID, IsFromMe: true},
+		DeviceSentMeta: &types.DeviceSentMeta{DestinationJID: fakeSelf}},
 		Message: &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{FileName: new("MARKER.txt"),
 			Caption: new("MARKER"), MediaKey: []byte("MARKER"), ContextInfo: quote}}}))
 	files, err := os.ReadDir(s.dir)

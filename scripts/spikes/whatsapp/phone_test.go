@@ -276,17 +276,19 @@ func TestPhoneDownloadsAReceivedFile(t *testing.T) {
 		return nil
 	}
 	image := &waE2E.ImageMessage{DirectPath: new("/d")}
+	notMine := types.NewJID("15550009999", types.DefaultUserServer)
 	for id, c := range map[string]struct {
 		chat types.JID
 		msg  *waE2E.Message
 	}{
 		"text":  {selfID, &waE2E.Message{Conversation: new("hello")}},
-		"other": {types.NewJID("15550009999", types.DefaultUserServer), &waE2E.Message{ImageMessage: image}},
+		"other": {notMine, &waE2E.Message{ImageMessage: image}},
 		"file": {selfID, &waE2E.Message{AssociatedChildMessage: &waE2E.FutureProofMessage{
 			Message: &waE2E.Message{ImageMessage: image}}}},
 	} {
 		p.handle(&events.Message{Info: types.MessageInfo{ID: id,
-			MessageSource: types.MessageSource{Chat: c.chat, IsFromMe: true}}, Message: c.msg})
+			MessageSource:  types.MessageSource{Chat: c.chat, Sender: selfID, IsFromMe: true},
+			DeviceSentMeta: &types.DeviceSentMeta{DestinationJID: c.chat.String()}}, Message: c.msg})
 	}
 	p.spike.downloads.Wait()
 	if len(fetched) != 1 || fetched[0].GetDirectPath() != "/d" {

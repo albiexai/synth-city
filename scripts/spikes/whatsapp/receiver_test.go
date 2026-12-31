@@ -46,7 +46,7 @@ func TestLostAnswerHoldsTheReceipt(t *testing.T) {
 	s, _ := start(t, t.TempDir(), true)
 	s.receiver.lose = 1
 	fetched := 0
-	m := incoming{ID: "A", Chat: fakeSelf, Kind: "other", FromMe: true,
+	m := incoming{ID: "A", Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, Kind: "other", FromMe: true,
 		fetch: func(context.Context, *os.File) error { fetched++; return nil }}
 	if s.message(m) || !s.message(m) {
 		t.Error("the receipt must wait for the second delivery")
@@ -57,7 +57,7 @@ func TestLostAnswerHoldsTheReceipt(t *testing.T) {
 		t.Errorf("fetched %d times:\n%s", fetched, got)
 	}
 	s.receiver.file.Close()
-	if s.message(incoming{ID: "B", Chat: fakeSelf, Kind: "text", FromMe: true}) {
+	if s.message(incoming{ID: "B", Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, Kind: "text", FromMe: true}) {
 		t.Error("a receipt for a message that the receiver did not store")
 	}
 }
