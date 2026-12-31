@@ -53,6 +53,9 @@ _TEXTS = {
     "confirmation_expired": (
         f"You said yes, but your Supervisor did not act on it in {_minutes(limits.CLAIM_DEADLINE)} minutes. "
         "The confirmation has ended. It must ask you again."),
+    "confirmation_restarted": (
+        "The factory restarted, so your yes no longer counts. Your Supervisor may have acted on it before. "
+        "If it still needs your yes, it asks you again."),
     "edited": _CANCELLED.format(did="changed"),
     "deleted": _CANCELLED.format(did="deleted"),
     "before_link": (
