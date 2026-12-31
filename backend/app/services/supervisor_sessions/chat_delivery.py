@@ -213,6 +213,9 @@ class ChatDelivery:
         except BracketedPasteOff as off:
             progress.paste_started = False  # tmux itself says that it did not paste
             return self._stop("no_bracketed_paste", f"tmux {off.tmux_version}")
+        except writer.WriterLost:
+            progress.paste_started = False  # refused before tmux got the paste
+            return self._stop("writer_lost")
         except (PaneInputRefused, OSError):
             return self._left(await self._look(), "input_refused")
 
@@ -233,6 +236,8 @@ class ChatDelivery:
             return self._left(before or await self._look(), reason or "no_match")
         try:
             await send_input(self.tmux, self.pane.bound, [("key", "Enter")])
+        except writer.WriterLost:
+            return self._left(await self._look(), "writer_lost")
         except (PaneInputRefused, OSError):
             return self._left(await self._look(), "input_refused")
 

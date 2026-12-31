@@ -429,27 +429,27 @@ async def test_last_input_is_a_keystroke_not_a_heartbeat(harness, reservation):
     clock.now = 10.0
     await hub._heartbeat()
     reservation.holder_kind = "paste"
-    await hub.write(reservation, [("text", "pasted")])
+    await hub.write(reservation, [("text", "pasted")], still_typing=None)
     reservation.holder_kind = "terminal"
     harness.hold.return_value = False
     with pytest.raises(writer.WriterLost):
-        await hub.write(reservation, [("text", "too late")])
+        await hub.write(reservation, [("text", "too late")], still_typing=None)
     harness.hold.return_value = True
     assert hub.last_input_at == 0.0
     for now, kind in ((20.0, "terminal"), (30.0, "emergency")):
         clock.now, reservation.holder_kind = now, kind
-        await hub.write(reservation, [("key", "Up")])
+        await hub.write(reservation, [("key", "Up")], still_typing=None)
         assert hub.last_input_at == now
 
 
 async def test_write_refuses_a_lost_or_different_session_reservation(harness, reservation):
     harness.hold.return_value = False
     with pytest.raises(writer.WriterLost):
-        await harness.hub.write(reservation, [("key", "Up")])
+        await harness.hub.write(reservation, [("key", "Up")], still_typing=None)
     harness.hold.return_value = True
     reservation.supervisor_session_id += 1
     with pytest.raises(writer.WriterLost):
-        await harness.hub.write(reservation, [("key", "Up")])
+        await harness.hub.write(reservation, [("key", "Up")], still_typing=None)
     assert harness.tmux.calls == []
 
 
@@ -458,7 +458,7 @@ async def test_copy_mode_refuses_without_closing_watchers(harness, reservation):
     await shown(watcher)
     harness.tmux.pane = replace(harness.tmux.pane, pane_in_mode=1)
     with pytest.raises(pane_hub.PaneBusy, match="pane_busy"):
-        await harness.hub.write(reservation, [("key", "Up")])
+        await harness.hub.write(reservation, [("key", "Up")], still_typing=None)
     harness.tmux.emit(b"still watching")
     assert await receive(watcher) == b"still watching"
     assert not any(args[5].startswith("send-keys") for args, _ in harness.tmux.calls)
@@ -466,7 +466,7 @@ async def test_copy_mode_refuses_without_closing_watchers(harness, reservation):
 
 async def test_paste_is_stdin_only_and_checks_the_writer_again_for_submit(harness, reservation):
     text = "fixture; #{pane_id}\n"
-    await harness.hub.paste_text(reservation, text, submit=True)
+    await harness.hub.paste_text(reservation, text, submit=True, still_typing=None)
     calls = harness.tmux.calls
     assert not any(text in arg for args, _ in calls for arg in args)
     assert [(args[0], data) for args, data in calls if data is not None] == [("load-buffer", text.encode())]
@@ -478,8 +478,45 @@ async def test_paste_is_stdin_only_and_checks_the_writer_again_for_submit(harnes
 async def test_paste_discards_its_buffer_if_writer_is_lost_during_the_send(harness, reservation):
     harness.hold.side_effect = [True, False]
     with pytest.raises(writer.WriterLost):
-        await harness.hub.paste_text(reservation, "fixture", submit=False)
+        await harness.hub.paste_text(reservation, "fixture", submit=False, still_typing=None)
     assert [args[0] for args, _ in harness.tmux.calls] == ["if-shell", "load-buffer", "delete-buffer"]
+
+
+@pytest.mark.parametrize("use", ["write", "paste_text"])
+@pytest.mark.parametrize(("wait", "count", "lost"), [
+    *(("verify_process", count, lost) for count in range(1, 5) for lost in ("reservation", "access", "connection", "takeover")),
+    *(("close", count, lost) for count in range(1, 4) for lost in ("connection", "takeover")),
+])
+async def test_input_stops_when_the_right_ends_in_any_wait(harness, reservation, monkeypatch, use, wait, count, lost):
+    """One text and Enter wait for four checks of the process, and three times for the close of a database session."""
+    hub, harness.clock.now = harness.hub, 5
+    owner = harness.db if wait == "close" else pane_hub._Pane
+    real, seen, sent_before = getattr(owner, wait), [], []
+
+    def sent():
+        return [args[5].split()[0] for args, _ in harness.tmux.calls
+                if args[0] == "if-shell" and args[5].startswith(("paste-buffer", "send-keys"))]
+
+    async def lose(self, *args):
+        await real(self, *args)
+        seen.append(wait)
+        if len(seen) == count:
+            sent_before.extend(sent())
+            if lost == "takeover":
+                hub.takeovers += 1
+            else:
+                right = {"reservation": harness.hold, "access": harness.authorize, "connection": harness.typing}[lost]
+                right.return_value = False
+
+    monkeypatch.setattr(owner, wait, lose)
+    items = {"write": ([("text", "fixture"), ("key", "Enter")],), "paste_text": ("fixture",)}[use]
+    with pytest.raises(writer.WriterLost):
+        await getattr(hub, use)(reservation, *items, **({"submit": True} if use == "paste_text" else {}),
+                                authorize=harness.authorize, still_typing=lambda: harness.typing.return_value)
+    assert sent() == sent_before == (["paste-buffer"] if (wait, count) in (("verify_process", 4), ("close", 3)) else [])
+    commands = [args[0] for args, _ in harness.tmux.calls]
+    assert commands.count("load-buffer") == commands.count("delete-buffer") + len(sent_before)
+    assert hub.last_input_at == (0 if (wait, count) == ("close", 1) else 5) and not hub._closed
 
 
 async def test_process_change_during_paste_refuses_input_and_closes_the_hub(harness, reservation, monkeypatch):
@@ -495,7 +532,7 @@ async def test_process_change_during_paste_refuses_input_and_closes_the_hub(harn
 
     monkeypatch.setattr(harness.tmux, "run", observe_process_change)
     with pytest.raises(pane_hub.PaneGone):
-        await harness.hub.paste_text(reservation, "fixture", submit=True)
+        await harness.hub.paste_text(reservation, "fixture", submit=True, still_typing=None)
     calls = [args for args, _ in harness.tmux.calls]
     assert not any(args[0] == "if-shell" and args[5].startswith(("paste-buffer", "send-keys")) for args in calls)
     assert calls[-1][0] == "delete-buffer"
@@ -803,7 +840,7 @@ async def test_stream_setup_failure_keeps_the_attach_and_says_why(
     assert b"fixture screen" in await shown(watcher)
     assert await receive(watcher) == {"type": "output_unavailable", "reason": reason}
     assert logged in caplog.text and harness.tmux.attachments == 0
-    await harness.hub.write(reservation, [("key", "Up")])
+    await harness.hub.write(reservation, [("key", "Up")], still_typing=None)
     assert any("send-keys" in " ".join(args) for args, _ in harness.tmux.calls)
     # With no stream there is no pipe, so the heartbeat must not add a pipe_closed frame.
     await harness.hub._heartbeat()

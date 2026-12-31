@@ -335,11 +335,35 @@ async def test_recheck_or_the_emergency_key_stops_the_delivery(chat, borrowed, r
         "owner" if borrowed else "chat-1": (False, "break_glass"), "emergency": (True, None)})
 
 
+@pytest.mark.parametrize("borrowed", [True, False])
+@pytest.mark.parametrize("before", ["paste", "Enter"])
+async def test_a_takeover_in_the_last_wait_stops_the_delivery(chat, monkeypatch, borrowed, before):
+    """#3692: during the check of the process, after the database and the screen were read for the last time."""
+    real, steps = pane_hub._Pane.verify_process, chat.terminal.steps
+
+    async def verify(pane):
+        await real(pane)
+        now = "paste" if chat.terminal.calls and chat.terminal.calls[-1][0][0] == "load-buffer" else (
+            "Enter" if steps[-2:] == ["recheck", "read"] else None)
+        if now == before:
+            await take(chat.env, "emergency", kind="emergency", at=datetime.utcnow())
+            chat.hub.takeovers += 1
+
+    if borrowed:
+        await chat.owner()
+    monkeypatch.setattr(pane_hub._Pane, "verify_process", verify)
+    assert await chat.deliver() == (DeliveryResult("not_written", "writer_lost") if before == "paste" else
+                                    DeliveryResult("unclear", "text_left_in_line", "writer_lost"))
+    assert "Enter" not in steps and ("paste" in steps) is chat.progress.paste_started is (before == "Enter")
+    assert [args[0] for args, _ in chat.terminal.calls].count("delete-buffer") == (before == "paste")
+    assert await rows(chat.env) == {"owner" if borrowed else "chat-1": (False, "break_glass"), "emergency": (True, None)}
+
+
 async def test_owner_keystroke_during_delivery_arrives_after_enter(chat):
     reservation, typed = await chat.owner(), []
 
     async def type_now():
-        typed.append(asyncio.create_task(chat.hub.write(reservation, [("key", "Up")])))
+        typed.append(asyncio.create_task(chat.hub.write(reservation, [("key", "Up")], still_typing=None)))
         while not chat.hub._lock._waiters:
             await asyncio.sleep(0)
 
@@ -353,7 +377,7 @@ async def test_owner_keystroke_during_delivery_arrives_after_enter(chat):
 async def test_type_mode_stays_on(chat):
     reservation = await chat.owner()
     assert await chat.deliver() == DELIVERED
-    await chat.hub.write(reservation, [("key", "Up")])
+    await chat.hub.write(reservation, [("key", "Up")], still_typing=None)
     assert chat.terminal.steps[-1] == "Up" and await rows(chat.env) == {"owner": (True, None)}
 
 
@@ -366,7 +390,7 @@ async def test_owner_row_is_not_renewed(chat):
 
 async def test_sixty_seconds_count_from_the_last_keystroke(chat):
     reservation = await chat.owner()
-    await chat.hub.write(reservation, [("key", "Up")])
+    await chat.hub.write(reservation, [("key", "Up")], still_typing=None)
     chat.clock.now += 59.9
     async with chat.env.sessions() as db:  # A heartbeat is not a keystroke.
         assert await writer.hold(db, reservation.id, holder_ref="owner", now=datetime.utcnow())

@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from typing import Literal
 from uuid import uuid4
@@ -385,6 +386,10 @@ class _TerminalConnection:
             await self.revoke("access_ended")
         return not self.ended.done()
 
+    def still_holds(self, reservation: SupervisorWriterReservation) -> bool:
+        """Without a wait, for the last check before tmux gets a command."""
+        return self.reservation is reservation and not self.ended.done()
+
     async def hold(self, *, typing: bool = False) -> SupervisorWriterReservation | None:
         reservation = self.reservation
         if reservation is None or not await self.check_access():
@@ -393,7 +398,7 @@ class _TerminalConnection:
             live = await writer.hold(db, reservation.id, holder_ref=self.id, now=datetime.utcnow(), typing=typing)
         if not live:
             self.writer_lost()
-        if live and not self.ended.done() and self.reservation is reservation:
+        if live and self.still_holds(reservation):
             return reservation
         return None
 
@@ -434,6 +439,8 @@ class _TerminalConnection:
             self.other_terminal_busy = False
             self.heartbeat_at = asyncio.get_running_loop().time() + writer.WRITER_HEARTBEAT_SECONDS
             _notify_displaced(acquired.displaced)
+            if acquired.displaced:
+                self.hub.takeovers += 1  # a paste without a connection and a chat message see it here
             # A second acquisition can displace this writer while the first commit returns.
             if not await self.hold():
                 return
@@ -444,7 +451,7 @@ class _TerminalConnection:
         if not items or reservation is None or not await self.check_access():
             return
         try:
-            await self.hub.write(reservation, items)
+            await self.hub.write(reservation, items, still_typing=partial(self.still_holds, reservation))
         except writer.WriterLost:
             self.writer_lost()
         except pane_hub.PaneBusy:
@@ -470,7 +477,7 @@ class _TerminalConnection:
         try:
             done = await self.hub.resize(reservation, *self.wanted_size, end_old_viewers=clock() >= limit,
                                          authorize=self.check_access,
-                                         still_typing=lambda: self.reservation is reservation and not self.ended.done())
+                                         still_typing=partial(self.still_holds, reservation))
         except writer.WriterLost:
             self.writer_lost()
             return
@@ -667,7 +674,8 @@ async def paste_attachment(
                     )
 
             hub = pane_hub.get_pane_hub(session)
-            await hub.paste_text(reservation, prompt, submit=payload.submit, authorize=authorize)
+            await hub.paste_text(reservation, prompt, submit=payload.submit, authorize=authorize,
+                                 still_typing=partial(connection.still_holds, reservation) if connection else None)
     except (writer.WriterBusy, writer.WriterLost) as exc:
         raise HTTPException(409, detail=writer.WriterBusy.code) from exc
     except pane_hub.PaneBusy as exc:
