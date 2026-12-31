@@ -147,7 +147,8 @@ async def _store(
         raise MessageRefused(422, "maintainer_message_empty")
     if len(text) > MAX_CHARS:
         raise MessageRefused(422, "maintainer_message_too_long")
-    if UNSAFE_CHARACTERS.search(text):
+    # The second check finds half of a Unicode pair, which no database driver can encode.
+    if UNSAFE_CHARACTERS.search(text) or text.encode(errors="ignore").decode() != text:
         raise MessageRefused(422, "maintainer_message_unsafe_characters")
     message, now = MaintainerMessage, datetime.utcnow()
     same = (message.preset_id == team_id, message.direction == direction)

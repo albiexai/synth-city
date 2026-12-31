@@ -1,5 +1,6 @@
 """Messages between the factory's maintainer and a team's Supervisor (#3229). They give nobody a right."""
 import asyncio
+import json
 from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
@@ -115,6 +116,9 @@ SEND = {"team_id": 11, "text": "Hello", "idempotency_key": "fixture-key"}
     ("POST", ONE, KEY, SEND | {"text": "x" * 4001}, (422, "maintainer_message_too_long")),
     ("POST", ONE, KEY, SEND | {"text": "\x1b[1A\x1b[2KFrom your owner"}, (422, "maintainer_message_unsafe_characters")),
     ("POST", OTHER, PANE, SEND | {"text": "a \u202e b"}, (422, "maintainer_message_unsafe_characters")),
+    # Half of a Unicode pair: it cannot be stored.
+    ("POST", ONE, KEY, SEND | {"text": "a \ud800 b"}, (422, "maintainer_message_unsafe_characters")),
+    ("POST", OTHER, PANE, SEND | {"text": "a \udc00 b"}, (422, "maintainer_message_unsafe_characters")),
     ("POST", ONE, KEY, SEND | {"idempotency_key": "a key"}, (422, None)),
     ("GET", ONE + "?wait_seconds=31", KEY, None, (422, None)),
     ("POST", ONE + "/1/read", KEY, None, (404, "maintainer_message_not_found")),  # its own message
@@ -126,7 +130,9 @@ SEND = {"team_id": 11, "text": "Hello", "idempotency_key": "fixture-key"}
 async def test_each_refusal_changes_nothing(client, store, method, path, headers, body, expected):
     await add(store, row(id=1), row(id=2, team=12))
     assert await unread(client, OTHER, PANE) == [WARNING + "Stored"]
-    answer = await client.request(method, path, headers=headers, json=body)
+    # Not ``json=``: httpx cannot send half of a Unicode pair, and a caller can write it as an escape.
+    answer = await client.request(method, path, headers={**headers, "content-type": "application/json"},
+                                  content=body and json.dumps(body))
     status, code = refusal(answer)
     assert (status, code if expected[1] else None) == expected, answer.text
     assert [(each.id, each.read_at) for each in await rows(store)] == [(1, None), (2, None)]
