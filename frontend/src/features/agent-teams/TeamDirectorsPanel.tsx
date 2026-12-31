@@ -56,8 +56,13 @@ const STOP_RESULTS = {
 async function stopAfterRemoval(actorId: number): Promise<keyof typeof STOP_RESULTS> {
   try {
     const [latest] = (await listSupervisorSessions()).filter((row) => row.actor_id === actorId).sort((a, b) => b.id - a.id)
-    if (latest?.state === 'running' && latest.serves?.length) return 'serves'
-    const { state } = latest?.state === 'running' ? await stopSupervisor(latest.id) : latest
+    let state = latest.state
+    if (state === 'running') {
+      // Only an empty list says that no team is left. Without a list nothing is known, so it keeps running.
+      if (!latest.serves) return 'unproven'
+      if (latest.serves.length) return 'serves'
+      state = (await stopSupervisor(latest.id)).state
+    }
     return state === 'stopped' || state === 'stopping' ? state : 'unproven'
   } catch {
     return 'unproven'
