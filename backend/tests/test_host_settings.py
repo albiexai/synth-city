@@ -1,4 +1,5 @@
 """Admin host policy and report, including actual authorization and persistence."""
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -28,7 +29,13 @@ def isolated_policy(monkeypatch):
 
 async def test_host_settings_precedence_and_audit(user_store, monkeypatch, real_startup):
     from app.services import host_settings
+    from app.services.host_disks import Disk, FolderDisk
+    from app.services.host_reader import host_reader
+    from app.services.host_reader_process import DiskReading
 
+    folders = (FolderDisk("data", Path("/factory/data"), "8:1", "ext4", None),
+               FolderDisk("added", Path("/extra"), "8:1", "ext4", None))
+    monkeypatch.setattr(host_reader, "readings", lambda: (DiskReading(Disk("8:1", "ext4", folders, True), None),))
     monkeypatch.setenv("HOST_MONITORING", '{"free_warning_gib": 30, "hold_memory": false}')
     monkeypatch.setattr(settings, "host_monitoring", Settings(_env_file=None).host_monitoring)
     assert host_settings.current().memory_min_mb == 3456
@@ -41,6 +48,11 @@ async def test_host_settings_precedence_and_audit(user_store, monkeypatch, real_
             assert reply.status_code == 200
             body = reply.json()
             assert body["memory_min_mb"] == 4567 and body["free_warning_gib"] == 40
+            assert body["default_limits"]["memory_min_mb"] == 3456
+            assert body["default_limits"]["free_warning_gib"] == 30
+            assert not body["default_limits"]["hold_memory"]
+            assert body["automatic_folders"] == [{"role": "data", "path": "/factory/data"}]
+            assert reply.headers["etag"] == body["policy_revision"]
             assert not body["hold_memory"]
             assert (await caller.get(POLICY)).json() == body
     assert host_settings.current().memory_min_mb == 4567
@@ -52,6 +64,34 @@ async def test_host_settings_precedence_and_audit(user_store, monkeypatch, real_
     assert host_settings.current().memory_min_mb == 4567
     assert {fact.after_values["host_setting"] for fact in facts} == {"memory_min_mb", "free_warning_gib"}
     assert {fact.after_values["host_setting_value"] for fact in facts} == {4567, 40}
+
+
+async def test_host_settings_rejects_stale_admin_save_without_audit_or_overwrite(user_store):
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as first, admin(app, db) as second:
+            before = (await first.get(POLICY)).json()
+            assert (await second.get(POLICY)).json()["policy_revision"] == before["policy_revision"]
+            headers = {"If-Match": before["policy_revision"]}
+            one, two = await asyncio.gather(
+                first.patch(POLICY, json={"free_warning_gib": 30}, headers=headers),
+                second.patch(POLICY, json={"memory_min_mb": 5000}, headers=headers),
+            )
+            assert sorted([one.status_code, two.status_code]) == [200, 409]
+            fresh = (await second.get(POLICY)).json()
+            assert fresh["policy_revision"] != before["policy_revision"]
+            if one.status_code == 200:
+                assert fresh["free_warning_gib"] == 30 and fresh["memory_min_mb"] == 3456
+                retry = {"memory_min_mb": 5000}
+            else:
+                assert fresh["free_warning_gib"] == 20 and fresh["memory_min_mb"] == 5000
+                retry = {"free_warning_gib": 30}
+            accepted = await second.patch(POLICY, json=retry, headers={"If-Match": fresh["policy_revision"]})
+            assert accepted.status_code == 200
+            assert accepted.json()["free_warning_gib"] == 30 and accepted.json()["memory_min_mb"] == 5000
+    async with user_store() as db:
+        facts = list(await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "host_setting_changed")))
+    assert len(facts) == 2
 
 
 async def test_host_settings_rejects_invalid_values_and_folders(user_store, tmp_path):

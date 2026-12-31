@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,22 +69,34 @@ async def list_operations_findings(
         **health, findings=[OperationsFindingResponse.model_validate(row) for row in rows])
 
 
+def _host_settings_response(response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    policy = host_settings.describe()
+    response.headers["ETag"] = policy["policy_revision"]
+    readings = host_reader.readings()
+    policy["automatic_folders"] = None if readings is None else [
+        {"role": folder.role, "path": str(folder.path) if folder.path else None}
+        for row in readings for folder in row.disk.folders if folder.role != "added"]
+    return policy
+
+
 @router.get("/host/settings")
 async def get_host_settings(response: Response, db: AsyncSession = Depends(get_db)):
-    response.headers["Cache-Control"] = "no-store"
     # The protected read also checks that the database is available.
     await read_factory_instance_id(db)
-    return host_settings.describe()
+    return _host_settings_response(response)
 
 
 @router.patch("/host/settings", dependencies=[Depends(require_route_authority)])
-async def update_host_settings(patch: dict, response: Response, db: AsyncSession = Depends(get_db)):
-    response.headers["Cache-Control"] = "no-store"
+async def update_host_settings(patch: dict, response: Response, db: AsyncSession = Depends(get_db),
+                               if_match: str | None = Header(None)):
     try:
-        await host_settings.change(db, patch)
-        return host_settings.describe()
+        await host_settings.change(db, patch, expected_revision=if_match)
+        return _host_settings_response(response)
+    except host_settings.PolicyChanged as error:
+        raise HTTPException(409, detail=str(error), headers={"Cache-Control": "no-store"}) from error
     except host_settings.InvalidPolicy as error:
-        raise HTTPException(422, detail=str(error)) from error
+        raise HTTPException(422, detail=str(error), headers={"Cache-Control": "no-store"}) from error
 
 
 @router.get("/host")

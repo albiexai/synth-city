@@ -1,5 +1,7 @@
 """Factory-local host configuration. Published in memory only after a committed change."""
 import asyncio
+import hashlib
+import json
 import logging
 import sys
 from contextlib import suppress
@@ -23,16 +25,32 @@ class InvalidPolicy(ValueError):
     pass
 
 
-def current(config: Settings | None = None) -> HostPolicy:
-    config = config or settings
-    policy = config.host_monitoring.model_copy(update=_overrides)
+class PolicyChanged(ValueError):
+    pass
+
+
+def _effective(config: Settings, overrides: dict) -> HostPolicy:
+    policy = config.host_monitoring.model_copy(update=overrides)
     if policy.memory_min_mb is None:
         policy = policy.model_copy(update={"memory_min_mb": config.github_min_available_memory_mb})
     return policy
 
 
+def current(config: Settings | None = None) -> HostPolicy:
+    return _effective(config or settings, _overrides)
+
+
+def _revision(policy: HostPolicy, overrides: dict | None) -> str:
+    # The revision fences changes to the durable policy and configured defaults, not cached host readings.
+    snapshot = json.dumps([policy.model_dump(), overrides, _effective(settings, {}).model_dump()], sort_keys=True)
+    return '"' + hashlib.sha256(snapshot.encode()).hexdigest() + '"'
+
+
 def describe() -> dict:
-    return current().model_dump() | {
+    policy = current()
+    return policy.model_dump() | {
+        "default_limits": _effective(settings, {}).model_dump(exclude={"added_folders"}),
+        "policy_revision": _revision(policy, _overrides if _stored_policy_in_use else None),
         "stored_policy_in_use": _stored_policy_in_use,
         "repair_guidance": None if _stored_policy_in_use else
         "Stored host settings are invalid. Save a valid nonempty change to replace them.",
@@ -84,12 +102,14 @@ async def _check_folders(paths: list[str]) -> None:
                 _probe.kill()
 
 
-async def change(db: AsyncSession, patch: dict) -> HostPolicy:
+async def change(db: AsyncSession, patch: dict, *, expected_revision: str | None = None) -> HostPolicy:
     global _overrides, _stored_policy_in_use
     async with _lock:
         factory_id = await read_factory_instance_id(db)
         row = await db.get(HostPolicyOverride, factory_id)
         before = _valid_overrides(row.values if row else {})
+        if expected_revision is not None and expected_revision != _revision(_effective(settings, before or {}), before):
+            raise PolicyChanged("Host settings changed. Reload current settings before saving.")
         repairing = before is None
         if not patch:
             if repairing:
