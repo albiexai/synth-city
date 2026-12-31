@@ -21,6 +21,7 @@ export function needsYouRows(
   summaries: (AgentTeamSummary | null)[],
   liveCampaigns?: ReadonlyMap<number, number>,
   filter = "", // the repository and harness that the summaries were read with
+  pageContext?: { teamId: string | null; maintainerTeam: string | null },
 ): NeedsYouRow[] {
   const rows: NeedsYouRow[] = [];
   presets.forEach((preset, index) => {
@@ -71,6 +72,35 @@ export function needsYouRows(
         team: preset.name,
         href: "/agent-bridge",
         cta: "Open live sessions",
+      });
+    }
+    for (const notice of summary.maintainer_attention ?? []) {
+      rows.push({
+        key: `${preset.id}-maintainer-${notice.kind}-${notice.key}`,
+        title: notice.kind === "urgent" ? "Urgent maintainer message unread" : "Maintainer message rate limit reached",
+        detail: notice.kind === "urgent" ? "Unread for at least 30 minutes" : "A message was refused",
+        team: preset.name,
+        href: `/teams/${preset.id}`,
+        cta: "Open the team",
+      });
+    }
+    const onLaterPage = String(preset.id) === pageContext?.maintainerTeam;
+    for (const cursor of [summary.maintainer_attention_next, onLaterPage ? "" : undefined]) {
+      if (cursor === undefined) continue;
+      const page = new URLSearchParams(filter);
+      if (pageContext?.teamId) page.set("team_id", pageContext.teamId);
+      if (cursor) {
+        page.set("maintainer_team", String(preset.id));
+        page.set("maintainer_after", cursor);
+      }
+      rows.push({
+        key: `${preset.id}-maintainer-page-${cursor}`,
+        title: cursor ? "More overdue urgent messages" : "First page of overdue urgent messages",
+        detail: "Maintainer messages",
+        team: preset.name,
+        href: `/?${page}`,
+        cta: cursor ? "Next urgent page" : "First urgent page",
+        count: 0,
       });
     }
     const overdue = summary.supervisor_observation?.attention;

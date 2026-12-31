@@ -758,6 +758,11 @@ class TeamSummaryCoverageReason(FactoryModel):
     activity_reason: TeamSummaryActivityReason | None = None
 
 
+class MaintainerAttention(FactoryModel):
+    kind: Literal["urgent", "rate_limit"]
+    key: str
+
+
 class AgentTeamSummaryResponse(FactoryModel):
     preset_id: PositiveId
     description: str | None
@@ -766,6 +771,8 @@ class AgentTeamSummaryResponse(FactoryModel):
     supervisor_source: Literal["team", "factory"] | None = None
     supervisor_observation: SupervisorObservation | None = None
     waiting_input: list[TeamWaitingInput] | None = None
+    maintainer_attention: list[MaintainerAttention] = Field(default_factory=list, exclude_if=lambda value: not value)
+    maintainer_attention_next: str | None = Field(default=None, exclude_if=lambda value: value is None)
     checked_at: Timestamp
     valid_until: Timestamp
     coverage_complete: bool

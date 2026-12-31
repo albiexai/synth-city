@@ -321,7 +321,9 @@ async def supervisor_checkin(db, actor, preset_id: int, next_check_at: datetime,
     from sqlalchemy.ext.asyncio import async_sessionmaker
     # The check-in is already committed. Isolate observation rollback/expiry from
     # the authenticated caller; do not re-observe or advance the Supervisor clock.
+    from app.services.maintainer_messages import unread_count
     async with async_sessionmaker(db.bind, expire_on_commit=False)() as observation_db:
+        result["maintainer_unread_count"] = await unread_count(observation_db, preset_id, actor.id)
         result["team_idle"] = await github_team_idle_service.projection(observation_db, preset_id, now=current)
         # Unanswered explicit requests (#752), in the same isolated session. A failure of this read
         # becomes an incomplete view; it never undoes the promise committed above.

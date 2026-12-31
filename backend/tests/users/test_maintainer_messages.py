@@ -1,7 +1,7 @@
 """Messages between the factory's maintainer and a team's Supervisor (#3229). They give nobody a right."""
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from uuid import uuid4
 
@@ -12,8 +12,9 @@ from sqlalchemy import select, text, update
 from app.config import settings
 from app.models.database import (
     AgentTeamPreset, ConversationConfirmation, ConversationLink, ConversationMessage, FactoryMaintainer,
-    MailExternalActor, MaintainerMessage,
+    MailExternalActor, MaintainerMessage, TeamDirector,
 )
+from app.models.schemas import SupervisorReportObservation
 from app.services import maintainer_messages as messages
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
@@ -26,6 +27,7 @@ from tests.users.test_supervisor_caller import client as client
 from tests.users.test_supervisor_caller import signin_config as signin_config
 from tests.users.test_supervisor_caller import supervisor as supervisor
 from tests.users.test_supervisor_writes_and_mail import teams as teams
+from tests.users.test_user_sessions import issue_session
 from tests.users.test_users_api import refusal
 from tests.users.test_users_api import user_store as user_store
 
@@ -102,6 +104,94 @@ async def test_each_side_reads_the_other_and_marks_it_as_read(client, store, cre
 
 
 SEND = {"team_id": 11, "text": "Hello", "idempotency_key": "fixture-key"}
+
+
+@pytest.mark.parametrize("credential", [PANE, BEARER], ids=["managed", "external"])
+async def test_supervisor_team_tools_and_additive_checkin(client, store, credential):
+    last_seen = datetime(2026, 12, 31, 1, 23)
+    await change(store, last_used_at=last_seen)
+    await add(store, row(id=1), row(id=2, team=12))
+    scoped = {"team_id": 11}
+    assert await unread(client, OTHER, credential, **scoped) == [WARNING + "Stored"]
+    assert refusal(await client.get(OTHER, headers=credential, params={"team_id": 12})) == NOT_ACTING
+    assert refusal(await client.post(f"{OTHER}/2/read", headers=credential, params=scoped)) == (
+        404, "maintainer_message_not_found")
+    sent = await send(client, OTHER, credential)
+    assert sent.status_code == 201
+    assert datetime.fromisoformat(sent.json()["maintainer_last_seen_at"]).replace(tzinfo=None) == last_seen
+    for count in (1, 0):
+        response = await client.post(f"{MAIL}/supervisor-checkin", headers=credential, json={
+            "preset_id": 11, "next_check_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+        })
+        assert response.status_code == 200, response.text
+        wire = response.json()
+        assert wire.pop("maintainer_unread_count") == count
+        assert SupervisorReportObservation.model_validate(wire).status == "healthy"
+        assert (await client.post(f"{OTHER}/1/read", headers=credential, params=scoped)).status_code == 204
+
+
+async def test_director_attention_tracks_unread_urgent_messages_and_refused_sends(client, store):
+    response = await client.post(OTHER, headers=PANE, json=SEND | {"urgent": True})
+    assert response.status_code == 201
+    first = response.json()["id"]
+    now = datetime.utcnow()
+    await add(store, *(row("to_maintainer", age=timedelta(minutes=31)) for _ in range(19)))
+
+    async def notices(at, team=11):
+        async with store() as db:
+            rows, cursor = await messages.director_attention(db, team, now=at)
+            assert cursor is None
+            return rows
+
+    assert await notices(now) == []
+    refused = await send(client, OTHER, PANE, key="over-limit")
+    assert refusal(refused) == (429, "maintainer_message_limit")
+    assert await notices(now + timedelta(minutes=1)) == [{"kind": "rate_limit", "key": "to_maintainer"}]
+    expected = [{"kind": "urgent", "key": str(first)}]
+    assert await notices(now + timedelta(minutes=31)) == await notices(now + timedelta(minutes=31)) == expected
+    assert await notices(now + timedelta(minutes=31), team=12) == []
+    assert (await client.post(f"{ONE}/{first}/read", headers=KEY)).status_code == 204
+    assert await notices(now + timedelta(minutes=31)) == []
+
+
+async def test_only_directors_and_admins_see_maintainer_attention(client, store):
+    await add(store, row("to_maintainer", id=3, age=timedelta(minutes=31), urgent=True))
+    director_id, _, director = await issue_session(store, "maintainer-director")
+    _, _, member = await issue_session(store, "maintainer-member")
+    _, _, admin = await issue_session(store, "maintainer-admin", role="admin")
+    await add(store, TeamDirector(preset_id=11, user_id=director_id))
+    path = f"{settings.api_v1_prefix}/agent-teams/presets/11/summary"
+    for headers in (director, admin):
+        reply = await client.get(path, headers=headers)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["maintainer_attention"] == [{"kind": "urgent", "key": "3"}]
+    for headers in (member, PANE):
+        reply = await client.get(path, headers=headers)
+        assert reply.status_code == 403 or (reply.status_code == 200 and "maintainer_attention" not in reply.json())
+
+
+async def test_director_can_page_all_overdue_messages_for_the_selected_team(client, store):
+    age = timedelta(minutes=31)
+    await add(store, *(row("to_maintainer", id=n, age=age, urgent=True) for n in range(1, 52)),
+              row("to_maintainer", id=52, team=12, age=age, urgent=True))
+    director_id, _, director = await issue_session(store, "paging-director")
+    await add(store, TeamDirector(preset_id=11, user_id=director_id))
+    path = f"{settings.api_v1_prefix}/agent-teams/presets/11/summary"
+
+    async def page(path, **params):
+        reply = await client.get(path, headers=director, params=params)
+        assert reply.status_code == 200, reply.text
+        data = reply.json()
+        assert all(notice.keys() == {"kind", "key"} for notice in data.get("maintainer_attention", []))
+        return [notice["key"] for notice in data.get("maintainer_attention", [])], data.get("maintainer_attention_next")
+
+    first, cursor = await page(path)
+    assert first == [str(n) for n in range(1, 51)] and cursor == "50"
+    assert (await client.post(f"{ONE}/50/read", headers=KEY)).status_code == 204
+    assert await page(path, maintainer_after=cursor) == (["51"], None)
+    assert await page(path.replace("/11/", "/12/"), maintainer_after=cursor) == ([], None)
+    assert (await client.post(f"{ONE}/51/read", headers=KEY)).status_code == 204
+    assert await page(path, maintainer_after=cursor) == ([], None)
 
 
 @pytest.mark.parametrize("method, path, headers, body, expected", [

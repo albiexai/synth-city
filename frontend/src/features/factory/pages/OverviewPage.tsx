@@ -74,6 +74,8 @@ export function OverviewPage() {
     if (value) needsQuery.set(key, value);
   }
   const needsFilter = needsQuery.toString();
+  const maintainerAfter = params.get("maintainer_after");
+  const maintainerTeam = maintainerAfter ? params.get("maintainer_team") : null;
   // Which teams the filter keeps, without a new wire field: a harness filter needs a slot of that harness, a
   // repository filter needs the team that owns it (the shared repository list). A list that cannot prove the
   // owner (not loaded, or longer than one page) keeps every team rather than guess.
@@ -94,10 +96,14 @@ export function OverviewPage() {
   // Keep inactive team details on first load and Refresh. Pausing intake alone leaves recurring reads on.
   // A scoped read waits for the names, so a scope value that no repository has is never sent.
   const { states: needsReads, refresh: refreshSummaries } = useObservations<AgentTeamSummary>(
-    needsFilter && !ready ? [] : matching.map((preset) => ({
-      endpoint: `agent-teams/presets/${preset.id}/summary${needsFilter ? `?${needsFilter}` : ""}`,
-      poll: preset.autonomy_enabled,
-    })),
+    needsFilter && !ready ? [] : matching.map((preset) => {
+      const selected = new URLSearchParams(needsFilter);
+      if (maintainerAfter && String(preset.id) === maintainerTeam) selected.set("maintainer_after", maintainerAfter);
+      return {
+        endpoint: `agent-teams/presets/${preset.id}/summary${selected.size ? `?${selected}` : ""}`,
+        poll: preset.autonomy_enabled,
+      };
+    }),
   );
   const summaries = needsReads.map((item) => item.data);
   // Read campaign health only after the Overview loads. The first campaign for each team is the newest.
@@ -128,7 +134,7 @@ export function OverviewPage() {
   liveTeams.forEach(({ preset, campaignId }, index) => {
     health[preset.id] = { campaignId, state: healthStates[index] };
   });
-  const rows = needsYouRows(matching, summaries, liveByTeam, needsFilter);
+  const rows = needsYouRows(matching, summaries, liveByTeam, needsFilter, { teamId, maintainerTeam });
   const selectedTeam = teamId ? Number(teamId) : owningTeam;
   const campaignId = selectedTeam === undefined ? undefined : liveByTeam.get(selectedTeam);
   const tileQuery = new URLSearchParams(query);

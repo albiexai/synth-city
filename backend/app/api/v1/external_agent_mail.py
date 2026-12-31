@@ -30,7 +30,7 @@ from app.models.schemas import (
     MailMessageResponse,
     TeamListResponse,
     SupervisorCheckinRequest,
-    SupervisorReportObservation,
+    SupervisorCheckinObservation,
 )
 from app.services.agent_mail_service import ActorCredential, ActorSendScopeError
 from app.services.external_agent_mail_service import (
@@ -281,7 +281,7 @@ async def _checkin_credential(
     return digest(token)
 
 
-@router.post("/supervisor-checkin", response_model=SupervisorReportObservation)
+@router.post("/supervisor-checkin", response_model=SupervisorCheckinObservation)
 async def checkin_supervisor(
     http_request: Request,
     request: SupervisorCheckinRequest,

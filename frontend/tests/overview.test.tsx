@@ -71,6 +71,40 @@ async function open(path = '/') {
 }
 
 describe('Needs you', () => { // invariant
+  it('shows one Director row for each maintainer message alert', async () => {
+    serve({
+      presets: [preset(1, 'Team A', true)],
+      summaries: { 1: summary({ maintainer_attention: [
+        { kind: 'urgent', key: '17' }, { kind: 'rate_limit', key: 'to_maintainer' },
+      ] }) },
+      overview: overviewWith({}),
+    })
+    await open()
+    expect(screen.getAllByText('Urgent maintainer message unread')).toHaveLength(1)
+    expect(screen.getAllByText('Maintainer message rate limit reached')).toHaveLength(1)
+  })
+
+  it('lets Directors reach the next overdue page and return to the first', async () => {
+    const first = summary({
+      maintainer_attention: [{ kind: 'urgent', key: '50' }], maintainer_attention_next: '50',
+    })
+    const next = summary({ maintainer_attention: [{ kind: 'urgent', key: '51' }] })
+    const { requests } = fixtureFetch((path, query) => {
+      if (path === 'agent-teams/presets') return jsonResponse({ presets: [preset(1, 'Team A', true)] })
+      if (path === 'agent-teams/presets/1/summary') return jsonResponse(query.has('maintainer_after') ? next : first)
+      return jsonResponse({ ...overviewWith({}), campaigns: [], repositories: [], has_more: false })
+    })
+    await open()
+    fireEvent.click(await screen.findByRole('link', { name: /Next urgent page/ }))
+    await waitFor(() => {
+      expect(requests.some(({ path, query }) =>
+        path === 'agent-teams/presets/1/summary' && query.get('maintainer_after') === '50')).toBe(true)
+      expect(screen.queryByRole('link', { name: /Next urgent page/ })).not.toBeInTheDocument()
+    })
+    fireEvent.click(await screen.findByRole('link', { name: /First urgent page/ }))
+    expect(await screen.findByRole('link', { name: /Next urgent page/ })).toBeInTheDocument()
+  })
+
   it('lists each Director action that a summary reports, with a link to its item', async () => {
     serve({
       presets: [preset(1, 'Release crew', true)],
