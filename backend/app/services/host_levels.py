@@ -22,9 +22,10 @@ from app.database import AsyncSessionLocal
 from app.models.database import HostHold, HostLevel, HostReading
 from app.services import host_settings
 from app.services.host_growth import GrowthHistory, GrowthLimits
+from app.services.host_memory import MEMORY_KEY, MEMORY_KEYS, SWAP_KEY, MemoryCondition, MemoryHold, MemoryReading, read_memory
 from app.services.host_monitoring_storage import prepare_host_monitoring_start, prune_host_readings
 from app.services.conversation.tasks import stop_if_cancelled
-from app.services.host_reader import STALE_SECONDS
+from app.services.host_reader import INTERVAL_SECONDS, STALE_SECONDS
 from app.services.host_reader_process import DiskReading, Space
 from app.services.instance_identity import read_factory_instance_id
 from app.services.operations_health_service import HostStart, operations_health_service
@@ -68,7 +69,7 @@ def _may_hold(policy, disk: str, reason: str) -> bool:
 
 class Holds(NamedTuple):
     restoring: bool  # the kept holds are not restored yet: that is not "no hold"
-    held: frozenset[tuple[str, str]]  # the disks and conditions whose holds count now
+    held: frozenset[tuple[str, str]]  # the sources and conditions whose holds count now
 
 
 @dataclass
@@ -96,13 +97,16 @@ class Level:
 
 
 class HostLevels:
-    def __init__(self, sessions, record: Callable[[list[HostStart]], Awaitable[None]] | None = None) -> None:
+    def __init__(self, sessions, record: Callable[[list[HostStart]], Awaitable[None]] | None = None,
+                 memory_reader: Callable[[], MemoryReading] | None = None) -> None:
         self._sessions = sessions
         self._record = record or operations_health_service.record_host_levels
         self._levels: dict[tuple[str, str], Level] = {}  # (disk, condition)
         self._growth = GrowthHistory()
-        # The time, readings and levels of each round that is not yet stored, and the levels not yet told.
-        self._rounds: deque[tuple[float, list[dict], dict]] = deque()
+        self._memory = MemoryCondition()
+        self._memory_reader = memory_reader
+        # The time, readings, levels and immediate memory hold of each round not yet stored.
+        self._rounds: deque[tuple[float, list[dict], dict, MemoryHold | None]] = deque()
         self._untold: deque[dict] = deque()
         self._round: float | None = None
         self._restoring = self._given_up = False  # `running` restores; `restoring` lasts until then
@@ -116,23 +120,26 @@ class HostLevels:
     def holds(self) -> Holds:
         """What holds new work. It asks no database. While `restoring`, more holds can still come."""
         policy = host_settings.current()
-        return Holds(self._restoring, frozenset(
-            key for key, level in self._levels.items() if level.level == "critical" and level.read_at
-            and _may_hold(policy, *key)))
+        held = {key for key, level in self._levels.items() if key not in MEMORY_KEYS
+                and level.level == "critical" and level.read_at and _may_hold(policy, *key)}
+        if self._memory.hold and policy.hold_memory:
+            held.add(MEMORY_KEY)
+        return Holds(self._restoring, frozenset(held))
 
     def observe(self, readings: tuple[DiskReading, ...]) -> None:
         """Take one round of the reader, empty when it failed. An unknown reading starts no level and ends none."""
         now, clock = _now(), monotonic()
         if self._restoring:
-            self._early.append((readings, now, clock))
+            self._early.append((self._apply, readings, now, clock))
         if readings:
             self._first.set()
         self._apply(readings, now, clock)
 
     def _apply(self, readings: tuple[DiskReading, ...], now: datetime, clock: float) -> None:
         if not readings or (self._round is not None and clock - self._round > STALE_SECONDS):
-            for level in self._levels.values():
-                level.better_since = None
+            for key, level in self._levels.items():
+                if key not in MEMORY_KEYS:
+                    level.better_since = None
             self._growth.clear()
         self._round = clock
         if not readings:
@@ -151,7 +158,7 @@ class HostLevels:
                    for row in readings if row.space}
         unknown = frozenset((folder.role, folder.path)
                             for row in readings if not row.space for folder in row.disk.folders)
-        keys = set(self._levels) | {(disk, reason) for disk, levels in found.items() for reason in levels}
+        keys = (self._levels.keys() - MEMORY_KEYS) | {(disk, reason) for disk, levels in found.items() for reason in levels}
         for key in keys:
             disk, reason = key
             seen, here = found.get(disk, {}).get(reason), folders.get(disk)
@@ -171,17 +178,66 @@ class HostLevels:
             level = self._levels.get(key)
             if level is not None and seen == level.level and not hidden:
                 level.folders, level.unknown = here, unknown
+        rows = [self._reading(row, now) for row in readings]
+        for row in readings:
+            if any(str(folder.path) == "/dev/shm" for folder in row.disk.folders):
+                rows.append(dict(source_key="shm", kind="shm", observed_at=now,
+                                 values=row.space and dict(total_bytes=row.space.total_bytes, free_bytes=row.space.free_bytes)))
+                break
+        self._enqueue_round(rows, clock)
+
+    def observe_memory(self, reading: MemoryReading) -> None:
+        now, clock = _now(), monotonic()
+        if self._restoring:
+            self._early.append((self._apply_memory, reading, now, clock))
+        self._apply_memory(reading, now, clock)
+
+    def _apply_memory(self, reading: MemoryReading, now: datetime, clock: float) -> None:
+        policy = host_settings.current()
+        low, gap, limit_changed = self._memory.observe(
+            reading.free_bytes, policy.memory_min_mb, now, clock, BETTER_SECONDS)
+        if (gap or limit_changed) and MEMORY_KEY in self._levels:
+            self._levels[MEMORY_KEY].better_since = None
+        if gap and SWAP_KEY in self._levels:
+            self._levels[SWAP_KEY].better_since = None
+        if low is not None:
+            before = self._levels.get(MEMORY_KEY)
+            remains = before is not None and before.level == "critical"
+            self._change(MEMORY_KEY, "critical" if low and (remains or self._memory.critical(clock)) else None, now, clock)
+        elif MEMORY_KEY in self._levels:
+            self._levels[MEMORY_KEY].better_since = None
+        swap_total, swap_free = reading.swap_total_bytes, reading.swap_free_bytes
+        if swap_total == 0 or (swap_total is not None and swap_free is not None):
+            warning = swap_total > 0 and (swap_total - swap_free) * 100 > policy.swap_warning_percent * swap_total
+            self._change(SWAP_KEY, "warning" if warning else None, now, clock)
+        elif SWAP_KEY in self._levels:
+            self._levels[SWAP_KEY].better_since = None
+        rows = [dict(source_key="memory", kind="memory", observed_at=now,
+                     values=None if reading.free_bytes is None else dict(total_bytes=reading.total_bytes, free_bytes=reading.free_bytes))]
+        if swap_total:  # no swap row on a machine without swap
+            rows.append(dict(source_key="swap", kind="swap", observed_at=now,
+                             values=None if swap_free is None else dict(total_bytes=swap_total, free_bytes=swap_free)))
+        rows.extend(dict(source_key=f"pressure:{name}", kind="pressure", observed_at=now, values=values)
+                    for name, values in reading.pressure.items())
+        self._enqueue_round(rows, clock)
+
+    async def _sample_memory(self) -> None:
+        while True:
+            self.observe_memory(self._memory_reader())
+            await asyncio.sleep(INTERVAL_SECONDS)
+
+    def _enqueue_round(self, rows: list[dict], clock: float) -> None:
         levels = self.levels()
         self._untold.append(levels)
-        self._rounds.append((clock, [self._reading(row, now) for row in readings], levels))
+        self._rounds.append((clock, rows, levels, self._memory.hold))
         self._wake(clock)
 
     def _wake(self, clock: float) -> None:
         """Age the queue and wake the writer, also after a failed round: what waits is tried again."""
         while self._rounds and clock - self._rounds[0][0] > QUEUE_SECONDS:  # the oldest readings go first
-            _, _, levels = self._rounds.popleft()
+            _, _, levels, memory_hold = self._rounds.popleft()
             if not self._rounds:  # the newest levels and holds stay, without their old readings
-                self._rounds.append((clock, [], levels))
+                self._rounds.append((clock, [], levels, memory_hold))
         self._new.set()
 
     def _change(self, key: tuple[str, str], found: str | None, now: datetime, clock: float) -> None:
@@ -190,8 +246,9 @@ class HostLevels:
             if found:
                 self._levels[key] = Level(found, now, uuid4(), now)
             return
-        # A critical level of an old start holds nothing yet: the first known reading decides it alone.
-        old = level.level == "critical" and level.read_at is None
+        # An old disk hold needs a new known reading. An established memory level instead keeps
+        # its start ID and recovers after five better minutes, separately from the immediate hold.
+        old = key != MEMORY_KEY and level.level == "critical" and level.read_at is None
         level.read_at = now
         if _RANK[found] >= _RANK[level.level]:
             if found != level.level:
@@ -234,8 +291,10 @@ class HostLevels:
                        HostReading.observed_at >= start - timedelta(hours=24))
                 .order_by(HostReading.id))).all()  # stored order detects a backwards wall-clock change
         async with self._sessions() as db:  # one short write: nothing else runs while it holds the lock
-            holds = {(hold.disk_key, hold.reason): hold.last_read_at
-                     for hold in await prepare_host_monitoring_start(db, now=start)}
+            retained = await prepare_host_monitoring_start(db, now=start)
+            holds = {(hold.disk_key, hold.reason): hold.last_read_at for hold in retained}
+            memory_hold = next((MemoryHold(hold.started_at, hold.last_read_at) for hold in retained
+                                if (hold.disk_key, hold.reason) == MEMORY_KEY), None)
             if self._given_up:
                 return
             await db.commit()
@@ -246,11 +305,13 @@ class HostLevels:
             row.level, row.started_at, row.start_id, holds.get((row.source_key, row.reason))) for row in rows}
         self._growth = GrowthHistory()
         self._growth.restore(samples, start)
+        self._memory = MemoryCondition()
+        self._memory.hold = memory_hold
         self._round = None
         self._rounds.clear()
         self._untold.clear()
-        for early in self._early:
-            self._apply(*early)
+        for apply, *early in self._early:
+            apply(*early)
         self._end_restoring()
 
     def _give_up(self, restore: asyncio.Task) -> None:
@@ -297,7 +358,7 @@ class HostLevels:
                                     for level in levels.values()])
                 stop_if_cancelled()
 
-    async def _save(self, readings: list[dict], levels: dict) -> None:
+    async def _save(self, readings: list[dict], levels: dict, memory_hold: MemoryHold | None) -> None:
         async with self._sessions() as db:
             factory_id = await read_factory_instance_id(db)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
@@ -307,9 +368,12 @@ class HostLevels:
             for (disk, reason), level in levels.items():
                 db.add(HostLevel(factory_id=factory_id, source_key=disk, reason=reason, level=level.level,
                                  started_at=level.started_at, start_id=level.start_id))
-                if level.level == "critical" and level.read_at and _may_hold(policy, disk, reason):
+                if (disk, reason) not in MEMORY_KEYS and level.level == "critical" and level.read_at and _may_hold(policy, disk, reason):
                     db.add(HostHold(factory_id=factory_id, disk_key=disk, reason=reason,
                                     started_at=level.started_at, last_read_at=level.read_at))
+            if memory_hold and policy.hold_memory:
+                db.add(HostHold(factory_id=factory_id, disk_key=MEMORY_KEY[0], reason=MEMORY_KEY[1],
+                                started_at=memory_hold.started_at, last_read_at=memory_hold.read_at))
             db.add_all(HostReading(factory_id=factory_id, **reading) for reading in readings)
             await prune_host_readings(db, factory_id, now=_now())
             await db.commit()
@@ -330,15 +394,19 @@ class HostLevels:
         self._first, self._new, self._settled, ended = (asyncio.Event() for _ in range(4))
         self._restoring, self._given_up, self._stopping, self._early = True, False, False, []
         self._growth.clear()
+        self._memory = MemoryCondition()
         reader.on_readings = self.observe
         restore = asyncio.create_task(self._restore_at_start(_now()))
         limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._give_up, restore)
         writer = asyncio.create_task(self._write(ended), name="host-levels")
+        memory = asyncio.create_task(self._sample_memory(), name="host-memory") if self._memory_reader else None
         loop, stop = asyncio.get_running_loop(), None
 
         def begin_stop() -> tuple[float, asyncio.Task]:
             """One deadline for all that follows. The last attempt starts beside the end of the reader."""
             reader.on_readings = None
+            if memory:
+                memory.cancel()
             self._stopping = True
             return loop.time() + STOP_SECONDS, asyncio.create_task(self._store_last(ended, writer))
 
@@ -381,4 +449,4 @@ class HostLevels:
         self._end_restoring(problem)
 
 
-host_levels = HostLevels(AsyncSessionLocal)
+host_levels = HostLevels(AsyncSessionLocal, memory_reader=read_memory)
