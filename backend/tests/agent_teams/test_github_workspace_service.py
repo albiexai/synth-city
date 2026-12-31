@@ -34,7 +34,7 @@ from app.services.github_workspace_service import (
     GithubWorkspaceService,
     WorktreeConfigSnapshot,
 )
-from tests.test_host_time_away import asleep, start_without_database
+from tests.test_host_time_away import asleep, start_without_database, stores_fail
 
 
 @asynccontextmanager
@@ -1588,6 +1588,11 @@ async def test_a_lease_does_not_grow_old_during_a_gap(
     await start_without_database(monkeypatch)
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
     await asleep(db.bind, monkeypatch, record=record)
+    if not record:
+        with monkeypatch.context() as patch:
+            stores_fail(patch)
+            assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == 0
+    # This pass stores the gap first when it must. So the first pass that can release does it.
     assert await GithubWorkspaceService(runner=FakeGitRunner()).reclaim_stale(db, scope) == released
 
 

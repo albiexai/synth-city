@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -70,6 +71,7 @@ async def _timer_clock(db):
     await install_factory_instance(await db.connection())
     await db.commit()
     host = Host()
+    host.now = host.now._replace(wall=datetime.utcnow())  # the services compare with the real time
     controller = await run(async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False), host)
     return host, controller
 
@@ -8745,6 +8747,14 @@ async def test_a_queued_handoff_outlives_a_gap(db, monkeypatch, record):
     await asleep(db.bind, monkeypatch, record=record)
     await db.refresh(queued)
     assert await github_dispatch_service.slot_is_busy(db, target.id)
+    if not record:  # the same request again: past its plain end, and the gap can still move that end
+        with pytest.raises(HTTPException) as refused:
+            await github_dispatch_service.initiate_handoff(
+                db, queued, scope, initiating_slot_id=owner.id, target_slot_id=target.id)
+        assert (refused.value.status_code, refused.value.detail) == (503, "database_busy")
+        await db.rollback()
+        await db.refresh(queued)
+        assert queued.handoff_state == "queued" and queued.handoff_expires_at < datetime.utcnow()
     await dispatch_ready(db, scope, [owner, target])
     assert (queued.handoff_state, queued.handoff_target_slot_id) == ("pending", target.id)
 

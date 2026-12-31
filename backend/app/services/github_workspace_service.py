@@ -1349,10 +1349,10 @@ class GithubWorkspaceService:
             await db.commit()
 
     async def reclaim_stale(self, db: AsyncSession, scope: TeamGithubScope) -> int:
-        if end_times.unknown():
-            return 0
         limit = timedelta(seconds=settings.github_stale_lease_backstop_seconds)
-        now = end_times.clock(datetime.utcnow())  # before the stored gaps are read
+        now = datetime.utcnow()  # first, so each gap before this moment is stored when the gaps are read
+        if not await end_times.all_stored():
+            return 0
         leased = (
             await db.execute(
                 select(GithubWorkspace, GithubWorkItem)

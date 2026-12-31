@@ -53,7 +53,6 @@ from app.models.schemas import (
     MailThreadResponse,
 )
 from app.services import decision_wait_service as decision_waits
-from app.services import end_times
 from app.services.agent_bridge.discovery import discover_agent_sessions
 from app.services.user_sessions import live_session_method
 from app.utils import peer_process
@@ -2421,7 +2420,7 @@ class AgentMailService:
                     ),
                     or_(
                         GithubAttemptScopeRevision.expires_at.is_(None),
-                        GithubAttemptScopeRevision.expires_at > end_times.clock(now),
+                        GithubAttemptScopeRevision.expires_at > now,
                     ),
                     GithubApprovalRequest.status == "approved",
                     GithubApprovalRequest.request_kind == "continuation",

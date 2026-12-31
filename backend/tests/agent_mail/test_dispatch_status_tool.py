@@ -2155,11 +2155,13 @@ async def test_pr_status_payload_authorities_cannot_be_mixed(
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("record", [True, False], ids=["stored gap", "gap not noticed yet"])
-@pytest.mark.parametrize(("decided", "left", "status"), [
+@pytest.mark.parametrize("record", [True, False, None], ids=["stored gap", "gap not noticed yet", "store failed"])
+@pytest.mark.parametrize(("decided", "end", "status"), [
     ("before", 1800, 200), ("before", -1, 409), ("after", 1800, 200), ("after", -1, 409),
-], ids=["approved", "approved, ended before", "proposed", "proposed, ended before"])
-async def test_a_continuation_outlives_a_gap(client, db, monkeypatch, record, decided, left, status):
+    ("before", "clock set back", 409), ("before", "made after the wake", 409),
+], ids=["approved", "approved, ended before", "proposed", "proposed, ended before", "ended before, clock set back",
+        "made after the wake, ended"])
+async def test_a_continuation_outlives_a_gap(client, db, monkeypatch, record, decided, end, status):
     """The decision before or after a gap of 13 hours, the acknowledgement by Mail after it (#3450)."""
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
     _stub_continuation_github(monkeypatch)
@@ -2168,33 +2170,57 @@ async def test_a_continuation_outlives_a_gap(client, db, monkeypatch, record, de
         headers={"X-Synth-City-Session-Token": tokens[1]}, json=_continuation_request_body(item))).json()
 
     async def decide():
-        return (await client.post(
+        return await client.post(
             "/api/v1/agent-mail/continuation-decisions", headers={"X-Synth-City-Session-Token": tokens[0]},
             json={"approval_request_id": proposed["approval"]["id"], "work_item_id": item.id,
-                  "dispatch_nonce": item.dispatch_nonce, "decision": "approved", "reason": "Reviewed"})).status_code
+                  "dispatch_nonce": item.dispatch_nonce, "decision": "approved", "reason": "Reviewed"})
+
+    async def acknowledge():
+        return await client.post(
+            f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/{revision.revision}/ack",
+            headers={"X-Synth-City-Session-Token": tokens[1]},
+            json={"dispatch_nonce": item.dispatch_nonce, "lease_token": "lease-secret"})
+
+    async def answer(act):
+        """Before the store the act is refused for the moment and changes nothing. After it comes the final answer."""
+        if not record:
+            before = revision.status, revision.expires_at, revision.acknowledged_at
+            refused = await act()
+            assert (refused.status_code, refused.json()["detail"]) == (503, "database_busy")
+            assert int(refused.headers["Retry-After"])
+            await db.refresh(revision)
+            assert (revision.status, revision.expires_at, revision.acknowledged_at) == before
+            await controller.check()
+            await db.refresh(revision)  # each real request reads it in its own session
+        answered = await act()
+        await db.refresh(revision)
+        return answered.status_code
 
     if decided == "before":
-        assert await decide() == 200
+        assert (await decide()).status_code == 200
     revision = await db.get(GithubAttemptScopeRevision, proposed["revision"]["id"])
-    revision.expires_at = datetime.utcnow() - timedelta(hours=13) + timedelta(seconds=left)
+    awake = 2 if end == "made after the wake" else 0
+    slept, set_back = datetime.utcnow() - timedelta(hours=13), timedelta()
+    if end == "clock set back":
+        set_back = timedelta(minutes=10)
+        slept += set_back
+        revision.expires_at = slept - timedelta(minutes=5)
+    elif end == "made after the wake":
+        revision.expires_at = datetime.utcnow() - timedelta(minutes=5)
+    else:
+        revision.expires_at = slept + timedelta(seconds=end)
     await db.commit()
-    await asleep(db.bind, monkeypatch, record=record)
+    controller, _host = await asleep(db.bind, monkeypatch, record=record, set_back=set_back, awake=awake)
     await db.refresh(revision)
     if decided == "after":
-        assert await decide() == status
-        await db.refresh(revision)
+        assert await answer(decide) == status
         if status == 409:
             assert revision.status == "proposed"
             return
+        record = True
 
+    pending = await agent_mail_service._has_pending_continuation_ack(db, members[1].id, datetime.utcnow())
     step = _continuation_step(item, None, revision, datetime.utcnow())
-    assert step is (StoppedAttemptStep.ACKNOWLEDGE if status == 200 else None)
-    assert await agent_mail_service._has_pending_continuation_ack(
-        db, members[1].id, datetime.utcnow()) is (status == 200)
-    acknowledged = await client.post(
-        f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions/{revision.revision}/ack",
-        headers={"X-Synth-City-Session-Token": tokens[1]},
-        json={"dispatch_nonce": item.dispatch_nonce, "lease_token": "lease-secret"})
-    assert acknowledged.status_code == status, acknowledged.text
-    await db.refresh(revision)
+    assert pending is (step is StoppedAttemptStep.ACKNOWLEDGE) is (status == 200 and bool(record))
+    assert await answer(acknowledge) == status
     assert revision.status == ("active" if status == 200 else "approved")

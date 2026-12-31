@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import datetime
 from enum import Enum
 
-from app.services import end_times
 from app.services.github_coordination_service import external_hold_code
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt, configured_recovery_only_attempt
@@ -51,7 +50,7 @@ def _continuation_step(item, pending, revision, now: datetime) -> StoppedAttempt
     if (not _bound_revision(item, revision) or revision.origin_kind != "continuation"
             or revision.originating_escalation_reason != item.escalation_reason
             or revision.owner_slot_id != item.owner_slot_id
-            or (revision.expires_at is not None and revision.expires_at <= end_times.clock(now))):
+            or (revision.expires_at is not None and revision.expires_at <= now)):
         return None
     stage = revision.recovery_checkpoint_stage
     if (stage in {None, "decision_open"} and revision.status == "proposed"

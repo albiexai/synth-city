@@ -190,7 +190,7 @@ def _live_queued_handoffs(now: datetime):
         .join(TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id)
         .where(
             GithubWorkItem.handoff_state == "queued",
-            GithubWorkItem.handoff_expires_at > end_times.clock(now),
+            GithubWorkItem.handoff_expires_at > end_times.open_after(now),
             GithubWorkItem.owner_slot_id.is_not(None),
             GithubWorkItem.retry_requested_at.is_(None),
             occupied_work_condition(),
@@ -589,8 +589,7 @@ class GithubDispatchService:
         if revision.status == "active" and item.active_scope_revision == revision.revision and item.ack_received_at:
             return False
         if (revision.status != "approved" or not revision.delivery_message_id or not revision.delivered_at
-                or not request.decision_message_id or revision.expires_at is not None
-                and revision.expires_at <= end_times.clock(datetime.utcnow())
+                or not request.decision_message_id or end_times.ended(revision.expires_at)
                 or item.active_scope_revision != revision.previous_scope_revision):
             raise ValueError("continuation_not_approved")
         delivery = await db.get(MailMessage, revision.delivery_message_id)
@@ -616,7 +615,7 @@ class GithubDispatchService:
             raise ValueError("amendment_head_changed")
         await github_approval_service.claim_healthy_scope_context(db, context)
         await github_approval_service.validate_amendment_budget(db, item, scope, revision)
-        if revision.expires_at is not None and revision.expires_at <= end_times.clock(datetime.utcnow()):
+        if end_times.ended(revision.expires_at):
             await db.rollback()
             raise ValueError("continuation_request_expired")
         if previous is not None:
@@ -681,7 +680,7 @@ class GithubDispatchService:
         final_context = dict(context)
         final_context.update({key: value for key, value in values.items() if key in context})
         await github_approval_service.claim_healthy_scope_context(db, final_context)
-        if revision.expires_at is not None and revision.expires_at <= end_times.clock(datetime.utcnow()):
+        if end_times.ended(revision.expires_at):
             await db.rollback()
             raise ValueError("continuation_request_expired")
         await db.commit()
@@ -792,8 +791,7 @@ class GithubDispatchService:
         now = datetime.utcnow()
         if (
             revision.status == "expired"
-            or revision.expires_at is not None
-            and revision.expires_at <= end_times.clock(now)
+            or end_times.ended(revision.expires_at, now)
         ):
             raise ValueError("continuation_request_expired")
         if revision.status != "approved":
@@ -3066,7 +3064,7 @@ class GithubDispatchService:
     async def _advance_queued_handoffs(
         self, db: AsyncSession, scope: TeamGithubScope, *, require_autonomy: bool,
     ) -> None:
-        if end_times.unknown():
+        if not await end_times.all_stored():
             return
         item_ids = (await db.scalars(
             select(GithubWorkItem.id)
@@ -3088,9 +3086,11 @@ class GithubDispatchService:
                 await db.commit()
                 continue
             now = datetime.utcnow()
-            open_after = end_times.clock(now)
+            if end_times.gap_waits():  # it began after the check above
+                await db.commit()
+                return
             target_id = item.handoff_target_slot_id
-            if item.handoff_expires_at is None or item.handoff_expires_at <= open_after or target_id is None:
+            if item.handoff_expires_at is None or item.handoff_expires_at <= now or target_id is None:
                 item.handoff_state = None
                 item.handoff_target_slot_id = None
                 item.handoff_expires_at = None
@@ -3116,7 +3116,7 @@ class GithubDispatchService:
                     GithubWorkItem.scope_id == scope.id,
                     GithubWorkItem.handoff_state == "queued",
                     GithubWorkItem.handoff_target_slot_id == target_id,
-                    GithubWorkItem.handoff_expires_at > open_after,
+                    GithubWorkItem.handoff_expires_at > now,
                     GithubWorkItem.escalation_reason.is_distinct_from("review_rounds_exhausted"),
                     _eligible_handoff_target(target_id, preset_id),
                 )
@@ -3224,7 +3224,7 @@ class GithubDispatchService:
         busy = await self.slot_is_busy(db, target_slot_id, exclude_item_id=item.id)
         now = datetime.utcnow()
         if (busy and item.handoff_state == "queued" and item.handoff_target_slot_id == target_slot_id
-                and item.handoff_expires_at is not None and item.handoff_expires_at > end_times.clock(now)):
+                and item.handoff_expires_at is not None and not end_times.ended(item.handoff_expires_at, now)):
             await db.commit()
             return
         item_id = item.id

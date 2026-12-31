@@ -128,6 +128,7 @@ class TimeAway:
         self._marked = False  # the stored note has the mark "unknown"
         self._earlier = 0.0  # The counter of elapsed seconds is this plus the seconds since the boot.
         self._unstored: list[Gap] = []
+        self._lock = asyncio.Lock()
         self._timer_until = 0.0
         self._team_timer_until: dict[int, float] = {}
         self._waiting_teams: set[int] = set()
@@ -174,21 +175,19 @@ class TimeAway:
         return set(await db.scalars(select(HostGapTeam.preset_id).join(HostGap, HostGap.id == HostGapTeam.gap_id)
                       .where(HostGap.factory_id == factory_id, HostGapTeam.started_at.is_(None)).distinct()))
 
-    def start_unknown(self) -> bool:
-        """No check has compared the clocks with the stored note yet, for example without the database."""
-        return self._first is not None and self._clocks().boot_id is not None
-
-    def end_time_clock(self, now: datetime) -> datetime:
-        """``now`` without each gap that is not stored yet, with the rule of ``_add_to_end_times``."""
+    def gap_waits(self) -> bool:
+        """A gap is seen or possible and not stored yet. Never without a boot ID, because then none can be stored."""
         clocks, last = self._clocks(), self._last
         if last is None or (last.boot_id or clocks.boot_id) is None:
-            return now
-        away = clocks.boot - last.boot
-        lost = sum(gap.seconds for gap in self._unstored if gap.start_known) + (away if away >= RECORD_SECONDS else 0)
-        return now - timedelta(seconds=lost - DOUBT_SECONDS) if lost else now
+            return False
+        return self._first is not None or bool(self._unstored) or clocks.boot - last.boot >= RECORD_SECONDS
 
     async def check(self) -> None:
         """Note the clocks and store each gap once. A failure is logged, and the next check stores what is missing."""
+        async with self._lock:  # a pass can ask for a check while the reader makes one
+            await self._check()
+
+    async def _check(self) -> None:
         now = self._clocks()
         if self._last is None:
             self._first = now
@@ -411,7 +410,8 @@ class TimeAway:
         finally:
             ended.set()
             await asyncio.wait([task])  # not cancelled, so a write in progress ends
-            end_times.reader = None
+            async with self._lock:  # a check that a pass asked for ends too
+                end_times.reader = None
 
 
 time_away = TimeAway(AsyncSessionLocal)

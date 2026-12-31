@@ -1,30 +1,50 @@
 """The one rule for every end time that waits for the factory (#3450).
 
-The time in which the factory was away does not count. ``host_time_away`` adds a gap to the stored end times in the
-transaction that stores the gap. Compare such an end time with ``clock(now)``, which knows a gap before it is stored.
-In doubt an end time gets no extra time.
+The time in which the factory was away does not count. ``host_time_away`` adds a gap to the open end times in the
+transaction that stores the gap. Until then nothing is credited, and nothing past its end time is decided: a request
+is refused for the moment, and a pass waits. In doubt an end time gets no extra time.
 
 Not for the end of a credential or of a sign-in: these do not wait for this computer.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.models.database import FactoryInstance, HostGap
 
+STORE_SECONDS = 5
 reader = None  # the ``TimeAway`` of the running controller
 
 
-def clock(now: datetime) -> datetime:
-    """``now`` without a gap that is found and not stored yet. Take it before you read the end time."""
-    return now if reader is None else reader.end_time_clock(now)
+def gap_waits() -> bool:
+    """A gap is not stored yet, or the controller has not learned yet how long it was away."""
+    return reader is not None and reader.gap_waits()
 
 
-def unknown() -> bool:
-    """The controller has not learned yet how long it was away. Then nothing may end by itself."""
-    return reader is not None and reader.start_unknown()
+def ended(end: datetime | None, now: datetime | None = None) -> bool:
+    """For a request about something with an end time. Refused for the moment when a gap can still move that end."""
+    if end is None or end > (now or datetime.utcnow()):
+        return False
+    if gap_waits():
+        raise HTTPException(503, "database_busy", headers={"Retry-After": "1"})
+    return True
+
+
+def open_after(now: datetime) -> datetime:
+    """For a query that reserves something: while a gap waits, nothing has ended."""
+    return datetime.min if gap_waits() else now
+
+
+async def all_stored() -> bool:
+    """For a pass, before it ends anything: try to store a gap that waits. The pass can hold a row that the store
+    needs, so it does not wait without a limit. The store goes on when the pass stops waiting."""
+    if gap_waits():
+        await asyncio.wait({asyncio.ensure_future(reader.check())}, timeout=STORE_SECONDS)
+    return not gap_waits()
 
 
 async def stored_gaps(db, since: datetime) -> list[tuple[datetime, datetime]]:

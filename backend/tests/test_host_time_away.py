@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import event, select, text, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -144,20 +145,32 @@ async def run(session, host):
     return controller
 
 
-async def asleep(engine, monkeypatch, *, hours=13, record=True):
+def stores_fail(patch):
+    patch.setattr(TimeAway, "_follow_teams", lambda *_: (_ for _ in ()).throw(RuntimeError("stopped")))
+
+
+async def asleep(engine, monkeypatch, *, hours=13, record=True, set_back=timedelta(), awake=0):
     """The factory slept and wakes now. The services read the real clock, so the start of the test is in the past.
 
-    The controller is the one that the services ask. It has the gap in the database only with ``record``."""
+    The controller is the one that the services ask. ``record`` is None when its store failed, and False when it has
+    not noticed the gap. The wall clock can be ``set_back`` at the wake,
+    and the factory can be ``awake`` for some hours since."""
     session = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
     async with session.begin() as db:
         if await db.get(FactoryInstance, 1) is None:
             db.add(FactoryInstance(id=1, instance_id=uuid4()))
     host = Host()
-    host.now = host.now._replace(wall=datetime.utcnow() - timedelta(hours=hours))
+    host.now = host.now._replace(wall=datetime.utcnow() - timedelta(hours=hours + awake) + set_back)
     controller = await run(session, host)
     host.sleep(hours * HOUR)
-    if record:
-        await controller.check()
+    host.now = host.now._replace(wall=host.now.wall - set_back)
+    with monkeypatch.context() as patch:
+        if record is None:
+            stores_fail(patch)
+        for _ in range(1 + awake * 60):
+            if record is not False:
+                await controller.check()
+            host.run(60 if awake else 0)
     monkeypatch.setattr(end_times, "reader", controller)
     return controller, host
 
@@ -884,7 +897,7 @@ async def test_open_end_times_get_the_time_of_the_gap_once(away_db, host, monkey
     if new_controller:
         controller = TimeAway(session, host)
     with monkeypatch.context() as patch:  # the controller ends in the middle: after the change, before the commit
-        patch.setattr(TimeAway, "_follow_teams", lambda *_: (_ for _ in ()).throw(RuntimeError("stopped")))
+        stores_fail(patch)
         await controller.check()
     assert await end_times_of(session) == before
     for _ in range(2):
@@ -933,53 +946,55 @@ async def test_a_gap_with_an_unknown_start_opens_nothing_again(away_db, host, mo
         host.restart(10 * HOUR)
     controller = TimeAway(session, host)
     with monkeypatch.context() as patch:
-        patch.setattr(TimeAway, "_follow_teams", lambda *_: (_ for _ in ()).throw(RuntimeError("stopped")))
+        stores_fail(patch)
         await controller.check()
     assert not await rows(session, HostGap)
-    assert controller.end_time_clock(host.now.wall) == host.now.wall
+    assert controller.gap_waits()
     await controller.check()
     assert [gap.kind for gap in await rows(session, HostGap)] == [kind]
     assert await end_times_of(session) == before
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["not noticed yet", "not stored"])
-async def test_the_gap_counts_before_it_is_stored(away_db, host, fails):
-    """What a gap keeps open is open at once, and what it leaves ended stays ended."""
+async def test_nothing_past_its_end_is_decided_while_a_gap_waits(away_db, host, monkeypatch, fails):
     session, _ = away_db
-    broken = False
-
-    def sessions():
-        if broken:
-            raise OSError("disk full")
-        return session()
-
-    controller = await run(sessions, host)
-    slept = host.now.wall
+    controller = await run(session, host)
+    monkeypatch.setattr(end_times, "reader", controller)
     host.sleep(13 * HOUR)
     if fails:
-        broken = True
-        for _ in range(3):
+        stores_fail(monkeypatch)
+        for _ in range(60):  # longer than each other wait after a gap
             await controller.check()
             host.run(30)
-    now = controller.end_time_clock(host.now.wall)
-    assert slept < now < slept + timedelta(minutes=3)
-    assert now >= slept + timedelta(seconds=45)  # in doubt it had ended
-    broken = False
-    await controller.check()
-    assert controller.end_time_clock(host.now.wall) == host.now.wall
+        assert not await end_times.all_stored()
+    now = host.now.wall
+    assert not end_times.ended(now + timedelta(seconds=1), now) and not end_times.ended(None, now)
+    with pytest.raises(HTTPException) as refused:
+        end_times.ended(now, now)
+    assert (refused.value.status_code, refused.value.detail, refused.value.headers) == (
+        503, "database_busy", {"Retry-After": "1"})
+    monkeypatch.undo()
+    monkeypatch.setattr(end_times, "reader", controller)
+    assert await end_times.all_stored()
+    assert end_times.ended(now, now) and len(await rows(session, HostGap)) == 1
 
 
-async def test_the_services_ask_the_running_controller(away_db, host):
+async def test_checks_at_the_same_time_store_one_gap(away_db, host, monkeypatch):
     session, _ = away_db
+    await add_team(session, 6)
     await run(session, host)
     async with TimeAway(session, host).running():
-        slept = host.now.wall
         host.sleep(13 * HOUR)
-        assert end_times.clock(host.now.wall) < slept + timedelta(minutes=2)
-    assert end_times.clock(host.now.wall) == host.now.wall
+        assert await asyncio.gather(*(end_times.all_stored() for _ in range(3))) == [True] * 3
+        host.sleep(13 * HOUR)
+        monkeypatch.setattr(end_times, "STORE_SECONDS", 0.05)
+        async with end_times.reader._lock:  # the store cannot go on, and the pass does not wait for it
+            assert not await end_times.all_stored()
+    assert not end_times.gap_waits()
+    assert len(await rows(session, HostGap)) == len(await rows(session, MailMessage)) == 2
 
 
-async def test_no_new_gap_counts_without_the_boot_id(away_db, host):
+async def test_no_gap_waits_without_the_boot_id(away_db, host):
     session, _ = away_db
     await run(session, host)
     host.unread = True
@@ -987,5 +1002,5 @@ async def test_no_new_gap_counts_without_the_boot_id(away_db, host):
     await controller.check()
     host.sleep(13 * HOUR)
     for _ in range(2):
-        assert controller.end_time_clock(host.now.wall) == host.now.wall
+        assert not controller.gap_waits()
         await controller.check()
