@@ -39,7 +39,7 @@ const _afterEscape = Duration(milliseconds: 150);
 
 /// The controls under a Supervisor terminal. A control without a callback is
 /// not shown.
-class SupervisorControls extends StatelessWidget {
+class SupervisorControls extends StatefulWidget {
   const SupervisorControls({
     super.key,
     this.message,
@@ -60,7 +60,27 @@ class SupervisorControls extends StatelessWidget {
   final VoidCallback? onStop;
 
   @override
+  State<SupervisorControls> createState() => _SupervisorControlsState();
+}
+
+class _SupervisorControlsState extends State<SupervisorControls> {
+  String? _editedPast; // The message that a new edit removed.
+
+  // A low screen has no room for a message and the field: a new text removes
+  // the message. Anything sent lets the next one show.
+  void _edited() {
+    if (MediaQuery.orientationOf(context) != Orientation.landscape) return;
+    setState(() => _editedPast = widget.message);
+  }
+
+  bool _send(List<int> bytes) {
+    setState(() => _editedPast = null);
+    return widget.onSend!(bytes);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final message = widget.message == _editedPast ? null : widget.message;
     // The message stands above the part that scrolls, so that it is in sight
     // also where the controls are higher than their space (landscape).
     return LayoutBuilder(
@@ -68,7 +88,7 @@ class SupervisorControls extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (message case final message?)
+          if (message != null)
             // One that is higher than the whole space scrolls by itself.
             ConstrainedBox(
               constraints: BoxConstraints(maxHeight: box.maxHeight),
@@ -84,13 +104,13 @@ class SupervisorControls extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (onType case final type?)
+                  if (widget.onType case final type?)
                     TextButton.icon(
                       onPressed: type,
                       icon: const Icon(Icons.keyboard_outlined),
                       label: const Text('Type'),
                     ),
-                  if (onSignIn case final signIn?)
+                  if (widget.onSignIn case final signIn?)
                     TextButton.icon(
                       onPressed: () {
                         Navigator.of(context).pop();
@@ -99,8 +119,9 @@ class SupervisorControls extends StatelessWidget {
                       icon: const Icon(Icons.login),
                       label: const Text('Sign in again to control it'),
                     ),
-                  if (onSend case final send?) _TypingBar(send, onNote),
-                  if (onStop case final stop?)
+                  if (widget.onSend != null)
+                    _TypingBar(_send, widget.onNote, _edited),
+                  if (widget.onStop case final stop?)
                     TextButton(
                       onPressed: stop,
                       child: const Text('Stop typing'),
@@ -118,9 +139,10 @@ class SupervisorControls extends StatelessWidget {
 /// The keys and the unsent text. The text lives only here: it goes with this
 /// widget when typing ends.
 class _TypingBar extends StatefulWidget {
-  const _TypingBar(this.send, this.note);
+  const _TypingBar(this.send, this.note, this.edited);
   final bool Function(List<int> bytes) send;
   final ValueChanged<String>? note;
+  final VoidCallback edited; // The user changed the text.
 
   @override
   State<_TypingBar> createState() => _TypingBarState();
@@ -181,6 +203,7 @@ class _TypingBarState extends State<_TypingBar> {
             // Nothing learns, corrects or restores what is typed here.
             final field = TextField(
               controller: _text,
+              onChanged: (_) => widget.edited(),
               autocorrect: false,
               autofillHints: null, // No autofill service reads or fills it.
               enableSuggestions: false,

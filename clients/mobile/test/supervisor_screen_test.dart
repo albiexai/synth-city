@@ -930,6 +930,22 @@ void _typingTests() {
         _expectCursorInView(tester);
       }
 
+      // In landscape a new text removes the note, so that the field is in view.
+      Future<void> edits(String note) async {
+        final text = '${tester.widget<TextField>(_field).controller!.text}n';
+        await tester.enterText(_field, text);
+        await tester.pumpAndSettle();
+        final low = window.width > window.height;
+        expect(find.text(note), low ? findsNothing : findsOneWidget);
+        expect(tester.widget<TextField>(_field).controller!.text, text);
+        if (low) {
+          final controls = tester.getRect(find.byType(SupervisorControls));
+          final line = tester.getRect(find.byType(EditableText));
+          expect(line.top, greaterThanOrEqualTo(controls.top));
+          expect(line.bottom, lessThanOrEqualTo(controls.bottom));
+        }
+      }
+
       await tester.enterText(_field, 'unsent');
       for (final (kind, note) in const [
         (
@@ -941,22 +957,36 @@ void _typingTests() {
           'Too much input. Some of it was not delivered.',
         ),
       ]) {
+        final unsent = tester.widget<TextField>(_field).controller!.text;
         await _send(tester, screen.type, [SupervisorNotice(kind)]);
         await says(note);
-        expect(tester.widget<TextField>(_field).controller!.text, 'unsent');
+        expect(tester.widget<TextField>(_field).controller!.text, unsent);
+        await edits(note);
       }
+
+      // The same note returns after the next send.
+      await _tap(tester, find.text('Type'));
+      const limited = 'Too much input. Some of it was not delivered.';
+      await _send(tester, screen.type, const [
+        SupervisorNotice(SupervisorNoticeKind.inputLimited),
+      ]);
+      await says(limited);
 
       // A joined emoji: the text is typed, Enter is not pressed.
       await tester.enterText(_field, '\u{1F469}\u200D\u{1F4BB}');
       await tester.pumpAndSettle(); // The field scrolls itself into view.
       await _tap(tester, find.text('Type and press Enter'));
-      await says(
-        'Typed without Enter. The controller can drop a character of this text.',
-      );
+      const unentered =
+          'Typed without Enter. The controller can drop a character of this text.';
+      await says(unentered);
+      await edits(unentered);
 
+      // A refused send empties the field, and the note stays.
       screen.accepts = false;
-      await _tap(tester, find.text('Enter'));
+      await _tap(tester, find.text('Type and press Enter'));
       await says('Not sent. The input was dropped.');
+      expect(tester.widget<TextField>(_field).controller!.text, isEmpty);
+      await edits('Not sent. The input was dropped.');
     });
   }
 
