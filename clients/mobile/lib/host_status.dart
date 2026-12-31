@@ -57,7 +57,7 @@ final class HostStatus {
     final readings = rows(data['readings']);
     _Json? latest(_Json point) => point['latest'] as _Json?;
 
-    // Names and folders: from the current readings, else from the stored ones.
+    // Names and folders: from the current readings. A disk without one keeps the name of its stored sample.
     final current = data['current_readings'] == null ? null : rows(data['current_readings']);
     final disks = <String, ({String name, String folders})>{};
     final unreadable = <String>[];
@@ -78,16 +78,13 @@ final class HostStatus {
       disks[id] = (name: name, folders: folders.map((f) => f.$2).join(', '));
     }
 
-    if (current != null) {
-      for (final row in current) {
-        disk(row['source_key'], row);
-        if (row['values'] == null) unreadable.add(disks.keys.last);
-      }
-    } else {
-      for (final point in readings.where((p) => p['kind'] == 'disk')) {
-        final values = latest(point)?['values'] as _Json?;
-        if (values != null) disk(point['source_key'], values);
-      }
+    for (final row in current ?? const <_Json>[]) {
+      disk(row['source_key'], row);
+      if (row['values'] == null) unreadable.add(disks.keys.last);
+    }
+    for (final point in readings.where((p) => p['kind'] == 'disk' && !disks.containsKey(p['source_key']))) {
+      final values = latest(point)?['values'] as _Json?;
+      if (values != null) disk(point['source_key'], values);
     }
     String name(String key) {
       final found = disks[key];
@@ -151,7 +148,7 @@ final class HostStatus {
         notStarted: notStarted,
         bounded: bounded,
         problems: problems,
-        sampleAge: memoryRead ? age ?? Duration.zero : Duration.zero,
+        sampleAge: memoryRead && age != null && !age.isNegative ? age : Duration.zero,
         away: gap == null
             ? null
             : (

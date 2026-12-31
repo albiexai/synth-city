@@ -77,9 +77,14 @@ void main() {
       ],
       'current_holds': {
         'restoring': true,
-        'held': [['8:1', 'free_space'], ['memory', 'memory']],
+        'held': [['8:1', 'free_space'], ['memory', 'memory'], ['8:9', 'free_space']],
       },
       'gaps': [_gap(3, 'sleep'), _gap(2, 'computer'), _gap(1, 'computer')],
+      // A held disk without a current reading is named by its stored sample.
+      'readings': [
+        hostPoint(_now, 'memory', 'memory', {'free_bytes': 1}),
+        hostPoint(_now, '8:9', 'disk', {'folders': [['workspace', '/srv/backup']]}),
+      ],
       // Only the newest restart counts, and only the teams that the controller still needs.
       'gap_teams': [_team(2, 7, true), _team(2, 8, false), _team(2, 9, true), _team(1, 8, true)],
     }), _now));
@@ -89,6 +94,7 @@ void main() {
       'Main disk is almost full (holds new work)',
       '/work fills unusually fast',
       'Memory is low (holds new work)', // the hold starts before the level
+      '/srv/backup is almost full (holds new work)',
     ]);
     expect(status.away?.why, 'The computer slept.');
     expect(status.notStarted, ['Release crew', 'Team #9']);
@@ -200,14 +206,17 @@ void main() {
     await shows(t, 'The host state could not be read.');
     expect(find.text('Host healthy'), findsNothing);
 
-    // Without a new read, a sample that was 100 s old on arrival gets old too.
-    wire.host = hostReply(hostReport(_now.subtract(const Duration(seconds: 100))), _now);
-    controller.readHostAgain();
-    await refresh(Duration.zero);
-    now = now.add(const Duration(minutes: 1));
-    await t.pump(const Duration(minutes: 1));
-    await shows(t, 'The state of the host is not known');
-    expect(find.text('Host healthy'), findsNothing);
+    // Without a new read, a sample gets old: one 100 s old on arrival, and one from before a clock was set back.
+    for (final (age, minutes) in [(const Duration(seconds: 100), 1), (const Duration(hours: -3), 3)]) {
+      wire.host = hostReply(hostReport(_now.subtract(age)), _now);
+      controller.readHostAgain();
+      await refresh(Duration.zero);
+      await shows(t, 'Host healthy');
+      now = now.add(Duration(minutes: minutes));
+      await t.pump(Duration(minutes: minutes));
+      await shows(t, 'The state of the host is not known');
+      expect(find.text('Host healthy'), findsNothing);
+    }
   });
 
   testWidgets('a refused report is cleared and asked for again only by a new admin session', (t) async {
