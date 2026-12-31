@@ -127,9 +127,19 @@ async def end_stopped_item(
         return True
 
     response = {"work_item_id": item_id, "outcome": request.outcome}
+
+    async def ended_after_reads():
+        """The "already" answer after GitHub reads: the pause and the caller's authority must still hold."""
+        await _assert_not_paused(db, item_id)
+        if before_commit is not None:
+            await db.refresh(scope)  # a refused release rolled back, which expired the loaded rows
+            await before_commit()
+        return {"status": "already_ended", **response}
+
     await _assert_not_paused(db, item_id)
     if await replayed():
-        return {"status": "already_ended", **response}
+        # A split comes here after its GitHub reads. A plain end has read nothing yet.
+        return await ended_after_reads() if split is not None else {"status": "already_ended", **response}
     generation = public_generation(item_id, item.dispatch_nonce) if item.dispatch_nonce else None
     if generation != request.expected_dispatch_generation or item.active_scope_revision != request.expected_scope_revision:
         raise ValueError("end_stopped_item_context_changed")
@@ -191,11 +201,11 @@ async def end_stopped_item(
     if workspace is not None and await github_workspace_service.delegated_release_blocker(scope, workspace, item):
         raise ValueError("workspace_not_clean")
 
-    applied = False
+    applied = repeated = False
     notices = []
 
     async def settle():
-        nonlocal applied, notices
+        nonlocal applied, notices, repeated
         await _assert_not_paused(db, item_id)
         if before_commit is not None:
             await before_commit()
@@ -210,6 +220,10 @@ async def end_stopped_item(
                     github_updated_at=observed_github_updated_at or GithubWorkItem.github_updated_at)
             .execution_options(synchronize_session="fetch"))
         if claim.rowcount != 1:
+            # Without a lease, the same operation can have ended the item during the GitHub read.
+            if workspace is None and await replayed():
+                repeated = True  # the pause and the authority were checked above
+                return
             raise ValueError("end_stopped_item_context_changed")
         # A verdict recorded after the read changes this state. The head is not read again: an ended item
         # cannot merge.
@@ -251,6 +265,8 @@ async def end_stopped_item(
     if workspace is None:
         await settle()
         await db.commit()
+        if repeated:
+            return {"status": "already_ended", **response}
     else:
         try:
             released = await github_workspace_service.force_release_acquisition(
@@ -262,7 +278,7 @@ async def end_stopped_item(
             raise ValueError(exc.block_code) from None
         if not released:
             if await replayed():
-                return {"status": "already_ended", **response}
+                return await ended_after_reads()
             raise ValueError("end_stopped_item_context_changed")
     if notices:
         from app.services.github_review_round_service import wake_review_notices
