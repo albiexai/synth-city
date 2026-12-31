@@ -160,6 +160,27 @@ def test_workflow_trigger_filters(triggers, branch, runs):
     assert git_github.workflow_runs_on_pull_requests_into({True: triggers}, branch) is runs
 
 
+UNKNOWN_OWNER = "The factory cannot know whose these labels are."
+MANY_READY = [f"team-{number:02}-ready" for number in range(12)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("others", "hint"), [
+    (["already-done", "readying", "bug"], {}),
+    (["Ready for B", "lane_ready", "already-done"],
+     {"other_ready_looking_labels": "lane_ready, Ready for B", "note": UNKNOWN_OWNER}),
+    (MANY_READY, {"other_ready_looking_labels": ", ".join(MANY_READY[:10]), "omitted_labels": "2", "note": UNKNOWN_OWNER}),
+], ids=["none", "some", "more-than-ten"])
+async def test_ready_label_pass_lists_other_ready_looking_labels(database, tmp_path, monkeypatch, others, hint):
+    fake_github(monkeypatch, labels=["Albiex-Synth-City-Ready", *others])  # the own label, in other letters
+    scope_id = await team(database)
+
+    [row] = await scopes._ready_label(context(database, tmp_path))
+
+    assert (row.subject, row.state, row.fix) == (f"scope:{scope_id}", "pass", None)
+    assert row.evidence == {"label": "albiex-synth-city-ready", **hint}
+
+
 @pytest.mark.asyncio
 async def test_scope_lane_labels_unmatched_fails(database, tmp_path, monkeypatch):
     fake_github(monkeypatch, labels=["frontend", "albiex-synth-city-ready"])
