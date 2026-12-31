@@ -437,7 +437,9 @@ func TestCampaignPageShowsTheDeliveriesOfEachHour(t *testing.T) {
 	// A 4.6 answer has no counts: the line has only the closed count.
 	s := campaignPageScreen(t, 120, 36)
 	s.campaigns.rows[0].PerHour = nil
-	assertText(t, render(s), []string{"│ 17 closed without delivery, not counted"}, []string{"per hour", "an hour", "▁"})
+	assertText(t, render(s), []string{"│ 17 closed without delivery, not counted"}, []string{"per hour", "an hour", "▁", "another factory"})
+	s.campaigns.rows[0].Elsewhere = 24
+	assertText(t, render(s), []string{"17 closed without delivery, not counted", "24 with another factory, not counted"}, nil)
 }
 
 func TestCampaignPageShowsTheLongestChain(t *testing.T) {

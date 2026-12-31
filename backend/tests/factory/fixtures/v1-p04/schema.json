@@ -115,6 +115,12 @@
               "minimum": 0,
               "title": "Under Way",
               "type": "integer"
+            },
+            "with_another_factory": {
+              "default": 0,
+              "minimum": 0,
+              "title": "With Another Factory",
+              "type": "integer"
             }
           },
           "required": [
@@ -5245,6 +5251,12 @@
             "under_way": {
               "minimum": 0,
               "title": "Under Way",
+              "type": "integer"
+            },
+            "with_another_factory": {
+              "default": 0,
+              "minimum": 0,
+              "title": "With Another Factory",
               "type": "integer"
             }
           },

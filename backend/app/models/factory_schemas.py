@@ -367,6 +367,8 @@ class CampaignCounts(FactoryModel):
     held_or_queued: int = Field(ge=0)
     not_started: int = Field(ge=0)
     total: int = Field(ge=0)
+    # Open and closed issues that another factory has (#2901). Beside the total.
+    with_another_factory: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
 
 
 class CampaignBacklogRepository(FactoryModel):
@@ -414,7 +416,8 @@ class WorkListResponse(FactoryEnvelope):
     campaign: WorkCampaign | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-ChainStateName = Literal["delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention"]
+ChainStateName = Literal["delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention",
+                         "with_another_factory"]
 
 
 class ChainCampaign(FactoryModel):

@@ -831,7 +831,8 @@ export type CampaignFinishingView = {
   status?: "pending" | "answered" | "superseded";
 };
 export type CampaignFinishingStatus = { snapshot_taken_at: string; deadline_at: string; views: CampaignFinishingView[] };
-export type CampaignOpenIssue = { repo: string; issue_number: number; title: string; state: string };
+/** `other_factory` (#2901): only in the finish preview, for an issue that another factory has. */
+export type CampaignOpenIssue = { repo: string; issue_number: number; title: string; state: string; other_factory?: true };
 export type CampaignDesignFinding = {
   id: number;
   element: string;
@@ -961,7 +962,8 @@ export type CampaignListResponse = {
 };
 
 // #2714: the chain of a campaign (GET /factory/campaigns/{id}/chain). Only the fields that the web app reads.
-export type ChainState = "delivered" | "under_way" | "ready" | "blocked" | "label_missing" | "needs_attention";
+export type ChainState =
+  "delivered" | "under_way" | "ready" | "blocked" | "label_missing" | "needs_attention" | "with_another_factory";
 
 export type ChainIssue = { issue_number: number; title: string; url: string; state: ChainState };
 

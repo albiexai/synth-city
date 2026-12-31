@@ -51,8 +51,8 @@ export function FinishPrompt({ children }: { children?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-success/60 p-3 text-sm">
       <p role="status" aria-label="Ready to finish" className="min-w-0 wrap-anywhere">
-        <strong>Every member issue is merged, closed, deferred or superseded.</strong> Finish the campaign to freeze its
-        retrospective.
+        <strong>Every member issue is merged, closed, deferred or superseded.</strong> Other factories&apos; issues do not
+        count.
       </p>
       {children}
     </div>
@@ -165,12 +165,16 @@ export function CampaignFinish({ campaignId, teamId, onRefresh, action }: {
 
   // The result states only what the response establishes.
   const confirm = (issues: CampaignFinishState["open_issues"]) => run(async (token) => {
+    const identities = (list: typeof issues) => list.map((issue) => [issue.repo, issue.issue_number]);
+    // #2901: the server refuses when the split between the factories is not the one on screen.
+    const elsewhere = identities(issues.filter((issue) => issue.other_factory));
     setPreview(null);
     // apiClient refreshes the campaign observation after a successful write.
     const state = await apiClient<CampaignFinishState>(endpoint, {
       method: "POST",
       headers: operatorHeaders(token),
-      body: JSON.stringify({ confirm: "FINISH", expected_open_issues: issues.map((issue) => [issue.repo, issue.issue_number]) }),
+      body: JSON.stringify({ confirm: "FINISH", expected_open_issues: identities(issues),
+        ...(elsewhere.length > 0 && { expected_other_factory_issues: elsewhere }) }),
     });
     setResult({ kind: "success", message: state.status === "finished"
       ? "Finished: the snapshot is frozen."
@@ -178,6 +182,9 @@ export function CampaignFinish({ campaignId, teamId, onRefresh, action }: {
   }, true);
 
   const issues = preview?.open_issues ?? [];
+  // #2901: another factory's open issues stay open. The dialog says how many; Finish still confirms every open issue.
+  const own = issues.filter((issue) => !issue.other_factory);
+  const theirs = issues.length - own.length;
   const blockers = preview?.design_blockers ?? [];
   return (
     <div className="space-y-2">
@@ -241,12 +248,16 @@ export function CampaignFinish({ campaignId, teamId, onRefresh, action }: {
             </section>
           )}
           <CampaignDesignNotes notes={preview?.design_review_notes} />
-          {issues.length > 0 && (
+          {theirs > 0 && (
+            <p className="text-sm">{theirs === 1 ? "1 open issue belongs to another factory and stays open."
+              : `${theirs} open issues belong to another factory and stay open.`}</p>
+          )}
+          {own.length > 0 && (
             <div className="space-y-2 rounded border border-amber-500/60 p-3 text-sm">
-              <p>{issues.length} {issues.length === 1 ? "issue is" : "issues are"} still open. They are frozen as open, not
+              <p>{own.length} {own.length === 1 ? "issue is" : "issues are"} still open. They are frozen as open, not
                 as deferred.</p>
               <ul aria-label="Open issues" className="list-disc space-y-1 pl-5">
-                {issues.map((issue) => (
+                {own.map((issue) => (
                   <li key={`${issue.repo}#${issue.issue_number}`} className="wrap-anywhere">
                     {issue.repo}#{issue.issue_number} {issue.title}
                   </li>

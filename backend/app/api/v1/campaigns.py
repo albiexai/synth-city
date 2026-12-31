@@ -122,6 +122,7 @@ async def adjust_campaign_selector(campaign_id: int, request: CampaignSelectorUp
 
 class CampaignFinishRequest(BaseModel):
     expected_open_issues: list[tuple[str, int]]
+    expected_other_factory_issues: list[tuple[str, int]] = []  # those of the open ones that stay with another factory
 
 
 class CampaignFinishTimeLimit(BaseModel):
@@ -158,7 +159,8 @@ async def start_campaign_finish(campaign_id: int, request: CampaignFinishRequest
     actor = audit.derive_actor(actor_kind="operator", via=context["via"], session_id=context.get("session_id"))
     try:
         return await finish.start(db, campaign_id, github_client, actor=actor,
-                                  expected_open_issues=request.expected_open_issues)
+                                  expected_open_issues=request.expected_open_issues,
+                                  expected_other_factory_issues=request.expected_other_factory_issues)
     except campaigns.CampaignError as error:
         if error.code == "campaign_finish_design_blocked":
             raise HTTPException(409, {"code": error.code, "message":

@@ -47,7 +47,7 @@ from app.services.github_work_item_disposition_service import disposition_condit
 from app.services.github_work_item_projection import _load_work_item_authority, _work_item_response, work_item_path_comparison
 from app.services.github_workspace_readiness import work_item_workspace_wait_reason
 from app.services.initial_path_wait import InitialPathReason, initial_path_reason
-from app.services.other_factory_label_service import OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE
+from app.services.other_factory_label_service import OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE, issues_elsewhere
 from app.services.providers import get_providers
 from app.services.work_dependencies import WorkDependencies, load_dependencies
 from app.services.work_item_states import ATTENTION_STATUSES, DONE_STATUSES, FINISHED_STATUSES
@@ -883,6 +883,7 @@ class CampaignView:
     campaign: wire.WorkCampaign
     issues: Mapping[campaign_progress.IssueKey, BacklogIssue]  # from the stored readings, without those that left
     groups: Mapping[campaign_progress.IssueKey, str]
+    elsewhere: frozenset[campaign_progress.IssueKey] = frozenset()  # with another factory (#2901)
 
 
 async def campaign_view(db, filters: wire.WorkFilters, campaign: Campaign, scopes,
@@ -922,18 +923,19 @@ async def _campaign_rows(db, filters: wire.WorkFilters, team: int, until) -> lis
             for owner, name, number, status, mark in rows]
 
 
-def _partition(filters, issues, rows, recorded, done_work, unplaced):
+def _partition(filters, issues, rows, recorded, done_work, unplaced, *, elsewhere):
     if filters.provider is not None:  # only the issues that this harness holds
         held = {row.issue for row in rows}
         issues = {key: issue for key, issue in issues.items() if key in held}
     return campaign_partition.partition(
-        issues, [(row.issue, row) for row in rows], recorded.keys() | done_work.keys(), unplaced_delivery=unplaced)
+        issues, [(row.issue, row) for row in rows], recorded.keys() | done_work.keys(), unplaced_delivery=unplaced,
+        elsewhere=elsewhere)
 
 
 def _selected(filters, grouped, others):
     """The issues whose work rows the list shows."""
     closed = grouped.closed_without_delivery if filters.category == "finished" else frozenset()
-    return set(grouped.groups) | closed | others
+    return set(grouped.groups) | grouped.elsewhere | closed | others
 
 
 def _lists_not_started(filters):
@@ -956,7 +958,8 @@ async def _open_campaign_view(db, filters: wire.WorkFilters, campaign: Campaign,
     known = {key: issue for backlog in backlogs.values() if backlog is not None for key, issue in backlog.items()}
     rows = await _campaign_rows(db, filters, team, None)
     evidence = await campaign_progress.delivery_evidence(db, campaign.team_context_key, known, repositories.keys())
-    grouped = _partition(filters, known, rows, *evidence)
+    elsewhere = await issues_elsewhere(db, team, {key: issue.labels for key, issue in known.items()})
+    grouped = _partition(filters, known, rows, *evidence, elsewhere=elsewhere)
     others = set()  # an unread repository: every row of an issue that did not leave
     if repositories.keys() - read:
         left = campaign_membership.latest_departures(
@@ -972,7 +975,7 @@ async def _open_campaign_view(db, filters: wire.WorkFilters, campaign: Campaign,
         id=campaign.id, selector=campaign.selector, in_scope=summary.in_scope_count, done=summary.done_count,
         not_started=not_started, counts=summary.counts, note=summary.backlog_note,
         repositories=summary.backlog_repositories, uncertain_closed_count=summary.uncertain_closed_count,
-        observed_at=summary.backlog_observed_at), known, grouped.groups)
+        observed_at=summary.backlog_observed_at), known, grouped.groups, grouped.elsewhere)
 
 
 async def _campaign_readings(db, campaign: Campaign, scopes):
@@ -1022,7 +1025,8 @@ async def _finished_campaign_view(db, filters: wire.WorkFilters, campaign: Campa
     late = (later[0].keys() | later[1].keys()) - (evidence[0].keys() | evidence[1].keys())
     rows = [dataclasses.replace(row, dispatch_status="dispatched")
             if row.issue in late and row.dispatch_status in DONE_STATUSES else row for row in rows]
-    grouped = _partition(filters, known, rows, *evidence)
+    elsewhere = await issues_elsewhere(db, team, {key: issue.labels for key, issue in known.items()})
+    grouped = _partition(filters, known, rows, *evidence, elsewhere=elsewhere)
 
     read_repositories = {_repository(scope) for scope in read}
     others = {issue for issue in period if issue[0] not in read_repositories}
@@ -1048,10 +1052,10 @@ async def _finished_campaign_view(db, filters: wire.WorkFilters, campaign: Campa
     return CampaignView(_selected(filters, grouped, others), wire.WorkCampaign(
         id=campaign.id, selector=campaign.selector, in_scope=grouped.total if complete else None,
         done=members["done"] + len(delivered & others), not_started=not_started,
-        counts=wire.CampaignCounts(total=grouped.total, **{
+        counts=wire.CampaignCounts(total=grouped.total, with_another_factory=len(grouped.elsewhere), **{
             group: members[group] for group in get_args(campaign_partition.Group)}),
         note=note, repositories=states, uncertain_closed_count=len(grouped.uncertain),
-        observed_at=min(attempts[scope.id].observed_at for scope in read)), known, grouped.groups)
+        observed_at=min(attempts[scope.id].observed_at for scope in read)), known, grouped.groups, grouped.elsewhere)
 
 
 async def _finish_result(db, filters: wire.WorkFilters, campaign: Campaign, scopes) -> dict | None:

@@ -91,6 +91,7 @@ from app.services.campaign_suite_metrics_service import CampaignSuiteGrowth, col
 from app.services.factory_metrics_service import _coverage, _naive_utc
 from app.services.github_check_observation import ACTIONS_APP_ID
 from app.services.github_client import GithubClientResponseError
+from app.services.other_factory_label_service import issues_elsewhere, work_evidence
 from app.services.github_pr_size import PullLineSize, observe_pull_size, unfiltered_size
 from app.services.github_rate_limit_history import campaign_rate_limit_time
 from app.services.retro_bottleneck_service import (
@@ -599,6 +600,7 @@ def _restrict(membership, repository: str):
         departures=[d for d in membership.departures if d.repo.lower() == wanted],
         repositories=coverage, unavailable=membership.unavailable,
         state_reasons={key: reason for key, reason in membership.state_reasons.items() if key[0] == wanted},
+        issue_details={key: details for key, details in membership.issue_details.items() if key[0] == wanted},
         departures_matching_selector={key: member for key, member in
                                       membership.departures_matching_selector.items() if key[0] == wanted})
 
@@ -659,7 +661,9 @@ async def _fingerprint(db, campaign: Campaign) -> tuple:
     """
     events = await _team_events(db, campaign)
     scopes = tuple((await db.execute(select(TeamGithubScope.id, TeamGithubScope.repo_owner, TeamGithubScope.repo_name,
-                                            TeamGithubScope.created_at, AgentTeamPreset.parent_issue_url)
+                                            TeamGithubScope.created_at, AgentTeamPreset.parent_issue_url,
+                                            TeamGithubScope.dispatch_label, TeamGithubScope.design_label,
+                                            TeamGithubScope.other_ready_labels)
                                      .join(AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id)
                                      .join(FactoryContextKey, _lifetime(campaign.team_context_key))
                                      .order_by(TeamGithubScope.id))).all())
@@ -685,7 +689,7 @@ async def _fingerprint(db, campaign: Campaign) -> tuple:
     lifecycle = await audit.instrumentation_start(db)
     return (campaign.id, campaign.team_context_key, campaign.selector, campaign.status, campaign.started_at,
             campaign.finished_at, live, events, scopes, items, leases, markers, lifecycle, await _retro_rows(db, campaign),
-            await _size_rows(db, campaign),
+            await _size_rows(db, campaign), await work_evidence(db, campaign.preset_id),
             # #3285: GitHub's number of a name comes without an audit event
             tuple(sorted((await progress.earlier_names(db, campaign.team_context_key)).items())))
 
@@ -1045,8 +1049,11 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
         gaps.append("delivery_after_cutoff")
     known = complete and len(gaps) == 0
     label = "full" if known else ("partial" if any(r.complete for r in membership.repositories) else "unavailable")
+    theirs = await issues_elsewhere(db, campaign.preset_id, {
+        key: details.labels for key, details in membership.issue_details.items() if key in members})
+    theirs -= delivered.keys() | dated_work  # #2901: beside the scope, so they hold no finish
     campaign_progress = progress.classify_progress(
-        {key: member.state for key, member in members.items()}, delivered.keys() | dated_work,
+        {key: member.state for key, member in members.items() if key not in theirs}, delivered.keys() | dated_work,
         state_reasons=membership.state_reasons, unplaced_delivery=facts.unidentified,
     )
 
@@ -1078,6 +1085,8 @@ async def _measure_scope(db, campaign, membership, coverage, as_of, observed, co
                 reasons=["readmission_selector_unavailable"] if deferred_unknown else [],
                 unknown=deferred_unknown or None),
     )}
+    if theirs:
+        metrics["with_another_factory"] = membership_sample("with_another_factory", len(theirs))
     # Timing and PR statistics still need historical evidence for delivery placement.
     closed_without_history = campaign_progress.closed_without_delivery
     delivery_gaps = []
@@ -2518,6 +2527,12 @@ class _Deliveries:
     merge_evidence: dict[tuple[str, int], list[_MergeEvidence]] = field(default_factory=dict)
 
 
+async def delivered_issues(db, campaign: Campaign) -> set[tuple[str, int]]:
+    """Every issue with delivery evidence, as the scope counts read it (#2901)."""
+    facts = await _deliveries(db, campaign)
+    return {*facts.delivered, *facts.earlier, *await progress.done_work_times(db, campaign.team_context_key)}
+
+
 def _identity(repo: str, number: int) -> tuple[str, int]:
     return repo.lower(), number  # GitHub's owner and repository names are case-insensitive
 
@@ -3240,6 +3255,7 @@ def _membership_part(membership) -> tuple:
             tuple(sorted((r.repo.lower(), r.complete, r.reason or "") for r in membership.repositories)),
             tuple(sorted((_identity(m.repo, m.issue_number), m.state) for m in membership.members)),
             tuple(sorted(membership.state_reasons.items())),
+            tuple(sorted((key, details.labels) for key, details in membership.issue_details.items())),
             tuple((key, member.title, member.state) for key, member in
                   sorted(membership.departures_matching_selector.items())),
             tuple(sorted((_identity(d.repo, d.issue_number), d.outcome, d.destination, d.reason or "",

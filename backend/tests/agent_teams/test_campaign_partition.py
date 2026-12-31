@@ -8,6 +8,7 @@ import pytest
 
 from app.services.campaign_partition import partition
 from app.services.github_dispatch_service import DISPATCH_STATUSES
+from app.services.other_factory_label_service import of_another_factory
 
 REPLACED_AT = datetime(2026, 11, 20)
 OPEN = SimpleNamespace(state="open", state_reason=None)
@@ -59,3 +60,35 @@ def test_replaced_escalated_row_is_not_attention():
 ])
 def test_replaced_row_does_not_hide_the_current_one(first, second, group):
     assert _groups(first, second) == _groups(second, first) == group
+
+
+def _scope(*other, dispatch="own-ready", design="own-design"):
+    return SimpleNamespace(dispatch_label=dispatch, design_label=design, other_ready_labels=list(other))
+
+
+@pytest.mark.parametrize("scopes, labels, theirs", [
+    ([_scope("Their-Ready")], ("their-ready", "bug"), True),
+    ([_scope("their-ready")], ("their-ready", "OWN-ready"), False),
+    ([_scope("their-ready")], ("their-ready", "own-design"), False),
+    ([_scope("their-ready")], ("bug",), False),
+    ([_scope("their-ready")], (), False),  # no label, or labels that could not be read
+    ([_scope()], ("their-ready",), False),
+    # Two scopes of one repository disagree: any own label wins.
+    ([_scope("their-ready"), _scope(dispatch="their-ready")], ("their-ready",), False),
+])
+def test_only_clear_labels_give_an_issue_to_another_factory(scopes, labels, theirs):
+    assert of_another_factory(scopes, labels) is theirs
+
+
+def test_another_factorys_issues_stand_beside_the_groups():
+    closed = SimpleNamespace(state="closed", state_reason="completed")
+    dropped = SimpleNamespace(state="closed", state_reason="not_planned")
+    issues = {("o/a", 1): OPEN, ("o/a", 2): closed, ("o/a", 3): dropped, ("o/a", 4): closed, ("o/a", 5): OPEN}
+
+    result = partition(issues, [], {("o/a", 4)}, unplaced_delivery=True,
+                       elsewhere={("o/a", 1), ("o/a", 2), ("o/a", 3), ("o/a", 4)})
+
+    # A delivery of this factory stays here, whatever the labels say now.
+    assert result.elsewhere == {("o/a", 1), ("o/a", 2), ("o/a", 3)}
+    assert result.groups == {("o/a", 4): "done", ("o/a", 5): "not_started"} and result.total == 2
+    assert (result.closed_without_delivery, result.uncertain) == (set(), set())

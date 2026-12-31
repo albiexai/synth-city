@@ -23,6 +23,7 @@ from app.services import factory_audit_service as audit
 from app.services.agent_activity_service import observe_team
 from app.services.agent_mail_service import agent_mail_service
 from app.services.operations_health_service import operations_health_service
+from app.services.other_factory_label_service import issues_elsewhere
 
 STAGED = "finishing"
 DEFAULT_DURATION_SECONDS = 7200
@@ -64,6 +65,17 @@ async def _observe(db, campaign, client):
     return membership, [open_issues[key] for key in sorted(open_issues)]
 
 
+async def _elsewhere(db, campaign, membership) -> set[tuple[str, int]]:
+    """The issues that another factory has, by the evidence that the scope counts use (#2901)."""
+    theirs = await issues_elsewhere(
+        db, campaign.preset_id, {key: details.labels for key, details in membership.issue_details.items()})
+    return set(theirs - await snapshots.delivered_issues(db, campaign))
+
+
+def _identities(issues) -> set[tuple[str, int]]:
+    return {(repo.lower(), number) for repo, number in issues}
+
+
 async def staged_snapshot(db: AsyncSession, campaign_id: int) -> CampaignSnapshot | None:
     """Version zero is reserved for the immutable candidate; Ask versions are negative."""
     return await db.scalar(select(CampaignSnapshot).where(
@@ -99,7 +111,11 @@ async def preview(db: AsyncSession, campaign_id: int, client) -> dict:
     if campaign.status != "active":
         return await _recorded_state(db, campaign_id, campaign.status)
     membership, open_issues = await _observe(db, campaign, client)
-    state = _state(campaign_id, "active", [asdict(issue) for issue in open_issues])
+    theirs = await _elsewhere(db, campaign, membership)
+    # #2901: the confirmation says how many stay open with another factory. It still names every open issue.
+    state = _state(campaign_id, "active", [
+        asdict(issue) | ({"other_factory": True} if (issue.repo.lower(), issue.issue_number) in theirs else {})
+        for issue in open_issues])
     design = await design_reviews.finish_design_state(db, campaign, membership)
     blockers = await design_reviews.finish_design_blockers(design, membership, client)
     if blockers:
@@ -157,15 +173,19 @@ async def _nudge(db, recipients):
 
 
 async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
-                expected_open_issues: list[tuple[str, int]]) -> dict:
+                expected_open_issues: list[tuple[str, int]],
+                expected_other_factory_issues: list[tuple[str, int]] = ()) -> dict:
     _require_director(actor)
     campaign = await _campaign(db, campaign_id)
     if campaign.status != "active":
         return await _recorded_state(db, campaign_id, campaign.status)
 
     membership, open_issues = await _observe(db, campaign, client)
-    expected = {(repo.lower(), number) for repo, number in expected_open_issues}
-    if expected != {(issue.repo.lower(), issue.issue_number) for issue in open_issues}:
+    still_open = _identities((issue.repo, issue.issue_number) for issue in open_issues)
+    theirs = await _elsewhere(db, campaign, membership)
+    # The Director confirmed which issues are open and which of them are another factory's (#2901).
+    if (_identities(expected_open_issues) != still_open
+            or _identities(expected_other_factory_issues) != theirs & still_open):
         raise campaigns.CampaignError("campaign_finish_preview_changed")
     design = await design_reviews.finish_design_state(db, campaign, membership)
     if await design_reviews.finish_design_blockers(design, membership, client):
@@ -193,7 +213,8 @@ async def start(db: AsyncSession, campaign_id: int, client, *, actor: dict,
                 raise campaigns.CampaignError("campaign_finish_preview_changed")
             return await _recorded_state(db, campaign_id, current.status)
         # The write reservation serializes the final local check with verdict and acceptance writes.
-        if await design_reviews.finish_design_state(db, campaign, membership) != design:
+        if (await design_reviews.finish_design_state(db, campaign, membership) != design
+                or await _elsewhere(db, campaign, membership) != theirs):
             raise campaigns.CampaignError("campaign_finish_preview_changed")
         staged = CampaignSnapshot(campaign_id=campaign_id, version=0, purpose=STAGED,
                                   payload=payload, calculation_version=snapshot.calculation_version,

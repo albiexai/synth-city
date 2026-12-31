@@ -24,6 +24,7 @@ class CampaignPartition:
     groups: Mapping[IssueKey, Group]  # each issue once
     closed_without_delivery: frozenset[IssueKey]
     uncertain: frozenset[IssueKey]  # beside the total, never in it
+    elsewhere: frozenset[IssueKey]  # with another factory (#2901): beside the total, and in no other count
 
     @property
     def total(self) -> int:
@@ -37,8 +38,14 @@ def _group(row) -> Group:
 
 
 def partition(issues: Mapping[IssueKey, object], rows: Iterable[tuple[IssueKey, object]],
-              delivered: Collection[IssueKey], *, unplaced_delivery: bool) -> CampaignPartition:
-    """Group the campaign's issues. ``issues`` have ``state`` and ``state_reason``; ``rows`` are work rows by issue."""
+              delivered: Collection[IssueKey], *, unplaced_delivery: bool,
+              elsewhere: Collection[IssueKey] = ()) -> CampaignPartition:
+    """Group the campaign's issues. ``issues`` have ``state`` and ``state_reason``; ``rows`` are work rows by issue.
+
+    ``elsewhere`` are the issues that another factory has. A delivery of this factory keeps its issue here.
+    """
+    theirs = frozenset(key for key in elsewhere if key in issues and key not in delivered)
+    issues = {key: issue for key, issue in issues.items() if key not in theirs}
     counts = classify_progress(
         {key: issue.state for key, issue in issues.items()}, delivered,
         state_reasons={key: issue.state_reason for key, issue in issues.items()},
@@ -50,4 +57,5 @@ def partition(issues: Mapping[IssueKey, object], rows: Iterable[tuple[IssueKey, 
     groups: dict[IssueKey, Group] = dict.fromkeys(counts.done, "done")
     for key in counts.remaining:
         groups[key] = next((group for group in _PRECEDENCE if group in current.get(key, ())), "not_started")
-    return CampaignPartition(groups, frozenset(counts.closed_without_delivery), frozenset(counts.uncertain))
+    return CampaignPartition(groups, frozenset(counts.closed_without_delivery), frozenset(counts.uncertain),
+                             theirs)
