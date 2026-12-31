@@ -1,15 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
+import 'package:synth_mobile/main.dart';
 import 'package:synth_mobile/overview_controller.dart';
 import 'package:synth_mobile/overview_dashboard.dart';
+import 'package:synth_mobile/visible_refresh.dart';
 
 import 'factory_fixture.dart';
+import 'overflow_actions.dart';
 import 'overview_campaign_fixture.dart';
 
 final _now = DateTime.utc(2026, 12, 28, 15, 40);
 final _origin = Uri.https('controller.invalid');
+const _instance = '6033ba6a-cc31-4153-bfff-7dd22a7802ee';
 
 class _Factory implements FactoryTransport {
   _Factory([FactoryResponse? host]) : host = host ?? hostReply(hostReport(_now), _now);
@@ -23,7 +28,8 @@ class _Factory implements FactoryTransport {
     paths.add(uri.path);
     if (uri.path == campaignListPath) return liveCampaignPage(const []);
     return switch (uri.path) {
-      '/api/v1/auth/me' => ok({'role': role}),
+      '/api/v1/auth/status' => ok({'instance_id': _instance, 'signin_enabled': true, 'device_flow_enabled': true}),
+      '/api/v1/auth/me' => ok({'instance_id': _instance, 'role': role}),
       '/api/v1/health/host' => host,
       '/api/v1/agent-teams/presets' => ok({
         'presets': [
@@ -254,5 +260,72 @@ void main() {
     controller.readHostAgain();
     await controller.refresh();
     expect(wire.hostReads, 2);
+  });
+
+  testWidgets('every manual refresh of Overview reads the host again within the minute', (t) async {
+    final messenger = t.binding.defaultBinaryMessenger;
+    for (final (name, answer) in [
+      ('recent_controllers', '[{"origin":"$_origin"}]'),
+      ('sessions', 'token'),
+    ]) {
+      final channel = MethodChannel('synth_mobile/$name');
+      messenger.setMockMethodCallHandler(channel, (call) async => call.method == 'read' ? answer : null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    }
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(390, 844);
+    addTearDown(t.view.reset);
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    final wire = _Factory();
+    final start = t.binding.clock.now();
+    DateTime clock() => _now.add(t.binding.clock.now().difference(start));
+    await t.pumpWidget(SynthMobile(client: FactoryClient(transport: wire, now: clock)));
+    await t.pumpAndSettle();
+    expect(wire.hostReads, 1);
+
+    await t.pump(const Duration(seconds: 31)); // the automatic refresh
+    await t.pumpAndSettle();
+    expect(wire.paths.where((path) => path == '/api/v1/factory/overview'), hasLength(2));
+    expect(wire.hostReads, 1);
+
+    await t.tap(find.byKey(const ValueKey('overview-refresh')));
+    await t.pumpAndSettle();
+    expect(wire.hostReads, 2);
+    await t.drag(find.byType(RefreshIndicator), const Offset(0, 360));
+    await t.pumpAndSettle();
+    expect(wire.hostReads, 3);
+    t.platformDispatcher.textScaleFactorTestValue = 2;
+    await t.pumpAndSettle();
+    expect(find.text('Refresh'), findsNothing); // it moved into the menu
+    await chooseOverflow(t, 'Refresh');
+    await t.pumpAndSettle();
+    expect(wire.hostReads, 4);
+  });
+
+  testWidgets('an automatic or rate limited refresh is not an ask of the user', (t) async {
+    var asked = 0;
+    var wait = Duration.zero;
+    await t.pumpWidget(VisibleRefresh(
+      enabled: true,
+      retryIn: () => wait,
+      onAsked: () => asked++,
+      onRefresh: () async {},
+      child: const SizedBox(),
+    ));
+    await t.pumpAndSettle(); // the first, automatic read
+    Future<void> manual() async {
+      final read = VisibleRefresh.manual(t.element(find.byType(SizedBox)));
+      await t.pump();
+      await read;
+    }
+
+    expect(asked, 0);
+    wait = const Duration(minutes: 1);
+    await manual();
+    expect(asked, 0);
+    wait = Duration.zero;
+    await manual();
+    expect(asked, 1);
+    await t.pumpWidget(const SizedBox()); // stops the timer
   });
 }

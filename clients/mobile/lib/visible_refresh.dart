@@ -33,6 +33,7 @@ class VisibleRefresh extends StatefulWidget {
     this.retryIn,
     this.now,
     this.interrupted,
+    this.onAsked,
   });
 
   final Future<void> Function() onRefresh;
@@ -50,6 +51,10 @@ class VisibleRefresh extends StatefulWidget {
   /// An unfinished cursor chain isn't a fresh observation. Resume it when
   /// visible rather than leaving an unobserved list blank for an interval.
   final bool Function()? interrupted;
+
+  /// Called for a manual refresh that may read, before its read. An automatic
+  /// refresh and a refused one do not call it.
+  final VoidCallback? onAsked;
 
   /// Subscribe a route's read controls to both navigator layers.
   static bool isCurrentOf(BuildContext context) {
@@ -177,7 +182,12 @@ class _VisibleRefreshState extends State<VisibleRefresh>
   Future<void> _start({Future<void> Function()? manual}) {
     if (!_eligible) return Future<void>.value();
     _timer?.cancel();
-    if (manual != null) _manual = manual;
+    if (manual != null) {
+      _manual = manual;
+      if ((widget.retryIn?.call() ?? Duration.zero) <= Duration.zero) {
+        widget.onAsked?.call();
+      }
+    }
     final scope = widget.scope;
     return _flight ??= Future<void>.microtask(() => _run(scope)).whenComplete(
       () {

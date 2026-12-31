@@ -42,10 +42,7 @@ class OverviewDashboard extends StatelessWidget {
       final wait = controller.retryIn();
       final limited = wait > Duration.zero;
       final canRefresh = controller.canRefresh && !limited;
-      Future<void> refresh() {
-        controller.readHostAgain();
-        return VisibleRefresh.manual(context);
-      }
+      Future<void> refresh() => VisibleRefresh.manual(context);
       final rateMessage = limited
           ? 'Rate limited · retry after ${compactLocalTime(context, controller.now().add(wait))} (local)'
           : null;

@@ -108,6 +108,7 @@ class _ShellState extends State<_Shell> {
             visible: () => context.mounted && VisibleRefresh.isVisible(context),
           ),
           interrupted: () => controller.interrupted,
+          onAsked: controller.readHostAgain,
           child: Scaffold(
             appBar: AppBar(
               toolbarHeight:
