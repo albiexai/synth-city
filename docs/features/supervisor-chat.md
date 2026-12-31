@@ -8,7 +8,13 @@ Chat needs [required sign-in](/guide/users-and-team-directors), a Supervisor tha
 
 The factory stores your message first. Then it types the message into the Supervisor's terminal, with a header that says who sent it and when. The Supervisor answers with a tool of the factory. It does not read your chat, and the factory does not copy the answer from the screen.
 
-A chat message gives the Supervisor no authority that it does not already have. What it may do without asking depends on its [permission mode](/guide/supervisor-guide#permission-limits). In **Ask in the terminal**, it can ask there before each answer to you. You may see 👀 on your delivered message while the Supervisor waits for permission to reply. Open its terminal to answer the prompt.
+A chat message gives the Supervisor no authority that it does not already have. What it may do without asking depends on its [permission mode](/guide/supervisor-guide#permission-limits). In **Ask in the terminal**, it asks there before each answer to you, unless your own settings already allow it. You then see 👀 on your message and no answer.
+
+**The chat tells you when the Supervisor waits in its terminal.** When it has your message, has not answered, and shows a prompt for about 30 seconds, you get a notice. Open its terminal to answer the prompt.
+
+- You get at most one notice for each question, and at most one in 10 minutes for the same message. The notice never quotes the question.
+- You get none while somebody types in the terminal, or when your message was delivered more than 2 hours ago.
+- Two questions directly after each other can count as one. A prompt that the factory does not recognise gives no notice.
 
 A Supervisor can also write first, for example when it needs a decision. These messages go to the chat that shows `Messages it starts go here`, at most 6 an hour and 30 a day. After a restart it can write first, also when you have not written.
 
@@ -71,6 +77,7 @@ You see a state through its notice and through the Supervisor's answer. In Slack
 | The notice says | What to do |
 |---|---|
 | The Supervisor is waiting at a prompt | Open its terminal and answer |
+| The Supervisor asks for a permission in its terminal | It has your message. Open its terminal and answer, or it cannot go on |
 | There is unsent text in the terminal | Send or clear that text |
 | Someone is typing in the terminal | Wait. Delivery follows 60 seconds after the last key |
 | The Supervisor is stopped | Start it |
