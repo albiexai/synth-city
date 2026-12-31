@@ -155,7 +155,8 @@ RULES = (
                 "bridge_session_attachments")),
     # The rehearsal measures its own host and starts with no inherited dispatch controls.
     *map(Rule, ("host_monitoring_readings", "host_monitoring_levels", "host_monitoring_holds",
-                "host_monitoring_exceptions", "host_monitoring_gaps", "host_monitoring_mail_count_watermarks")),
+                "host_monitoring_exceptions", "host_monitoring_gap_teams", "host_monitoring_gaps",
+                "host_monitoring_mail_count_watermarks")),
 )
 
 # These columns say what once happened. They may keep an old repository name or an old path. No other column may.
@@ -224,9 +225,9 @@ github_rate_limit_history_coverage:7fe4ca1f github_rate_limit_history_gaps:8f2ca
 github_repository_names:9196134a github_required_check_recipients:cce689af github_required_check_watches:ef5681b9
 github_revision_reviews:e9345029 github_team_progress:f2e382df github_work_items:76775b79
 github_work_progress_snapshots:1bcd65e8 github_workspaces:46e6b8e7
-host_monitoring_exceptions:61d43a62 host_monitoring_gaps:2b91e80c host_monitoring_holds:3545461f
-host_monitoring_levels:9193dfea host_monitoring_mail_count_watermarks:92ee1f71 host_monitoring_readings:7e2c867b
-installation_acknowledgements:599c74e9
+host_monitoring_exceptions:61d43a62 host_monitoring_gap_teams:adc33f25 host_monitoring_gaps:2b91e80c
+host_monitoring_holds:3545461f host_monitoring_levels:9193dfea host_monitoring_mail_count_watermarks:92ee1f71
+host_monitoring_readings:7e2c867b installation_acknowledgements:599c74e9
 mail_agent_sessions:84bf99f2 mail_external_actors:4007a76e mail_messages:e09c6006 mail_pane_lifecycles:8fae72c2
 maintainer_messages:ff09a3ac mail_receipts:0052b2c8 mail_team_members:87cf42c4 mail_wake_attempts:655a71ce managed_supervisor_runs:1d38442c
 marketplaces:832724d7 mcp_server_cache:18e4cf3b operations_findings:9a75c335 projects:d308ad0a session_cache:24689f36

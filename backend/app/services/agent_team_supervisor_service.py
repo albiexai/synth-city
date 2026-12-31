@@ -439,6 +439,19 @@ def _is_operations_finding_notice(root) -> bool:
         and all(isinstance(payload[key], str) and bool(payload[key]) for key in ("subject", "detail")))
 
 
+def _is_time_away_notice(root) -> bool:
+    payload = root.payload
+    return (getattr(root, "sender_type", None) == "system"
+        and root.sender_member_id is None and root.sender_actor_id is None
+        and root.recipient_member_id is None and root.subject == "Time away"
+        and isinstance(payload, dict) and set(payload) == {
+            "notice", "gap_id", "reason", "started_at", "ended_at", "supervisor_actor_id"}
+        and payload["notice"] in {"host_time_away", "host_team_not_started"}
+        and payload["reason"] in {"computer", "sleep", "controller"}
+        and all(type(payload[key]) is int and payload[key] > 0 for key in ("gap_id", "supervisor_actor_id"))
+        and all(isinstance(payload[key], str) and bool(payload[key]) for key in ("started_at", "ended_at")))
+
+
 def _is_wake_followup_notice(root) -> bool:
     payload = root.payload
     optional_positive = lambda value: value is None or (type(value) is int and value > 0)
@@ -509,6 +522,7 @@ def is_supervisor_message(root) -> bool:
             and (root.sender_member_id is not None or _is_native_wait_notice(root)
                  or _is_leader_ack_wait_notice(root) or _is_auto_merge_not_fired_notice(root)
                  or _is_effort_ceiling_notice(root) or _is_operations_finding_notice(root) or _is_wake_followup_notice(root)
+                 or _is_time_away_notice(root)
                  or _is_provider_refusal_notice(root) or _is_issue_milestone_notice(root) or _is_campaign_ask(root)))
 
 

@@ -1,0 +1,265 @@
+"""The time in which the factory was away: found, recorded, and told to the Supervisor of each team (#3448).
+
+The controller notes the clocks of the computer all the time. A gap between two notes is measured with the boot ID and
+a clock that also runs during sleep and that nobody can set. So a changed wall clock makes no gap.
+
+A virtual machine that its host pauses may count that time on no clock. Such a pause is not found.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from itertools import groupby
+from pathlib import Path
+from typing import NamedTuple
+from uuid import UUID
+
+from sqlalchemy import select, update
+
+from app.database import AsyncSessionLocal
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, GithubWorkItem, HostGap, HostGapTeam, HostReading, MailAgentSession, MailMessage,
+    MailTeamMember, TeamGithubScope,
+)
+from app.services.agent_mail_service import agent_mail_service
+from app.services.github_approval_service import _LIVE_ATTEMPT_STATUSES
+from app.services.host_monitoring_storage import CLOCKS_KIND
+from app.services.instance_identity import read_factory_instance_id
+
+logger = logging.getLogger(__name__)
+
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+SOURCE_KEY = "controller"
+INTERVAL_SECONDS = 30.0
+RECORD_SECONDS = 120  # a normal restart of the controller is shorter
+TELL_SECONDS = 300
+REMIND_SECONDS = 24 * 3600
+SUBJECT = "Time away"
+_WORDS = {"computer": "The computer of the factory restarted.", "sleep": "The computer of the factory slept.",
+          "controller": "The controller of the factory did not run."}
+
+
+class Clocks(NamedTuple):
+    boot_id: UUID | None  # None when it could not be read
+    boot: float  # seconds since the boot, with sleep
+    awake: float  # the same without sleep
+    wall: datetime
+
+
+class Gap(NamedTuple):
+    reason: str
+    before: Clocks
+    after: Clocks
+    seconds: float
+
+    @property
+    def told(self) -> bool:
+        return self.reason == "computer" or self.seconds >= TELL_SECONDS
+
+
+def read_clocks() -> Clocks:
+    """The clocks need no file, so only the boot ID can be missing. Another system than Linux never has one."""
+    try:
+        boot_id = UUID(BOOT_ID.read_text().strip())
+    except (OSError, ValueError):
+        boot_id = None
+    return Clocks(boot_id, time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)),
+                  time.clock_gettime(time.CLOCK_MONOTONIC), datetime.utcnow())
+
+
+def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None:
+    """``unknown``: a controller ran between the two for an unknown time. Then only sleep and a restart are proven."""
+    if before.boot_id != after.boot_id:
+        # The two boots share only the wall clock. The factory was at least away until this boot.
+        return Gap("computer", before, after, max((after.wall - before.wall).total_seconds(), after.boot))
+    away = after.boot - before.boot
+    jump = (after.wall - before.wall).total_seconds() - away
+    if jump >= TELL_SECONDS:
+        logger.warning("The wall clock jumped forward by %.0f seconds. This is not recorded as time away.", jump)
+    slept = away - (after.awake - before.awake)
+    if unknown:
+        away = slept
+    if away < RECORD_SECONDS:
+        return None
+    return Gap("sleep" if slept * 2 >= away else "controller", before, after, away)
+
+
+class TimeAway:
+    def __init__(self, sessions, clocks=read_clocks) -> None:
+        self._sessions, self._clocks = sessions, clocks
+        self._first: Clocks | None = None  # of this controller, until it is compared with the stored note
+        self._last: Clocks | None = None
+        self._found = None  # what this controller found at its start: the note, inbox reads and Mail sessions
+        self._earlier = 0.0  # The counter of elapsed seconds is this plus the seconds since the boot.
+        self._unstored: list[Gap] = []
+
+    async def check(self) -> None:
+        """Note the clocks and store each gap once. A failure is logged, and the next check stores what is missing."""
+        now = self._clocks()
+        if self._last is None:
+            self._first = now
+        else:  # the boot ID cannot change while this controller runs
+            now = now._replace(boot_id=self._last.boot_id or now.boot_id)
+            if gap := find_gap(self._last._replace(boot_id=now.boot_id), now):
+                self._unstored.append(gap)
+        self._last = now
+        try:
+            await self._store(now)
+        except Exception:
+            logger.exception("host_time_away_not_stored")
+
+    async def _store(self, now: Clocks) -> None:
+        async with self._sessions() as db:
+            factory_id = await read_factory_instance_id(db)
+            note = (HostReading.factory_id == factory_id, HostReading.kind == CLOCKS_KIND)
+            if self._first is not None:
+                if self._found is None:  # before anybody can answer
+                    self._found = ((await db.execute(select(HostReading.values, HostReading.observed_at).where(
+                        *note))).first(), *await self._answers_until_now(db))
+                stored = self._found[0]
+                if now.boot_id is None:  # Compare later. The next controller must know that this one ran.
+                    if stored is not None and now is not self._first:
+                        await db.commit()
+                        await db.execute(update(HostReading).where(*note).values(values={**stored[0], "unknown": True}))
+                        await db.commit()
+                    return
+                if stored is not None:
+                    values, wall = stored
+                    before = Clocks(UUID(values["boot_id"]), values["boot"], values["awake"], wall)
+                    self._earlier = values["earlier"]
+                    if gap := find_gap(before, self._first._replace(boot_id=now.boot_id), "unknown" in values):
+                        self._unstored.insert(0, gap)
+                        if gap.reason == "computer":
+                            self._earlier += before.boot + gap.seconds - gap.after.boot
+                self._first = None
+                if not self._unstored:
+                    return  # a start without a gap changes nothing in the database (T-G2)
+            await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
+            values = {"boot_id": str(now.boot_id), "boot": now.boot, "awake": now.awake, "earlier": self._earlier}
+            if not (await db.execute(update(HostReading).where(*note).values(
+                    values=values, observed_at=now.wall))).rowcount:
+                db.add(HostReading(factory_id=factory_id, source_key=SOURCE_KEY, kind=CLOCKS_KIND,
+                                   observed_at=now.wall, values=values))
+            for gap in self._unstored:
+                await self._record(db, factory_id, gap)
+            await self._follow_teams(db, factory_id, now)
+            await db.commit()
+        self._unstored = []
+
+    @staticmethod
+    async def _answers_until_now(db) -> tuple[dict, list]:
+        inbox = {str(member): str(read) for member, read in await db.execute(
+            select(MailTeamMember.id, MailTeamMember.last_inbox_checked_at))}
+        sessions = (await db.execute(select(AgentTeamSlot.preset_id, MailAgentSession.id, MailAgentSession.last_seen_at)
+                    .join(AgentTeamSlot, AgentTeamSlot.id == MailAgentSession.team_slot_id)
+                    .where(MailAgentSession.source == "mcp", MailAgentSession.closed_at.is_(None)))).all()
+        return inbox, sessions
+
+    async def _record(self, db, factory_id: UUID, gap: Gap) -> None:
+        row = HostGap(factory_id=factory_id, kind=gap.reason, ended_at=gap.after.wall,
+                      started_at=gap.after.wall - timedelta(seconds=gap.seconds), boot_id=self._last.boot_id,
+                      previous_boot_id=gap.before.boot_id or self._last.boot_id)
+        db.add(row)
+        await db.flush()
+        _, inbox, sessions = self._found
+        for team in (await db.scalars(select(AgentTeamPreset).order_by(AgentTeamPreset.id))).all():
+            if gap.reason == "computer":  # sleep and a stop of the controller end no agent
+                signs = {str(session): str(sign) for preset, session, sign in sessions if preset == team.id}
+                db.add(HostGapTeam(gap_id=row.id, preset_id=team.id, elapsed=self._earlier + gap.after.boot,
+                                   seen={"inbox": inbox, "sessions": signs}))
+            if gap.told:
+                self._tell(db, "host_time_away", row, team)
+        await db.flush()  # _follow_teams must see this restart: an answer from before it does not count
+
+    async def _follow_teams(self, db, factory_id: UUID, now: Clocks) -> None:
+        """Note which teams are started after a restart of the computer. After 24 hours, remind once of the others."""
+        waiting = (await db.execute(
+            select(HostGapTeam, HostGap, AgentTeamPreset).join(HostGap, HostGap.id == HostGapTeam.gap_id)
+            .join(AgentTeamPreset, AgentTeamPreset.id == HostGapTeam.preset_id)
+            .where(HostGap.factory_id == factory_id, HostGapTeam.started_at.is_(None))
+            .order_by(HostGapTeam.preset_id, HostGap.id))).all()
+        for _, group in groupby(waiting, key=lambda entry: entry[2].id):
+            rows = list(group)
+            team = rows[0][2]
+            owners = set(await db.scalars(select(GithubWorkItem.owner_slot_id).join(
+                TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
+                TeamGithubScope.preset_id == team.id, GithubWorkItem.dispatch_status.in_(_LIVE_ATTEMPT_STATUSES))))
+            if await self._answers(db, team, owners, rows[-1][0].seen):
+                for row, _, _ in rows:
+                    row.started_at, row.seen = now.wall, {}
+                continue
+            reminded = any(row.reminder == "sent" for row, _, _ in rows)
+            for row, gap, _ in rows:
+                if row.reminder is None and self._earlier + now.boot - row.elapsed >= REMIND_SECONDS:
+                    needed = not reminded and (team.autonomy_enabled or bool(owners))
+                    reminded |= needed
+                    sent = needed and self._tell(db, "host_team_not_started", gap, team)
+                    row.reminder = "sent" if sent else "not_needed"
+
+    async def _answers(self, db, team: AgentTeamPreset, owners: set, seen: dict) -> bool:
+        """The Leader and each owner of open work read their inbox since the restart, and their session is connected.
+
+        Both must differ from what was ``seen`` at the restart: the wall clock can be set, so its order proves nothing.
+        A connected session alone is not enough: its heartbeat also comes while the agent waits at a sign-in.
+        """
+        slots = set(await db.scalars(select(AgentTeamSlot.id).where(
+            AgentTeamSlot.preset_id == team.id, AgentTeamSlot.enabled.is_(True))))
+        if team.leader_slot_id not in slots:
+            return False
+        needed = {team.leader_slot_id, *(owners & slots)}
+        now, answered = datetime.utcnow(), set()
+        for session, member in await db.execute(select(MailAgentSession, MailTeamMember).join(
+                MailTeamMember, MailTeamMember.id == MailAgentSession.member_id).where(
+                MailTeamMember.team_slot_id.in_(needed), MailTeamMember.last_inbox_checked_at.is_not(None),
+                MailAgentSession.team_slot_id == MailTeamMember.team_slot_id, MailAgentSession.source == "mcp",
+                MailAgentSession.closed_at.is_(None))):
+            if (seen["inbox"].get(str(member.id)) != str(member.last_inbox_checked_at)
+                    and seen["sessions"].get(str(session.id)) != str(session.last_seen_at)
+                    and agent_mail_service._effective_status(session, now) == "connected"):
+                answered.add(session.team_slot_id)
+        return needed <= answered
+
+    @staticmethod
+    def _tell(db, notice: str, gap: HostGap, team: AgentTeamPreset) -> bool:
+        """Add the message to the Supervisor of the team. It names nothing of the host. False without a Supervisor."""
+        if team.supervisor_actor_id is None:
+            return False
+        started, ended = (f"{value:%Y-%m-%d %H:%M} UTC" for value in (gap.started_at, gap.ended_at))
+        body = f"{_WORDS[gap.kind]} The factory was away from {started} to {ended}. "
+        if notice == "host_team_not_started":
+            body += ("24 hours later the team is still not started: its Leader and each agent with open work must "
+                     "answer. ")
+        elif gap.kind == "computer":
+            body += "The agents of the team ended with it. If the team is in use, start it again. "
+        db.add(MailMessage(
+            kind="message", sender_type="system", audience_type="team_preset", audience_id=str(team.id),
+            subject=SUBJECT, body_markdown=f"{body}This notice grants no authority.",
+            payload={"notice": notice, "gap_id": gap.id, "reason": gap.kind, "started_at": started, "ended_at": ended,
+                     "supervisor_actor_id": team.supervisor_actor_id},
+            delivery_key=f"{notice}:{gap.id}:team:{team.id}"))
+        return True
+
+    async def _run(self, ended: asyncio.Event) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(ended.wait(), INTERVAL_SECONDS)
+                return
+            except TimeoutError:
+                await self.check()
+
+    @asynccontextmanager
+    async def running(self):
+        await self.check()  # before anything that uses the gap starts
+        ended = asyncio.Event()
+        task = asyncio.create_task(self._run(ended), name="host-time-away")
+        try:
+            yield
+        finally:
+            ended.set()
+            await asyncio.wait([task])  # not cancelled, so a write in progress ends
+
+
+time_away = TimeAway(AsyncSessionLocal)

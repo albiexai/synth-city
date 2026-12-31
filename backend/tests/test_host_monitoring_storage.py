@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app import database
 from app.config import settings
 from app.models.database import (
-    Base, FactoryAuditEvent, FactoryInstance, HostGap, HostHold, HostHoldException,
+    Base, FactoryAuditEvent, FactoryInstance, HostGap, HostGapTeam, HostHold, HostHoldException,
     HostLevel, HostReading, Project,
 )
 from app.services.host_monitoring_storage import prepare_host_monitoring_start
@@ -22,7 +22,7 @@ from app.services.instance_identity import install_factory_instance, read_factor
 
 pytestmark = pytest.mark.asyncio
 NOW = datetime(2026, 12, 31, 12)
-HOST_TABLES = [HostReading, HostLevel, HostHold, HostHoldException, HostGap]
+HOST_TABLES = [HostReading, HostLevel, HostHold, HostHoldException, HostGap, HostGapTeam]
 
 
 def sqlite_url(path):
