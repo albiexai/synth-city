@@ -222,7 +222,7 @@ it.each(STATES)('renders the %s state with its text and controls', async (_name,
 
 it('shows the own Supervisor first and lets the user switch to a watch-only terminal', async () => {
   serve({ rows: [
-    session({ id: 9, owner_user_id: 2, preset_id: 11, provider: 'codex-cli', my_role: 'watch' }),
+    session({ id: 9, owner_user_id: 2, preset_id: 11, provider: 'codex-cli', my_role: 'watch', serves: [11] }),
     session({ id: 4, state: 'stopped' }),
     session({ id: 6 }),
   ] })

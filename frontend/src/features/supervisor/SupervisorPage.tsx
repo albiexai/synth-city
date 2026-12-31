@@ -17,7 +17,7 @@ import { FreshStart } from './LinkChatDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
 import { SupervisorTerminal } from './SupervisorTerminal'
 import { UnownedSupervisors } from './UnownedSupervisors'
-import { hasEnded, modeOf, providerLabel, type ChatLink, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
+import { hasEnded, modeOf, providerLabel, servingFact, type ChatLink, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
 import { useSupervisorSessions } from './useSupervisorSessions'
 
 const LEDE = 'Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.'
@@ -139,6 +139,10 @@ export function SupervisorPage() {
     )
   }
 
+  const servingText = (row: SupervisorSession) => {
+    const fact = servingFact(row, teamNames)
+    return `${fact.label.toLowerCase()} ${fact.value}`
+  }
   const ownerOf = (row: SupervisorSession) => ownerNames.get(row.owner_user_id) ?? 'its owner'
   const nameOf = (row: SupervisorSession) => `${teamNames.get(row.preset_id) ?? 'Team'} Supervisor`
   return (
@@ -166,7 +170,7 @@ export function SupervisorPage() {
           <Button type="button" disabled={busy} onClick={() => setDialog({})}><Play className="mr-2 size-4" />Launch</Button>
         </section>
       ) : (
-        <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle}
+        <SupervisorStatusCard session={own} teamNames={teamNames} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle}
           stoppedBy={ownerNames.get(own.stopped_by_admin_id ?? 0) ?? undefined}
           notice={needsFreshStart && <FreshStart busy={busy} onStart={() => void startFresh()} />} />
       )}
@@ -198,7 +202,7 @@ export function SupervisorPage() {
                   <p className="font-semibold">{nameOf(row)}</p>
                   <p className="break-words text-sm text-muted-foreground">
                     {isAdmin && `${ownerNames.get(row.owner_user_id) ?? (users.data ? 'Owner unavailable' : 'Reading owner…')} · `}
-                    {providerLabel(row.provider)} · serves {teamNames.get(row.preset_id) ?? 'a team'}
+                    {providerLabel(row.provider)} · {servingText(row)}
                   </p>
                 </div>
                 <StateBadge session={row} waiting={false} />

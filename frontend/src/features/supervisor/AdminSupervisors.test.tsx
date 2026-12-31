@@ -26,7 +26,7 @@ const session: SupervisorSession = {
 const users = [{ id: 1, display_name: 'Mina Patel' }, { id: 2, display_name: 'Kai Chen' }]
 const unowned = { id: 34, display_name: 'Release helper', last_used_at: null }
 
-function show(refusal?: string, stop?: { status: number; body: unknown; then?: SupervisorSession['state'] }) {
+function show(refusal?: string, stop?: { status: number; body: unknown; then?: SupervisorSession['state'] }, serves?: SupervisorSession['serves']) {
   let assigned = false
   let state = session.state
   const calls: { path: string; method: string; body: RequestInit['body'] }[] = []
@@ -36,8 +36,8 @@ function show(refusal?: string, stop?: { status: number; body: unknown; then?: S
     const method = options?.method ?? 'GET'
     calls.push({ path, method, body: options?.body })
     if (path === 'supervisor-sessions') return Response.json([
-      { ...session, state },
-      { ...session, id: 22, preset_id: 6, owner_user_id: 2, my_role: 'type' },
+      { ...session, state, serves },
+      { ...session, id: 22, preset_id: 6, owner_user_id: 2, my_role: 'type', serves },
       { ...session, id: 23, preset_id: 7, state: 'stopped' },
     ])
     if (path === 'supervisor-sessions/21/stop' && stop) {
@@ -75,6 +75,21 @@ it('shows every running Supervisor with its owner and opens only a watch ticket 
   await user.click(within(admin).getByRole('button', { name: 'Watch Clients Supervisor' }))
   expect(openFixtureTerminal).toHaveBeenLastCalledWith(22, 'watch')
   expect(await screen.findByRole('region', { name: 'Supervisor terminal' })).toHaveTextContent('Watch only')
+})
+
+it.each([
+  { serves: [], label: 'Serves', own: 'no team', row: 'serves no team' },
+  { serves: [7], label: 'Serves', own: 'Docs', row: 'serves Docs' },
+  { serves: [5, 7], label: 'Serves', own: 'Release, Docs', row: 'serves Release, Docs' },
+  { serves: undefined, label: 'Launched for', own: 'Clients', row: 'launched for Release' },
+  { serves: null, label: 'Launched for', own: 'Clients', row: 'launched for Release' },
+  { serves: [99], label: 'Serves', own: 'Team #99', row: 'serves Team #99' },
+])('shows $row with the corresponding owner card fact', async ({ serves, label, own, row }) => {
+  show(undefined, undefined, serves)
+  const admin = await screen.findByRole('region', { name: 'Every Supervisor' })
+  expect(await within(admin).findByText(`Mina Patel · Claude Code · ${row}`)).toBeInTheDocument()
+  const card = await screen.findByRole('region', { name: 'Supervisor status: Your Supervisor' })
+  expect(within(card).getByText(label).nextElementSibling?.textContent).toBe(own)
 })
 
 it.each([
