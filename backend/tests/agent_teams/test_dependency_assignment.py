@@ -11,19 +11,21 @@ import pytest
 from sqlalchemy import select
 
 from app.models.database import AgentTeamPreset, AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope
-from app.services import dependency_facts, dependency_gate, github_coordination_service
+from app.services import dependency_facts, dependency_gate, github_coordination_service, host_settings
 from app.services.agent_mail_service import agent_mail_service
 from app.services.dependency_rules import BaseTarget
 from app.services.github_dispatch_scheduler import GithubDispatchScheduler
 from app.services.github_dispatch_service import github_dispatch_service
+from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.test_delivery_records import JANUARY, _item, _merge
-from tests.agent_teams.test_dependency_poll import AREA, ISSUES, MARK, READY, reason, team  # noqa: F401 - with the fixture
+from tests.agent_teams.test_dependency_poll import AREA, ISSUES, MARK, READY, STAGES, reason, team  # noqa: F401 - with the fixture
 from tests.agent_teams.test_dependency_start_check import other_team
 from tests.agent_teams.test_dependency_start_dispatch import lease
 from tests.agent_teams.test_github_dispatch_service import (  # noqa: F401 - the fixtures
     host_has_enough_memory, no_discovered_panes,
 )
 from tests.agent_teams.test_repository_identity import store  # noqa: F401 - the fixture
+from tests.test_host_levels import CRITICAL, WARNING, clock, disk, unknown, watch  # noqa: F401
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
@@ -308,3 +310,193 @@ async def test_no_request_under_the_lock(team, start, monkeypatch):  # noqa: F81
 
     assert seen[0] == seen[1] and seen[0][0] is not None
     assert (found.briefs, found.launches) == ([1], 1)
+
+
+# #3444: exercise the real in-memory levels without ever storing their readings.
+@pytest.fixture
+def host_watch(watch, monkeypatch):
+    monkeypatch.setattr("app.services.github_dispatch_service.host_levels", watch, raising=False)
+    return watch
+
+
+async def test_host_hold_queues_and_recovers(team, start, host_watch):
+    await team.reserve(1)
+    team.github.listed = {1: []}
+    host_watch.read(disk(**CRITICAL))
+    row = (await team.poll())[1]
+    assert (row.dispatch_status, row.pending_reason, row.owner_slot_id, row.first_brief_at) == (
+        "pending", "queued_low_disk", None, None)
+    assert (await lease(team)) == (None, None)
+    assert team.stages == STAGES
+    host_watch.read(unknown())
+    assert (await start()).launches == 0
+    for _ in range(5):
+        host_watch.read(disk())
+    waiting = await start()
+    assert waiting.launches == 0 and waiting.rows[1].pending_reason == "queued_low_disk"
+    host_watch.read(disk())  # five better minutes after the first healthy reading
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+    acquired = await lease(team)
+    assert acquired.leased_item_id == found.rows[1].id
+    assert (await start()).briefs == [1] and await lease(team) == acquired
+
+
+@pytest.mark.parametrize("reading", ["warning", "unknown", "disabled"])
+async def test_host_warning_or_unknown_does_not_hold(team, start, host_watch, monkeypatch, reading):
+    team.github.listed = {1: []}
+    if reading == "disabled":
+        monkeypatch.setattr(host_settings, "_overrides", {"hold_free_space": False})
+    host_watch.read(unknown() if reading == "unknown" else disk(**(WARNING if reading == "warning" else CRITICAL)))
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+
+
+async def test_host_restore_waits(team, start, host_watch):
+    team.github.listed = {1: []}
+    host_watch._restoring = True
+    found = await start()
+    assert not host_watch.holds().held
+    assert (found.rows[1].dispatch_status, found.rows[1].pending_reason, found.briefs, found.launches) == (
+        "pending", "queued_low_disk", [], 0)
+    host_watch._end_restoring()
+    assert (await start()).briefs == [1]
+
+
+async def test_host_restore_note_clears_on_other_wait(team, start, host_watch, monkeypatch):
+    team.github.listed = {1: []}
+    host_watch._restoring = True
+    row = (await start()).rows[1]
+    assert row.pending_reason == "queued_low_disk" and row.status_note == "Restoring host holds"
+    host_watch._end_restoring()
+    monkeypatch.setattr(github_dispatch_service, "scope_active_count", AsyncMock(return_value=100))
+    row = (await start()).rows[1]
+    assert (row.pending_reason, row.status_note) == ("queued_repo_cap", None)
+
+
+@pytest.mark.parametrize("signal", ["disk", "memory", "restoring"])
+@pytest.mark.parametrize("phase", ["github", "workspace", "brief", "staged-mail"])
+async def test_host_hold_during_first_start(team, start, host_watch, monkeypatch, signal, phase):
+    team.github.listed = {1: []}
+    memory = 999_999
+    fired = False
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: memory)
+    wakes = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", wakes)
+
+    async def hold(*_args, **_kwargs):
+        nonlocal fired, memory
+        if not fired:
+            fired = True
+            if signal == "disk":
+                host_watch.read(disk(**CRITICAL))
+            elif signal == "restoring":
+                host_watch._restoring = True
+            else:
+                memory = 1
+
+    if phase == "github":
+        team.github.during[f"{ISSUES}/1"] = hold
+    elif phase == "workspace":
+        configure = github_workspace_service.configure_dispatch_worktree
+
+        async def prepare(*args, **kwargs):
+            await configure(*args, **kwargs)
+            await hold()
+
+        monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", prepare)
+    elif phase == "staged-mail":
+        send = agent_mail_service.send_message
+
+        async def staged(db, request, **kwargs):
+            message = await send(db, request, **kwargs)
+            if request.subject == "Autonomous dispatch: issue #1":
+                assert not kwargs["commit"]
+                await hold()
+            return message
+
+        monkeypatch.setattr(agent_mail_service, "send_message", staged)
+    found = await start(hold if phase == "brief" else None)
+    row = found.rows[1]
+    assert fired
+    assert (row.dispatch_status, row.pending_reason, row.first_brief_at, row.brief_message_id) == (
+        "pending", "queued_low_memory" if signal == "memory" else "queued_low_disk", None, None)
+    if signal == "restoring":
+        assert row.status_note == "Restoring host holds" and not host_watch.holds().held
+    assert (row.owner_slot_id, row.dispatch_nonce, await lease(team)) == (None, None, (None, None))
+    assert (found.briefs, found.launches) == ([], 0)
+    assert not any("Autonomous dispatch: issue #1" in call.kwargs.get("nudge_prompt", "") for call in wakes.call_args_list)
+    memory = 999_999
+    if signal == "restoring":
+        host_watch._end_restoring()
+    for _ in range(6):
+        host_watch.read(disk())
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+    assert (await lease(team)).leased_item_id == found.rows[1].id
+    assert (await start()).briefs == [1]
+    assert sum("Autonomous dispatch: issue #1" in call.kwargs.get("nudge_prompt", "") for call in wakes.call_args_list) == 1
+
+
+async def test_host_hold_keeps_started_reservation(team, start, host_watch):
+    team.github.listed = {1: []}
+    before = (await start()).rows[1]
+    acquisition = await lease(team)
+    host_watch.read(disk(**CRITICAL))
+    await team.change(GithubWorkItem, before.id, dispatch_status="pending")
+    found = await start()
+    row = found.rows[1]
+    assert (row.dispatch_status, row.dispatch_nonce, row.first_brief_at, found.briefs) == (
+        "dispatched", before.dispatch_nonce, before.first_brief_at, [1])
+    assert await lease(team) == acquisition
+
+
+async def test_host_hold_survives_failed_queue_write(team, host_watch, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+    from app.services import unstarted_release
+
+    team.github.listed = {1: []}
+    host_watch.read(disk(**CRITICAL))
+    monkeypatch.setattr(unstarted_release, "release_unstarted", AsyncMock(
+        side_effect=OperationalError("UPDATE", {}, Exception("synthetic database write failure"))))
+    row = (await team.poll())[1]
+    assert row.dispatch_status == "pending" and row.first_brief_at is None
+    assert team.stages == STAGES
+    assert await lease(team) == (None, None)
+
+
+async def test_host_hold_after_commit_does_not_repeat_or_release_brief(team, start, host_watch, monkeypatch):
+    team.github.listed = {1: []}
+
+    async def wake(*args, **kwargs):
+        if "Autonomous dispatch: issue #1" in kwargs.get("nudge_prompt", ""):
+            host_watch.read(disk(**CRITICAL))
+        return []
+
+    monkeypatch.setattr(agent_mail_service, "auto_nudge_members", wake)
+    found = await start()
+    row = found.rows[1]
+    assert row.first_brief_at and row.brief_message_id and host_watch.holds().held
+    assert (found.briefs, found.launches, row.dispatch_status) == ([1], 1, "dispatched")
+    acquired = await lease(team)
+    again = await start()
+    assert (again.briefs, again.launches, await lease(team)) == ([1], 0, acquired)
+
+
+async def test_host_hold_with_operator_hold_keeps_reservation(team, start, host_watch, monkeypatch):
+    team.github.listed = {1: []}
+    send = agent_mail_service.send_message
+
+    async def staged(db, request, **kwargs):
+        message = await send(db, request, **kwargs)
+        if request.subject == "Autonomous dispatch: issue #1":
+            host_watch.read(disk(**CRITICAL))
+            monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold")
+        return message
+
+    monkeypatch.setattr(agent_mail_service, "send_message", staged)
+    found = await start()
+    row = found.rows[1]
+    assert (found.briefs, found.launches, row.dispatch_status, row.first_brief_at) == ([], 0, "pending", None)
+    assert row.owner_slot_id == team.ids.builder and row.dispatch_nonce
+    assert (await lease(team)).leased_item_id == row.id

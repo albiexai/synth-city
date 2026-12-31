@@ -78,12 +78,14 @@ from app.services.github_workspace_service import (
     GithubWorkspaceRemoteError,
     github_workspace_service,
 )
+from app.services.host_levels import host_levels
 from app.utils.json_columns import same_value
 
 if TYPE_CHECKING:
     from app.services.dependency_gate import GateRound, StartCheck
     from app.services.dependency_hold_service import WaitingItem
     from app.services.dependency_rules import Evaluation
+    from app.services.unstarted_release import Reservation
 
 LEASE_RELEASE_REMINDER_CAP = 4
 HANDOFF_QUEUE_TTL = timedelta(minutes=30)
@@ -96,6 +98,7 @@ def release_reminder_delay(grace: int, count: int) -> int:
 
 # The release of an unstarted reservation failed (DP-D7c). Such an item is released before anything may send it.
 WORKSPACE_NOT_RELEASED = "workspace_not_released"
+RESTORING_HOST_HOLDS_NOTE = "Restoring host holds"
 _DATETIME_TYPE = datetime
 
 _BUSY_STATUSES = ("dispatched", "verifying")
@@ -415,9 +418,10 @@ class BriefNotStored(RuntimeError):
 class StartRefused(Exception):
     """Something that the start check relied on changed before the brief was stored. Nothing was sent or launched."""
 
-    def __init__(self, evaluation: Evaluation | None = None):
+    def __init__(self, evaluation: Evaluation | None = None, *, host_reason: str | None = None):
         super().__init__("The start is not current")
         self.evaluation = evaluation  # the new decision, when it is another one
+        self.host_reason = host_reason
 
 
 @dataclass(frozen=True)
@@ -1563,6 +1567,36 @@ class GithubDispatchService:
             ).scalar_one()
         )
 
+    def _host_wait_reason(self, *, new_start: bool = True) -> str | None:
+        if new_start:
+            holds = host_levels.holds()
+            if holds.restoring or holds.held:
+                return "queued_low_disk"
+        available = self._available_memory_mb()
+        policy = host_settings.current()
+        if policy.hold_memory and available is not None and available < policy.memory_min_mb:
+            return "queued_low_memory"
+        return None
+
+    async def _refuse_host_start(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,
+        reservation: Reservation, reason: str,
+    ) -> None:
+        from app.services.github_coordination_service import hold_code
+        from app.services.unstarted_release import release_unstarted
+
+        if hold_code():  # retain the existing operator hold semantics
+            if reservation.own_claim:
+                await self._refuse_brief(db, scope, item, reservation.identity, None)
+            return
+        if reason == "queued_low_disk":
+            await release_unstarted(db, scope, reservation, then=dict(
+                dispatch_status="pending", pending_reason="queued_low_disk",
+                status_note=RESTORING_HOST_HOLDS_NOTE if host_levels.holds().restoring else None))
+        elif reason == "queued_low_memory":
+            await release_unstarted(db, scope, reservation, then=dict(
+                dispatch_status="pending", pending_reason="queued_low_memory", status_note=None))
+
     def _available_memory_mb(self) -> int | None:
         try:
             with open("/proc/meminfo", encoding="utf-8") as meminfo:
@@ -1709,6 +1743,8 @@ class GithubDispatchService:
         *, gate_round: GateRound,
     ) -> None:
         """``gate_round``: only what the dependency gate let go in this round starts, and each issue is read again."""
+        from app.services.dependency_hold_service import waiting_item
+
         launcher = launcher or agent_team_service.launch
         ready, polled = gate_round.ready, _what_is_polled(scope)
         issue_details_by_number = {**ready.confirmed, **ready.listed}
@@ -1816,15 +1852,19 @@ class GithubDispatchService:
             if item.status_note == OTHER_FACTORY_NOTE:
                 await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
                 await db.commit()
-            available_memory_mb = self._available_memory_mb()
-            policy = host_settings.current()
-            if (
-                policy.hold_memory and available_memory_mb is not None
-                and available_memory_mb < policy.memory_min_mb
-            ):
-                await self._update_current_item(db, item, pending_identity, pending_reason="queued_low_memory")
-                await db.commit()
+            host_reason = self._host_wait_reason(new_start=item.first_brief_at is None)
+            if host_reason is not None:
+                if item.first_brief_at is not None:  # retain the existing early memory gate for retries
+                    await self._update_current_item(db, item, pending_identity, pending_reason="queued_low_memory")
+                    await db.commit()
+                else:
+                    waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
+                    await self._store_refusal(db, waiting, self._refuse_host_start(
+                        db, scope, item, replace(waiting.reservation, identity=pending_identity), host_reason))
                 continue
+            if item.status_note == RESTORING_HOST_HOLDS_NOTE:
+                await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
+                await db.commit()
             try:
                 state = attempt_state(item)
             except PartiallyPreparedAttempt as exc:
@@ -1885,7 +1925,6 @@ class GithubDispatchService:
                 await db.commit()
                 continue
             from app.services.dependency_gate import check_start, check_workspace
-            from app.services.dependency_hold_service import waiting_item
 
             # GitHub is asked only about an item that can start now. The claim looks at both again.
             if await self.slot_is_busy(db, owner_slot_id, exclude_item_id=item.id):
@@ -1912,6 +1951,10 @@ class GithubDispatchService:
                 return  # the answer can be about an issue of another repository
             if check.outcome != "start":
                 await self._store_refusal(db, waiting, self._refuse_start(db, scope, item, waiting, check))
+                continue
+            if not waiting.started and (host_reason := self._host_wait_reason()) is not None:
+                await self._store_refusal(db, waiting, self._refuse_host_start(
+                    db, scope, item, waiting.reservation, host_reason))
                 continue
             issue_details_by_number[item.issue_number] = check.issue  # for the brief
             # Claim before acquire/reset/configure. A second invocation cannot
@@ -2061,8 +2104,14 @@ class GithubDispatchService:
                     ),
                 )
             except StartRefused as refusal:
-                await self._store_refusal(
-                    db, waiting, self._refuse_brief(db, scope, item, prepared_identity, refusal.evaluation))
+                if refusal.host_reason is not None:
+                    reservation = replace(waiting.reservation, identity=prepared_identity, owner_slot_id=attempt.owner_slot_id,
+                                          acquisition=(acquisition[0], *acquisition[2:]), own_claim=True)
+                    await self._store_refusal(db, waiting, self._refuse_host_start(
+                        db, scope, item, reservation, refusal.host_reason))
+                else:
+                    await self._store_refusal(
+                        db, waiting, self._refuse_brief(db, scope, item, prepared_identity, refusal.evaluation))
                 continue
             except (BriefNotStored, ValueError) as error:
                 if isinstance(error, BriefNotStored) and item.first_brief_at is None:
@@ -2719,6 +2768,9 @@ class GithubDispatchService:
             if start is not None and not await self._confirm_start(db, item, identity, start):
                 await db.commit()
                 return
+            first_start = start is not None and item.first_brief_at is None
+            if first_start and (host_reason := self._host_wait_reason()) is not None:
+                raise StartRefused(host_reason=host_reason)
             # This commits the member row, or keeps the lock of the decision, and then takes the item's writer lock. It
             # must come before the Mail: SQLite commits a savepoint that opened its transaction, so the Mail alone
             # would become visible.
@@ -2747,6 +2799,9 @@ class GithubDispatchService:
                 commit=False,
             )
             item.brief_message_id = message.id
+            # The Mail and first-start marker are still uncommitted. A late hold rolls both back.
+            if first_start and (host_reason := self._host_wait_reason()) is not None:
+                raise StartRefused(host_reason=host_reason)
             sent = True
             await db.commit()
         except StartRefused as refusal:
