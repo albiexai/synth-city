@@ -51,7 +51,7 @@ SAFE_VALUE_FIELDS = {
     "continuation_allowed_reasons", "verifier_roles",
     # R05: every audited finite scope policy setting. Command hints and
     # templates are free text that can hold commands; they stay excluded.
-    "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries",
+    "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries", "max_review_rounds",
     "max_auto_merges_per_day", "max_build_parallelism", "builds_out_of_tree",
     "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "review_hold_label", "github_auth_mode",
     "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
@@ -60,7 +60,7 @@ SAFE_VALUE_FIELDS = {
     "github_owner_idle_timeout_seconds", "github_nudge_grace_seconds",
     "wake_followup_enabled", "wake_followup_delay_seconds",
     "origin_kind", "previous_scope_revision", "review_id", "reviewer_member_id",
-    "head_sha", "verdict", "outcome",
+    "head_sha", "verdict", "outcome", "rounds", "additional_rounds", "follow_up_issue",
     "target_milestone", "superseding_pr_number", "merge_commit_sha", "parent_check",
     # #945: a campaign change stores the milestone title and only the number of planned decisions.
     "backlog_milestone", "planned_decisions_count",

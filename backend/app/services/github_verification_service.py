@@ -1215,8 +1215,11 @@ class GithubVerificationService:
         *,
         client: GithubClient | None = None,
     ) -> None:
+        from app.services.github_review_round_service import warn_before_first_round, wake_review_notices
+
         pr_number = self._pull_number(pull)
         head_sha = self._head_sha(pull)
+        new_pull = item.pr_number != pr_number
         awaiting_amendment_completion = False
         if (verdict == "open" and item.issue_type != "design" and item.pr_number in (None, pr_number)
                 and item.dispatch_status == "dispatched" and item.ack_received_at is not None):
@@ -1261,7 +1264,9 @@ class GithubVerificationService:
         elif not awaiting_amendment_completion:
             item.dispatch_status = "verifying"
             item.status_note = None
+        notices = await warn_before_first_round(db, item, scope) if new_pull and item.issue_type == "code" else []
         await db.commit()
+        await wake_review_notices(db, notices)
         if client is not None:
             await self._refresh_initial_path_readiness(db, scope, item, pull, client)
 

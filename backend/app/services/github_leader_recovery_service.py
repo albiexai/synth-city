@@ -34,7 +34,7 @@ from app.services.github_terminal_revision_service import (
     TERMINAL_ITEMS, finalize_merged_item, finalize_merged_preview,
 )
 from app.services.github_workspace_service import (
-    GithubWorkspaceConfigError, GithubWorkspaceCredentialRevokeError, github_workspace_service,
+    GithubWorkspaceConfigError, GithubWorkspaceCredentialRevokeError, github_workspace_service, retained_review_stop,
 )
 from app.services.operations_health_service import record_uncovered_notice
 from app.services.supervisor_ownership import owned_actor_allows_team
@@ -535,6 +535,8 @@ async def release_workspace(db, item, session, *, workspace_id, expected_leased_
         raise LeaderRecoveryError("workspace_lease_changed")
     if item_status not in TERMINAL_ITEMS:
         raise LeaderRecoveryError("item_not_terminal")
+    if await db.scalar(select(GithubWorkItem.id).where(GithubWorkItem.id == ctx.item_id, retained_review_stop())):
+        raise LeaderRecoveryError("review_rounds_exhausted")
     # Stricter than the operator route: a real inspection of every workspace kind; dirty, unpublished or unreadable refuses.
     if await github_workspace_service.delegated_release_blocker(scope, workspace, item):
         raise LeaderRecoveryError("workspace_not_clean")
@@ -556,6 +558,11 @@ async def release_workspace(db, item, session, *, workspace_id, expected_leased_
 
     async def guarded():
         await _assert_authority(db, ctx, terminal=True)
+        claimed = await db.execute(update(GithubWorkItem).where(
+            GithubWorkItem.id == ctx.item_id, ~retained_review_stop(),
+        ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
+        if claimed.rowcount != 1:
+            raise LeaderRecoveryError("review_rounds_exhausted")
         # The done row is written inside the writer transaction that clears the lease and records the release
         # audit: the service's rollback reverts it on any failure and its commit makes it durable with the release.
         # A repeated fence matches no executing row any more, so it must find this attempt's own done row.

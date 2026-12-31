@@ -105,6 +105,8 @@ async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_s
     if (verdict not in VERDICTS or review_kind not in ("general", "security")
             or not isinstance(summary, str) or not summary.strip()):
         raise GithubApprovalError("structured_review_required", status_code=400)
+    from app.services.github_review_round_service import REVIEW_LIMIT, record_review, wake_review_notices
+
     validate_review_cause_request(verdict, cause, corrections)
     if (item.dispatch_nonce != dispatch_nonce or item.pr_number is None or not isinstance(head_sha, str)
             or not re.fullmatch(r"[0-9a-f]{40}", head_sha)):
@@ -179,10 +181,20 @@ async def record_head_review(db, item: GithubWorkItem, *, dispatch_nonce, head_s
         review_kind=review_kind,
         verdict=verdict, summary=summary.strip(), evidence_url=evidence_url, cause=cause, cause_options=cause_options)
     db.add(fact)
-    item.status_note = (f"Reviewer accepted head {_short(head_sha)}; merge gates still apply." if verdict == "accepted"
-                        else f"Reviewer requires changes at head {_short(head_sha)}.")
+    await db.flush()
+    try:
+        notices = await record_review(db, item, scope, fact, pull, source="head")
+    except GithubApprovalError:
+        await db.rollback()
+        raise
+    if item.escalation_reason != REVIEW_LIMIT:
+        item.status_note = (f"Reviewer accepted head {_short(head_sha)}; merge gates still apply." if verdict == "accepted"
+                            else f"Reviewer requires changes at head {_short(head_sha)}.")
     item.updated_at = now
     await db.commit()
+    await wake_review_notices(db, notices)
+    if notices:
+        await db.refresh(fact)
     return fact
 
 
@@ -197,6 +209,8 @@ async def gate_note(db, scope: TeamGithubScope, item: GithubWorkItem, head_sha, 
     The work item identity and every fact are read fresh, so a second connection's change is never hidden by a
     cached object.
     """
+    from app.services.github_review_round_service import REVIEW_LIMIT
+
     head = _short(head_sha)
     expected_pr, expected_nonce, expected_scope = (
         identity if identity is not None else (item.pr_number, item.dispatch_nonce, item.scope_id))
@@ -207,6 +221,9 @@ async def gate_note(db, scope: TeamGithubScope, item: GithubWorkItem, head_sha, 
             or fresh.scope_id != expected_scope):
         await db.refresh(item)
         return "The pull request or attempt changed during verification; re-verifying before auto-merge."
+    reason = await db.scalar(select(GithubWorkItem.escalation_reason).where(GithubWorkItem.id == item.id))
+    if reason == REVIEW_LIMIT:
+        return "Review round limit exceeded; an operator decision is required."
     base = (GithubHeadReview.work_item_id == item.id, GithubHeadReview.dispatch_nonce == expected_nonce,
             GithubHeadReview.pr_number == expected_pr, GithubHeadReview.status == "active")
     latest = await db.scalar(select(GithubHeadReview).where(*base, GithubHeadReview.head_sha == head_sha)

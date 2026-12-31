@@ -515,6 +515,9 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
     ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/end-stopped"): Authority(
         "team_director", (("preset", "preset_id"), ("work_item", "item_id")), allow_admin_without_directorship=True,
     ),
+    ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/review-round-decision"): Authority(
+        "team_director", (("preset", "preset_id"), ("work_item", "item_id")), allow_admin_without_directorship=True,
+    ),
     ("POST", "/agent-teams/presets/{preset_id}/work-items/{item_id}/terminal-revisions/{revision_id}/reconcile"): Authority(
         "admin", (("preset", "preset_id"), ("work_item", "item_id")),
     ),

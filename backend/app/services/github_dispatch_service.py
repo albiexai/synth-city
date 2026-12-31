@@ -69,7 +69,7 @@ from app.services.github_terminal_revision_service import TerminalRevisionContex
 from app.services.session_recovery import recover_session
 from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
-    _RELEASABLE_STATUSES,
+    _RELEASABLE_STATUSES, retained_review_stop,
     GithubWorkspaceConfigError,
     GithubWorkspaceCredentialRevokeError,
     GithubWorkspaceRemoteError,
@@ -247,6 +247,7 @@ ESCALATION_REASONS = frozenset(
         "owner_observation_unavailable",
         "integration_update_conflict",
         "retry_count_exhausted",
+        "review_rounds_exhausted",
         "continuation_revision_exhausted",
         "amendment_budget_exhausted",
         "continuation_budget_exhausted",
@@ -4595,7 +4596,7 @@ class GithubDispatchService:
     def lease_must_end() -> ColumnElement[bool]:
         """A stopped item, or an unstarted one whose release failed. Another pending item keeps its lease in silence."""
         return or_(
-            GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+            and_(GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES), ~retained_review_stop()),
             and_(GithubWorkItem.dispatch_status == "pending", GithubWorkItem.pending_reason == WORKSPACE_NOT_RELEASED),
         )
 

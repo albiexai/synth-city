@@ -162,6 +162,7 @@ async def _lock_item(db: AsyncSession, scope_id: int, work_item_id: int) -> Gith
 
 async def record_disposition(
     db: AsyncSession, *, scope_id: int, work_item_id: int, request: WorkItemDispositionRequest, actor: dict,
+    review_limit_split: bool = False,
 ) -> WorkItemDispositionResult:
     """GitHub's links hold pending work, so a pending item takes no new "waiting" mark."""
     from app.services.github_coordination_service import CoordinationError
@@ -195,9 +196,13 @@ async def record_disposition(
         raise CoordinationError("use_blocked_by_link", message=(
             f"This item has not started. Open issue #{item.issue_number} on GitHub and add 'blocked by #{blocker}'. "
             f"The factory holds it until #{blocker} is delivered."))
-    if item.retry_requested_at is not None or await db.scalar(
+    # Only the exact-head review decision route can split a retained workspace.
+    split_retained_review = (
+        review_limit_split and request.kind == "split" and item.escalation_reason == "review_rounds_exhausted"
+    )
+    if item.retry_requested_at is not None or (not split_retained_review and await db.scalar(
         select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == work_item_id).limit(1)
-    ) is not None:
+    ) is not None):
         raise CoordinationError("disposition_work_item_reserved")
 
     if is_new:
@@ -215,6 +220,9 @@ async def record_disposition(
             item.dependency_hold = item.dependency_checked_at = None
         item.updated_at = now
     display_state = (await load_display_states(db, [item]))[work_item_id]
+    if split_retained_review:
+        from app.services.github_end_stopped_item_service import _assert_not_paused
+        await _assert_not_paused(db, item.id)
     await db.commit()
     return WorkItemDispositionResult(display_state=display_state, audit_event_id=event_id)
 

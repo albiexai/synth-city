@@ -169,6 +169,7 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
         <Row label="Work at the same time">{scope.max_concurrent_dispatched} {scope.max_concurrent_dispatched === 1 ? 'issue' : 'issues'}</Row>
         <Row label="Review rounds">up to {scope.max_approval_rounds}</Row>
         <Row label="Verification retries">up to {scope.max_verification_retries}</Row>
+        <Row label="Review rounds">{scope.max_review_rounds ?? 'No limit'}</Row>
         {scope.merge_policy === 'auto' && (
           <Row label="Automatic merges a day">
             {typeof scope.auto_merges_last_24h === 'number'

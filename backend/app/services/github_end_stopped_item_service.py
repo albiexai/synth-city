@@ -16,6 +16,7 @@ from app.services import decision_wait_service as decision_waits
 from app.services import factory_audit_service as audit
 from app.services.github_approval_service import GithubApprovalError, github_approval_service
 from app.services.github_client import GithubClientResponseError, github_client
+from app.services.github_app_auth_service import GithubAppAuthError
 from app.services.github_coordination_service import hold_code
 from app.services.github_terminal_revision_service import TERMINAL_REVISIONS
 from app.services.github_workspace_service import (
@@ -31,7 +32,8 @@ class EndStoppedItemRequest(BaseModel):
     operation_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,100}$")
     expected_dispatch_generation: str | None = Field(pattern=r"^[0-9a-f]{64}$")
     expected_scope_revision: int = Field(ge=0)
-    outcome: Literal["deferred", "superseded"]
+    outcome: Literal["deferred", "superseded", "ended"]
+    expected_head_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     reason: str = Field(min_length=1, max_length=240)
     target_milestone: str | None = Field(default=None, min_length=1, max_length=120)
     superseding_pr_number: int | None = Field(default=None, gt=0)
@@ -40,9 +42,11 @@ class EndStoppedItemRequest(BaseModel):
     def check_destination(self):
         if self.outcome == "deferred":
             valid = self.target_milestone is not None and self.superseding_pr_number is None
-        else:
+        elif self.outcome == "superseded":
             valid = self.superseding_pr_number is not None and self.target_milestone is None
-        if not valid:
+        else:
+            valid = self.superseding_pr_number is None and self.target_milestone is None
+        if not valid or (self.expected_head_sha is not None) != (self.outcome == "ended"):
             raise ValueError("supply exactly the destination for the selected outcome")
         return self
 
@@ -57,7 +61,7 @@ async def _delivery_evidence(scope, item, number):
         pull = await github_client.get_pull(scope.repo_owner, scope.repo_name, number, token=token)
         base_ref = await github_verification_service.normalize_base_ref(
             scope, github_client, token=token, base_ref=item.dispatch_base_ref)
-    except (GithubApprovalError, GithubClientResponseError, httpx.HTTPError):
+    except (GithubApprovalError, GithubAppAuthError, GithubClientResponseError, httpx.HTTPError):
         raise ValueError("superseding_pr_unreadable") from None
 
     base = pull.get("base")
@@ -104,7 +108,11 @@ async def end_stopped_item(
     """
     item_id, scope_id = item.id, item.scope_id
     operation_id = f"end_stopped_item:{request.operation_id}"
-    request_sha = digest([item_id, scope_id, item.created_at.isoformat(), request.model_dump(mode="json")])
+    # Keep the existing operation fingerprint for callers of the two older outcomes.
+    fields = request.model_dump(mode="json")
+    if request.outcome != "ended":
+        fields.pop("expected_head_sha")
+    request_sha = digest([item_id, scope_id, item.created_at.isoformat(), fields])
 
     async def replayed():
         previous = await db.scalar(select(GithubMaintenanceEvent).where(
@@ -129,6 +137,20 @@ async def end_stopped_item(
     if item.dispatch_status not in ATTENTION_STATUSES and not unstarted:
         raise ValueError("item_not_stopped")
 
+    async def verify_review_end():
+        if request.outcome != "ended":
+            return
+        from app.services.github_review_round_service import REVIEW_LIMIT, _read_decision_head, _state
+
+        if item.escalation_reason != REVIEW_LIMIT or _state(item).get("stop_head") != request.expected_head_sha:
+            raise ValueError("review_round_context_changed")
+        try:
+            token = await github_approval_service.github_read_token(scope)
+            await _read_decision_head(scope, item, request.expected_head_sha, token)
+        except (GithubApprovalError, GithubAppAuthError, GithubClientResponseError, httpx.HTTPError):
+            raise ValueError("review_round_context_changed") from None
+
+    await verify_review_end()
     identity_fields = (
         "scope_id", "dispatch_nonce", "dispatch_status", "escalation_reason", "launch_id", "owner_slot_id",
         "handoff_state", "handoff_target_slot_id", "approval_round_count", "active_scope_revision",
@@ -141,14 +163,21 @@ async def end_stopped_item(
     original_status = item.dispatch_status
     conditions = [GithubWorkItem.id == item_id, *(
         getattr(GithubWorkItem, field) == getattr(item, field) for field in identity_fields), *only_if]
+    if request.outcome == "ended":
+        conditions.append(GithubWorkItem.review_round_state["stop_head"].as_string() == request.expected_head_sha)
     workspace = await github_workspace_service.get_leased_workspace(db, item_id)
     if unstarted and workspace is not None:
         raise ValueError("item_not_stopped")
-    evidence = ({"target_milestone": request.target_milestone} if request.outcome == "deferred"
-                else await _delivery_evidence(scope, item, request.superseding_pr_number))
     reason = audit.sanitize_reason(request.reason)
-    destination = (f"Deferred to {audit.sanitize_text(request.target_milestone)}"
-                   if request.outcome == "deferred" else f"Superseded by PR #{request.superseding_pr_number}")
+    if request.outcome == "deferred":
+        evidence = {"target_milestone": request.target_milestone}
+        destination = f"Deferred to {audit.sanitize_text(request.target_milestone)}"
+    elif request.outcome == "superseded":
+        evidence = await _delivery_evidence(scope, item, request.superseding_pr_number)
+        destination = f"Superseded by PR #{request.superseding_pr_number}"
+    else:
+        evidence = {"head_sha": request.expected_head_sha}
+        destination = "Ended at the review-round limit"
     if workspace is not None and await github_workspace_service.delegated_release_blocker(scope, workspace, item):
         raise ValueError("workspace_not_clean")
 
@@ -161,6 +190,7 @@ async def end_stopped_item(
             await before_commit()
         if applied:
             return
+        await verify_review_end()
         now = datetime.utcnow()
         claim = await db.execute(update(GithubWorkItem).where(*conditions,
             ~exists().where(GithubWorkspace.leased_item_id == item_id))
