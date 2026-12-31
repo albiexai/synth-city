@@ -894,3 +894,93 @@ async def test_the_same_decision_sent_again_during_the_reads_is_one_decision(mon
         assert [row["status"] for row in again] == ["decided"]
         assert response.json()["status"] == "already_decided", response.text
         assert len((await db.scalars(select(GithubMaintenanceEvent))).all()) == 1
+
+
+AGAIN = [("split", True, 1), ("split", True, 2), ("split", False, 1), ("split", False, 2),
+         ("end_stopped", True, 1), ("end_stopped", False, 1)]
+
+
+async def sent_again_during_a_read(db, monkeypatch, tmp_path, outcome, leased, at, *, change=None, after=None):
+    """The request, and the same request that finishes during its ``at``-th read of the pull request."""
+    if leased:
+        case, _ = await stopped_route_case(db, monkeypatch, tmp_path)
+    else:
+        case = await stopped_case(db, monkeypatch)
+    item_id, scope_id, first, pulls = case.item.id, case.scope.id, [], []
+
+    async def send_again(read):
+        if read != "pull":
+            return
+        pulls.append(read)
+        if len(pulls) != at:
+            return
+        async with async_sessionmaker(db.bind, expire_on_commit=False)() as other:
+            item, scope = await other.get(GithubWorkItem, item_id), await other.get(TeamGithubScope, scope_id)
+            if outcome == "split":
+                request = decision(case, outcome).model_copy(update=change or {})
+                first.append(await decide(other, item, scope, request, actor=ACTOR))
+            else:
+                request = EndStoppedItemRequest(
+                    operation_id="plain-end", outcome="ended", expected_head_sha=HEAD_B, reason="Ended",
+                    expected_dispatch_generation=public_generation(item.id, item.dispatch_nonce),
+                    expected_scope_revision=item.active_scope_revision).model_copy(update=change or {})
+                first.append(await end_stopped_item(other, item, scope, request, actor=ACTOR))
+        if after is not None:
+            await after()
+
+    while_github_answers(monkeypatch, case, send_again)
+    return await send(db, case, outcome), first
+
+
+async def recorded_once(db, outcome):
+    """One ended item: one record per operation and one audit record of each kind."""
+    split = outcome == "split"
+    assert len((await db.scalars(select(GithubMaintenanceEvent))).all()) == (2 if split else 1)
+    kinds = (await db.scalars(select(FactoryAuditEvent.event_kind))).all()
+    assert kinds.count("stopped_work_item_ended") == 1 and kinds.count("review_round_decision") == int(split)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, leased, at", AGAIN)
+async def test_a_repeat_during_the_reads_gets_the_already_answer(monkeypatch, tmp_path, outcome, leased, at):
+    async with file_database(tmp_path / "factory.db") as db:
+        response, first = await sent_again_during_a_read(db, monkeypatch, tmp_path, outcome, leased, at)
+
+        assert [row["status"] for row in first] == ["decided" if outcome == "split" else "ended"]
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == ("already_decided" if outcome == "split" else "already_ended")
+        await recorded_once(db, outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, leased, at", AGAIN)
+@pytest.mark.parametrize("change", [{"operation_id": "another"}, {"reason": "Other words"}])
+async def test_another_request_during_the_reads_is_still_refused(monkeypatch, tmp_path, outcome, leased, at, change):
+    async with file_database(tmp_path / "factory.db") as db:
+        response, first = await sent_again_during_a_read(
+            db, monkeypatch, tmp_path, outcome, leased, at, change=change)
+
+        assert first and response.status_code == 409, response.text
+        assert ("operation_conflict" in response.text) == ("reason" in change)  # other content, the same id
+        await recorded_once(db, outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, leased, at", AGAIN)
+@pytest.mark.parametrize("lost", ["role", "pause"])
+async def test_a_repeat_gets_no_answer_without_authority(monkeypatch, tmp_path, outcome, leased, at, lost):
+    async with file_database(tmp_path / "factory.db") as db:
+
+        async def lose():
+            if lost == "pause":
+                monkeypatch.setattr(end_service, "hold_code", lambda: "operator_hold")
+                return
+            async with async_sessionmaker(db.bind)() as other:
+                await other.execute(delete(TeamDirector))
+                await other.commit()
+
+        response, first = await sent_again_during_a_read(
+            db, monkeypatch, tmp_path, outcome, leased, at, after=lose)
+
+        assert first and response.status_code == (403 if lost == "role" else 409), response.text
+        await recorded_once(db, outcome)
