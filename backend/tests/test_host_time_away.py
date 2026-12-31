@@ -1,0 +1,422 @@
+"""The time away of the factory: found, recorded, and told to the Supervisor of each team (#3448)."""
+import asyncio
+import os
+import shutil
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import event, select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, Base, GithubWorkItem, HostGap, HostGapTeam, MailAgentSession,
+    MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
+)
+from app.services import host_time_away as module
+from app.services.agent_team_supervisor_service import is_supervisor_message, supervisor_inbox
+from app.services.host_monitoring_storage import prune_host_readings
+from app.services.host_time_away import Clocks, TimeAway
+from app.services.instance_identity import install_factory_instance, read_factory_instance_id
+
+pytestmark = pytest.mark.asyncio
+HOUR = 3600
+
+
+@pytest.fixture(scope="module")
+def empty_database(tmp_path_factory):
+    """The whole schema takes seconds, so it is made once and copied."""
+    path = tmp_path_factory.mktemp("away") / "empty.db"
+
+    async def make():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await install_factory_instance(conn)
+        await engine.dispose()
+
+    asyncio.run(make())
+    return path
+
+
+@pytest_asyncio.fixture
+async def away_db(empty_database, tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{shutil.copy(empty_database, tmp_path / 'away.db')}")
+    event.listen(engine.sync_engine, "connect", lambda connection, _: connection.execute("PRAGMA synchronous=OFF"))
+    session = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)  # as in app.database
+    async with session() as db:
+        factory_id = await read_factory_instance_id(db)
+    yield session, factory_id
+    await engine.dispose()
+
+
+class Host:
+    """The clocks of a computer. Only a test moves them."""
+
+    def __init__(self):
+        self.now = Clocks(uuid4(), 5000.0, 4000.0, datetime(2026, 12, 31, 12))
+
+    def __call__(self):
+        return self.now
+
+    def _move(self, boot=0, awake=0, wall=0):
+        now = self.now
+        self.now = Clocks(now.boot_id, now.boot + boot, now.awake + awake, now.wall + timedelta(seconds=wall))
+
+    def run(self, seconds):
+        self._move(seconds, seconds, seconds)
+
+    def sleep(self, seconds):
+        self._move(seconds, 0, seconds)
+
+    def set_clock(self, seconds):
+        self._move(wall=seconds)
+
+    def restart(self, seconds, up=20.0):
+        """The computer is away for ``seconds``. The controller starts ``up`` seconds after the new boot."""
+        self.now = Clocks(uuid4(), up, up, self.now.wall + timedelta(seconds=seconds))
+
+
+@pytest.fixture
+def host():
+    return Host()
+
+
+async def rows(session, model, *order):
+    async with session() as db:
+        return list(await db.scalars(select(model).order_by(*(order or [model.id]))))
+
+
+async def add_team(session, supervisor=None, *, autonomy=False, work=None):
+    """A Leader and a builder. ``work`` is the status of an issue that the builder owns."""
+    async with session.begin() as db:
+        if supervisor and await db.get(MailExternalActor, supervisor) is None:
+            db.add(MailExternalActor(id=supervisor, actor_key=uuid4().hex, display_name="S", token_hash="h"))
+            await db.flush()
+        team = AgentTeamPreset(name="T", supervisor_actor_id=supervisor, autonomy_enabled=autonomy)
+        db.add(team)
+        await db.flush()
+        slots = [AgentTeamSlot(preset_id=team.id, position=n, display_name=name, provider="claude-code",
+                               repo_id="r", repo_path="/r", repo_name="r") for n, name in enumerate(("Leader", "B1"))]
+        db.add_all(slots)
+        await db.flush()
+        team.leader_slot_id = slots[0].id
+        for slot in slots:
+            db.add(MailTeamMember(identity_key=uuid4().hex, repo_id="r", repo_path="/r", repo_name="r",
+                                  display_name=slot.display_name, team_preset_id=team.id, team_slot_id=slot.id))
+        if work:
+            scope = TeamGithubScope(preset_id=team.id, repo_owner="o", repo_name=f"r{team.id}", repo_path="/r")
+            db.add(scope)
+            await db.flush()
+            db.add(GithubWorkItem(scope_id=scope.id, issue_number=1, issue_title="i", issue_url="u",
+                                  github_updated_at=datetime(2026, 12, 31), dispatch_status=work,
+                                  owner_slot_id=slots[1].id))
+        return SimpleNamespace(id=team.id, leader=slots[0].id, builder=slots[1].id)
+
+
+async def answer(session, slot_id, at, *, inbox=True, seen=None, **fields):
+    """The agent of the slot registers a new Mail session, and reads its inbox."""
+    async with session.begin() as db:
+        member = await db.scalar(select(MailTeamMember).where(MailTeamMember.team_slot_id == slot_id))
+        db.add(MailAgentSession(**{
+            "member_id": member.id, "provider": "claude-code", "source": "mcp", "session_key": uuid4().hex,
+            "pid": os.getpid(), "team_preset_id": member.team_preset_id, "team_slot_id": slot_id,
+            "last_seen_at": seen or at, **fields}))
+        if inbox:
+            member.last_inbox_checked_at = at
+
+
+async def started(session):
+    return [row.started_at for row in await rows(session, HostGapTeam, HostGapTeam.gap_id, HostGapTeam.preset_id)]
+
+
+OUTAGES = {
+    "restart of the computer": (lambda host: host.restart(13 * HOUR), True, "computer"),
+    "sleep": (lambda host: host.sleep(13 * HOUR), False, "sleep"),
+    "sleep, then a start of the controller": (lambda host: host.sleep(13 * HOUR), True, "sleep"),
+    "stop of the controller": (lambda host: host.run(13 * HOUR), True, "controller"),
+    "the controller hangs": (lambda host: host.run(13 * HOUR), False, "controller"),
+}
+
+
+@pytest.mark.parametrize(("outage", "new_controller", "reason"), OUTAGES.values(), ids=OUTAGES)
+async def test_an_outage_is_recorded_and_told_once_to_each_supervisor(
+        away_db, host, outage, new_controller, reason):
+    session, factory_id = away_db
+    teams = [await add_team(session, supervisor) for supervisor in (6, 6, 7, None)]
+    controller = TimeAway(session, host)
+    await controller.check()
+    before = host.now
+    outage(host)
+    after = host.now
+    if new_controller:
+        controller = TimeAway(session, host)
+        async with controller.running():  # what starts after it, such as the scheduler, finds the gap
+            assert len(await rows(session, HostGap)) == 1
+    for _ in range(3):
+        await controller.check()
+        host.run(30)
+    await TimeAway(session, host).check()
+
+    gap, = await rows(session, HostGap)
+    assert (gap.factory_id, gap.kind, gap.started_at, gap.ended_at) == (factory_id, reason, before.wall, after.wall)
+    assert (gap.previous_boot_id, gap.boot_id) == (before.boot_id, after.boot_id)
+    notices = await rows(session, MailMessage)
+    assert [(row.audience_id, row.payload["supervisor_actor_id"]) for row in notices] == [
+        (str(team.id), supervisor) for team, supervisor in zip(teams, (6, 6, 7))]
+    assert all("2026-12-31 12:00 UTC" in row.body_markdown and "2027-01-01 01:00 UTC" in row.body_markdown
+               and str(before.boot_id) not in str((row.body_markdown, row.payload)) for row in notices)
+    # Only a restart of the computer ends the agents.
+    assert len(await started(session)) == (len(teams) if reason == "computer" else 0)
+
+
+@pytest.mark.parametrize(("outage", "recorded", "told"), [
+    (lambda host: host.run(119), 0, 0), (lambda host: host.run(120), 1, 0),
+    (lambda host: host.sleep(299), 1, 0), (lambda host: host.sleep(300), 1, 1),
+    (lambda host: host.restart(25), 1, 1),
+], ids=["controller 119 s", "controller 120 s", "sleep 299 s", "sleep 300 s", "computer 25 s"])
+async def test_a_short_outage(away_db, host, outage, recorded, told):
+    session, _ = away_db
+    await add_team(session, 6)
+    await TimeAway(session, host).check()
+    outage(host)
+    await TimeAway(session, host).check()
+    assert (len(await rows(session, HostGap)), len(await rows(session, MailMessage))) == (recorded, told)
+
+
+@pytest.mark.parametrize("new_controller", [False, True], ids=["running", "at a start"])
+@pytest.mark.parametrize(("seconds", "logged"), [(HOUR, True), (-HOUR, False), (13 * HOUR, True), (-48 * HOUR, False)],
+                         ids=["summer time", "winter time", "set forward", "set back"])
+async def test_a_changed_clock_is_no_outage(away_db, host, caplog, seconds, logged, new_controller):
+    session, _ = away_db
+    await add_team(session, 6)
+    controller = TimeAway(session, host)
+    await controller.check()
+    host.run(30)
+    host.set_clock(seconds)
+    controller = TimeAway(session, host) if new_controller else controller
+    await controller.check()
+    await controller.check()
+    assert not await rows(session, HostGap) and not await rows(session, MailMessage)
+    lines = [record.getMessage() for record in caplog.records if "clock" in record.getMessage()]
+    assert len(lines) == logged and all(str(seconds) in line for line in lines)
+
+    host.set_clock(seconds)  # and in an outage it does not change the length
+    host.run(HOUR)
+    await TimeAway(session, host).check()
+    gap, = await rows(session, HostGap)
+    assert (gap.ended_at - gap.started_at, gap.ended_at) == (timedelta(hours=1), host.now.wall)
+
+
+@pytest.mark.parametrize(("seconds", "up", "away"), [
+    (72 * HOUR, 20.0, timedelta(hours=72)), (-HOUR, 600.0, timedelta(minutes=10)),
+], ids=["more than 48 hours", "a wrong clock"])
+async def test_a_restart_with_an_old_note_or_a_wrong_clock(away_db, host, seconds, up, away):
+    """With a wrong clock, the time away is at least the time since the new boot."""
+    session, factory_id = away_db
+    await TimeAway(session, host).check()
+    host.restart(seconds, up)
+    async with session.begin() as db:
+        await prune_host_readings(db, factory_id, now=host.now.wall)  # another service can be first
+    await TimeAway(session, host).check()
+    gap, = await rows(session, HostGap)
+    assert (gap.kind, gap.ended_at - gap.started_at) == ("computer", away)
+
+
+async def test_unreadable_clocks_record_nothing(away_db, host, monkeypatch, tmp_path):
+    session, _ = away_db
+    monkeypatch.setattr(module, "BOOT_ID", tmp_path / "missing")
+    controller = TimeAway(session, lambda: module.read_clocks() if hidden else host())
+    hidden = False
+    await controller.check()
+    hidden = True
+    await controller.check()
+    await TimeAway(session, module.read_clocks).check()
+    assert not await rows(session, HostGap)
+
+
+async def test_a_database_that_fails_is_no_outage_and_loses_none(away_db, host):
+    session, _ = away_db
+    await add_team(session, 6)
+    broken = False
+
+    def sessions():
+        if broken:
+            raise OSError("disk full")
+        return session()
+
+    controller = TimeAway(sessions, host)
+    await controller.check()
+    broken = True
+    for _ in range(20):  # ten minutes without the database
+        host.run(30)
+        await controller.check()
+    broken = False
+    await controller.check()
+    assert not await rows(session, HostGap)
+
+    broken = True
+    stopped = host.now.wall
+    host.run(HOUR)
+    controller = TimeAway(sessions, host)
+    await controller.check()  # the start finds no database
+    host.run(30)
+    slept = host.now.wall
+    host.sleep(HOUR)
+    await controller.check()
+    host.run(30)
+    broken = False
+    for _ in range(2):
+        await controller.check()
+    assert [(gap.kind, gap.started_at, gap.ended_at) for gap in await rows(session, HostGap)] == [
+        ("controller", stopped, stopped + timedelta(hours=1)), ("sleep", slept - timedelta(seconds=30),
+                                                                 slept + timedelta(hours=1))]
+    assert len(await rows(session, MailMessage)) == 2
+
+
+async def test_a_gap_and_its_messages_are_stored_together(away_db, host, monkeypatch):
+    session, _ = away_db
+    await add_team(session, 6)
+    await TimeAway(session, host).check()
+    host.restart(HOUR)
+    controller = TimeAway(session, host)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MailMessage", lambda **_: (_ for _ in ()).throw(RuntimeError("no message")))
+        await controller.check()
+    assert not await rows(session, HostGap) and not await started(session)
+    await TimeAway(session, host).check()  # also a new controller still finds it
+    assert len(await rows(session, HostGap)) == len(await rows(session, MailMessage)) == 1
+
+
+async def _both_but(session, team, now, **builder):
+    await answer(session, team.leader, now)
+    await answer(session, team.builder, now, **builder)
+
+
+async def _leader(session, team, now):
+    await answer(session, team.leader, now)
+
+
+STARTS = {
+    "nobody": ("dispatched", lambda *_: asyncio.sleep(0), False),
+    "only the Leader": ("dispatched", _leader, False),
+    "only the agent with work": ("dispatched", lambda session, team, now: answer(session, team.builder, now), False),
+    "one did not read its inbox": ("verifying", lambda *args: _both_but(*args, inbox=False), False),
+    "one ended again": ("verifying", lambda *args: _both_but(*args, pid=2**30), False),
+    "one was closed": ("verifying", lambda *args: _both_but(*args, closed_at=datetime(2027, 1, 1)), False),
+    "one session is old": ("verifying", lambda *args: _both_but(*args, seen=datetime(2026, 12, 31, 11)), False),
+    "both": ("dispatched", _both_but, True),
+    "the Leader, and no open work": ("merged", _leader, True),
+}
+
+
+@pytest.mark.parametrize(("work", "start", "complete"), STARTS.values(), ids=STARTS)
+async def test_a_team_is_started_when_the_leader_and_each_agent_with_work_answer(away_db, host, work, start, complete):
+    session, _ = away_db
+    team = await add_team(session, 6, work=work)
+    await add_team(session, 6)  # another team, not started
+    await TimeAway(session, host).check()
+    host.restart(HOUR)
+    controller = TimeAway(session, host)
+    await controller.check()
+    host.run(60)
+    await start(session, team, host.now.wall)
+    host.run(30)
+    await controller.check()
+    assert await started(session) == [host.now.wall if complete else None, None]
+
+
+async def test_after_two_restarts_only_an_answer_after_the_last_one_counts(away_db, host):
+    session, _ = away_db
+    team = await add_team(session, 6, work="dispatched")
+    await TimeAway(session, host).check()
+    host.restart(HOUR)
+    await TimeAway(session, host).check()
+    for slot in (team.leader, team.builder):
+        await answer(session, slot, host.now.wall)  # and the computer restarts before the next check
+    host.restart(600)
+    controller = TimeAway(session, host)
+    await controller.check()
+    assert await started(session) == [None, None]
+    await answer(session, team.builder, host.now.wall)
+    await controller.check()
+    assert await started(session) == [None, None]
+    await answer(session, team.leader, host.now.wall)
+    await controller.check()
+    assert await started(session) == [host.now.wall] * 2
+    assert [gap.kind for gap in await rows(session, HostGap)] == ["computer"] * 2
+    assert len(await rows(session, MailMessage)) == 2  # one for each restart
+
+
+@pytest.mark.parametrize(("team", "answers", "reminders"), [
+    ({"autonomy": True}, False, 1), ({"work": "dispatched"}, False, 1), ({}, False, 0), ({"work": "merged"}, False, 0),
+    ({"autonomy": True}, True, 0), ({"autonomy": True, "supervisor": None}, False, 0),
+], ids=["autonomy", "open work", "not in use", "work is done", "started", "no Supervisor"])
+async def test_one_more_message_after_24_hours(away_db, host, team, answers, reminders):
+    session, _ = away_db
+    ids = await add_team(session, **{"supervisor": 6, **team})
+    await TimeAway(session, host).check()
+    host.restart(HOUR)
+
+    async def told():
+        if answers:
+            await answer(session, ids.leader, host.now.wall)
+        for _ in range(2):
+            await TimeAway(session, host).check()
+        return sum(row.payload["notice"] == "host_team_not_started" for row in await rows(session, MailMessage))
+
+    assert await told() == 0
+    host.restart(24 * HOUR - 1)
+    assert await told() == 0
+    host.run(1)
+    assert await told() == reminders  # the second restart did not delay it
+    for _ in range(2):
+        host.restart(24 * HOUR)
+        assert await told() == reminders  # and further ones do not repeat it
+
+
+async def test_a_team_in_use_only_later_is_reminded_after_its_next_restart(away_db, host):
+    session, _ = away_db
+    await add_team(session, 6)
+    await TimeAway(session, host).check()
+
+    async def after_a_day():
+        host.restart(HOUR)
+        await TimeAway(session, host).check()
+        host.sleep(24 * HOUR)
+        controller = TimeAway(session, host)
+        await controller.check()
+        async with session.begin() as db:  # its use is checked when the 24 hours are over, not later
+            await db.execute(update(AgentTeamPreset).values(autonomy_enabled=True))
+        await controller.check()
+        return [row.payload["gap_id"] for row in await rows(session, MailMessage)
+                if row.payload["notice"] == "host_team_not_started"]
+
+    assert await after_a_day() == []
+    assert len(await after_a_day()) == 1
+
+
+async def test_the_supervisor_sees_both_messages_and_no_changed_one(away_db, host):
+    session, _ = away_db
+    await add_team(session, 6, autonomy=True)
+    await TimeAway(session, host).check()
+    host.restart(HOUR)
+    await TimeAway(session, host).check()
+    host.restart(24 * HOUR)
+    await TimeAway(session, host).check()
+    async with session() as db:
+        seen = await supervisor_inbox(db, SimpleNamespace(id=6))
+        assert sorted(row.payload["notice"] for row in seen) == [
+            "host_team_not_started", "host_time_away", "host_time_away"]
+        for row in await rows(session, MailMessage):
+            fields = {name: getattr(row, name) for name in (
+                "kind", "audience_type", "audience_id", "thread_root_id", "sender_type", "sender_member_id",
+                "sender_actor_id", "recipient_member_id", "subject", "payload")}
+            assert is_supervisor_message(SimpleNamespace(**fields))
+            for change in ({"subject": "Other"}, {"sender_type": "member"}, {"sender_actor_id": 6},
+                           {"recipient_member_id": 4}, *({"payload": {**row.payload, **wrong}} for wrong in (
+                               {"extra": 1}, {"notice": "other"}, {"gap_id": 0}, {"gap_id": "1"}, {"reason": "other"},
+                               {"started_at": ""}, {"ended_at": None}, {"supervisor_actor_id": True}))):
+                assert not is_supervisor_message(SimpleNamespace(**{**fields, **change})), change

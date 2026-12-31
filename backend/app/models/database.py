@@ -1247,6 +1247,18 @@ class HostGap(Base):
     boot_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
 
 
+class HostGapTeam(Base):
+    """A team after a restart of the computer: it is away until all its agents that are needed answer again."""
+
+    __tablename__ = "host_monitoring_gap_teams"
+
+    gap_id: Mapped[int] = mapped_column(ForeignKey("host_monitoring_gaps.id", ondelete="CASCADE"), primary_key=True)
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id", ondelete="CASCADE"), primary_key=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # The result of the check after 24 hours: "sent" or "not_needed".
+    reminder: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
 class FactoryUser(Base):
     """A factory user and their installation-wide role."""
 
