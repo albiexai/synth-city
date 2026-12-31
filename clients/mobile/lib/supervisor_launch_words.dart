@@ -6,8 +6,9 @@ import 'factory_client.dart';
 
 const harnessNames = {'claude-code': 'Claude Code', 'codex-cli': 'Codex CLI'};
 const _asks =
-    'It stops at each prompt until you answer. Chat messages wait too. What '
-    'your own settings already allow, and ';
+    'It stops at each prompt until you answer. Chat messages wait too. Each '
+    'chat answer needs a permission there. What your own settings already '
+    'allow, and ';
 
 /// Each permission mode with its limits per harness, in the words of the web
 /// form. Full access is not offered on a phone.
