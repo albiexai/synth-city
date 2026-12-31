@@ -8748,13 +8748,20 @@ async def test_a_queued_handoff_outlives_a_gap(db, monkeypatch, record):
     await db.refresh(queued)
     assert await github_dispatch_service.slot_is_busy(db, target.id)
     if not record:  # the same request again: past its plain end, and the gap can still move that end
+        other = GithubWorkItem(scope_id=scope.id, issue_number=9024, issue_title="Other work", issue_url="u",
+            github_updated_at=slept, dispatch_status="dispatched", owner_slot_id=target.id)
+        db.add(other)
+        await db.commit()
         with pytest.raises(HTTPException) as refused:
             await github_dispatch_service.initiate_handoff(
                 db, queued, scope, initiating_slot_id=owner.id, target_slot_id=target.id)
         assert (refused.value.status_code, refused.value.detail) == (503, "database_busy")
         await db.rollback()
-        await db.refresh(queued)
+        for row in (queued, scope, owner, target, other):
+            await db.refresh(row)
         assert queued.handoff_state == "queued" and queued.handoff_expires_at < datetime.utcnow()
+        await db.delete(other)
+        await db.commit()
     await dispatch_ready(db, scope, [owner, target])
     assert (queued.handoff_state, queued.handoff_target_slot_id) == ("pending", target.id)
 
