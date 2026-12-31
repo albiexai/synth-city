@@ -188,6 +188,7 @@ type call struct {
 	body          []byte
 	authenticated bool
 	session       string
+	date          *time.Time // when set, gets the Date of a successful answer
 }
 
 func (c *Client) secureTransport() bool {
@@ -269,6 +270,9 @@ func (c *Client) send(ctx context.Context, k call) (json.RawMessage, int, error)
 			return nil, resp.StatusCode, c.unauthorized(ctx, status, stored, value, k.authenticated)
 		}
 		return nil, resp.StatusCode, status
+	}
+	if k.date != nil {
+		*k.date, _ = http.ParseTime(resp.Header.Get("Date")) // zero without a readable one
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
