@@ -17,6 +17,7 @@ The commands without `-dry` connect to WhatsApp. Run them only for the trial.
 
     go run . -dry -state /tmp/spike-dry -send 3 -every 0
     go run . -dry -state /tmp/spike-dry -send 3 -every 0 -lose-answer 1
+    go run . -dry -state /tmp/spike-dry -files -every 0 -download-after 1s
 
 ## Message shapes and the receiver (#3554)
 
@@ -30,6 +31,20 @@ The receiver stands where the factory will stand. It stores and syncs the id and
 | Replies | Reply to a message of the program, then to a message of your own. Read `quoted_ours`. |
 | Changes | Edit a caption. Delete a picture. |
 | Lost answer | `go run . -lose-answer 1` Send a numbered message. See if it arrives again and is `refused_repeat`. |
+
+## Files and downloads (#3600)
+
+The program downloads each received file of the chosen chat into an unlinked temporary file. It records only the result, the size and the time.
+
+| Step | Command or action |
+|---|---|
+| Text files | From the phone send `.pdf`, `.txt`, `.md`, `.csv`, `.json` and `.log` files, with and without a caption. |
+| Send | `go run . -files` sends a picture, a PDF and each text file. It sends the PDF twice with one id. Record what the phone shows. |
+| Phone off | `go run . -download-after 2m` Send a file, then switch the phone off before the download. |
+| One hour later | `go run . -download-after 1h` Send a file and keep the program running. |
+
+A download is a step of its own: `-download-after` is not the two sends of step 6. `-max-download` sets the size limit (16 MiB). It also limits the library's other downloads.
+A download that a stop ends is not tried again by the next run.
 
 ## Part A: a separate test number
 
