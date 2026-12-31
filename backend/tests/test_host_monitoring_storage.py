@@ -1,0 +1,192 @@
+"""Host monitoring storage and startup rules on isolated databases."""
+import os
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import inspect, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app import database
+from app.config import settings
+from app.models.database import (
+    Base, FactoryAuditEvent, FactoryInstance, HostGap, HostHold, HostHoldException,
+    HostLevel, HostReading, Project,
+)
+from app.services.host_monitoring_storage import prepare_host_monitoring_start
+from app.services.instance_identity import install_factory_instance, read_factory_instance_id
+
+
+pytestmark = pytest.mark.asyncio
+NOW = datetime(2026, 12, 31, 12)
+HOST_TABLES = [HostReading, HostLevel, HostHold, HostHoldException, HostGap]
+
+
+def sqlite_url(path):
+    return f"sqlite+aiosqlite:///{path}"
+
+
+@pytest_asyncio.fixture
+async def legacy_db(request, tmp_path, monkeypatch):
+    schema = None
+    url = sqlite_url(tmp_path / "legacy.db")
+    if request.param == "postgresql":
+        url = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", "")
+        if not url:
+            pytest.skip("Set SYNTH_CITY_TEST_POSTGRES_URL to a disposable database")
+        pytest.importorskip("asyncpg")
+        schema = f"host_monitoring_{uuid4().hex}"
+    engine = create_async_engine(
+        url, connect_args={"server_settings": {"search_path": schema}} if schema else {},
+    )
+    session = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(settings, "database_url", url)
+    monkeypatch.setattr(settings, "test_instance", True)
+    tables_before_upgrade = [
+        table for table in Base.metadata.tables.values() if not table.name.startswith("host_monitoring_")
+    ]
+    try:
+        async with engine.begin() as conn:
+            if schema:
+                await conn.execute(text(f"CREATE SCHEMA {schema}"))
+            await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=tables_before_upgrade))
+            await install_factory_instance(conn)
+        async with session.begin() as db:
+            instance_id = await read_factory_instance_id(db)
+            db.add(Project(name="Legacy project", path="/legacy/project"))
+        yield engine, session, instance_id
+    finally:
+        if schema:
+            async with engine.begin() as conn:
+                await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("legacy_db", ["sqlite", "postgresql"], indirect=True)
+async def test_existing_database_gains_monitoring_tables_at_startup(legacy_db):
+    engine, session, instance_id = legacy_db
+    expected_tables = {model.__tablename__ for model in HOST_TABLES}
+    async with engine.connect() as conn:
+        before = set(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
+    assert before.isdisjoint(expected_tables)
+
+    for _start in range(2):
+        await database.init_db()
+        async with engine.connect() as conn:
+            after = set(await conn.run_sync(lambda sync: inspect(sync).get_table_names()))
+        assert before | expected_tables <= after
+        async with session() as db:
+            assert await read_factory_instance_id(db) == instance_id
+            assert await db.scalar(select(Project.name)) == "Legacy project"
+
+
+@pytest_asyncio.fixture
+async def monitoring_db(tmp_path):
+    path = tmp_path / "monitoring.db"
+    engine = create_async_engine(sqlite_url(path))
+    session = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await install_factory_instance(conn)
+        async with session() as db:
+            instance_id = await read_factory_instance_id(db)
+        yield path, session, instance_id
+    finally:
+        await engine.dispose()
+
+
+def _hold(factory_id, last_read_at, disk_key="main", reason="free_space"):
+    return HostHold(
+        factory_id=factory_id, disk_key=disk_key, reason=reason,
+        started_at=last_read_at, last_read_at=last_read_at,
+    )
+
+
+def _exception(hold, granted_at):
+    return HostHoldException(
+        factory_id=hold.factory_id, disk_key=hold.disk_key, reason=hold.reason,
+        granted_at=granted_at, expires_at=granted_at + timedelta(hours=4),
+    )
+
+
+def _reading(factory_id, observed_at):
+    return HostReading(factory_id=factory_id, source_key="main", kind="disk",
+                       observed_at=observed_at, values={"free_bytes": 100})
+
+
+@pytest.mark.parametrize(("minutes", "keeps_hold"), [(5, True), (10, True), (11, False)])
+async def test_start_keeps_only_recent_holds_and_audits_exception_end(monitoring_db, minutes, keeps_hold):
+    _, session, factory_id = monitoring_db
+    hold = _hold(factory_id, NOW - timedelta(minutes=minutes))
+    exception = _exception(hold, NOW - timedelta(minutes=1))
+    async with session.begin() as db:
+        db.add_all([hold, exception])
+
+    for _start in range(2):
+        async with session.begin() as db:
+            holds = await prepare_host_monitoring_start(db, now=NOW.replace(tzinfo=timezone.utc))
+            assert [(row.disk_key, row.reason) for row in holds] == ([("main", "free_space")] if keeps_hold else [])
+
+    async with session() as db:
+        assert await db.scalar(select(HostHoldException)) is None
+        event = (await db.scalars(select(FactoryAuditEvent))).one()
+        assert (event.event_kind, event.actor_kind, event.occurred_at, event.correlation_id) == (
+            "host_hold_exception_ended_on_start", "system", NOW, str(exception.id),
+        )
+
+
+async def test_restored_backup_drops_stale_hold_and_exception_but_keeps_readings(monitoring_db, tmp_path):
+    path, session, factory_id = monitoring_db
+    hold = _hold(factory_id, NOW - timedelta(days=1))
+    cutoff = NOW - timedelta(hours=48)
+    async with session.begin() as db:
+        db.add_all([hold, _exception(hold, NOW - timedelta(hours=2)),
+                    _reading(factory_id, cutoff - timedelta(seconds=1)),
+                    _reading(factory_id, cutoff), _reading(factory_id, hold.last_read_at)])
+
+    restored_path = tmp_path / "restored.db"
+    with closing(sqlite3.connect(path)) as original, closing(sqlite3.connect(restored_path)) as restored:
+        original.backup(restored)
+    engine = create_async_engine(sqlite_url(restored_path))
+    restored_session = async_sessionmaker(engine)
+    try:
+        async with restored_session.begin() as db:
+            assert await read_factory_instance_id(db) == factory_id
+            assert await prepare_host_monitoring_start(db, now=NOW) == []
+        async with restored_session() as db:
+            assert await db.scalar(select(HostHold)) is None
+            assert await db.scalar(select(HostHoldException)) is None
+            remaining = await db.scalars(select(HostReading.observed_at).order_by(HostReading.observed_at))
+            assert list(remaining) == [cutoff, hold.last_read_at]
+    finally:
+        await engine.dispose()
+
+
+async def test_start_isolates_factory_rows_and_returns_each_disk_and_reason(monitoring_db):
+    _, session, first = monitoring_db
+    second = uuid4()
+    main = _hold(first, NOW)
+    async with session.begin() as db:
+        db.add_all([main, _hold(first, NOW, "other"), _hold(first, NOW, reason="growth"),
+                    _hold(second, NOW - timedelta(days=1)), _exception(main, NOW),
+                    _exception(_hold(second, NOW), NOW), _reading(second, NOW - timedelta(days=3))])
+
+    async with session.begin() as db:
+        holds = await prepare_host_monitoring_start(db, now=NOW)
+        assert {(row.factory_id, row.disk_key, row.reason) for row in holds} == {
+            (first, "main", "free_space"), (first, "main", "growth"), (first, "other", "free_space"),
+        }
+        assert (await db.scalars(select(HostHold).where(HostHold.factory_id == second))).one()
+        assert (await db.scalars(select(HostHoldException))).one().factory_id == second
+        assert (await db.scalars(select(HostReading))).one().factory_id == second
+        # A second controller on the host reads its own installation identity.
+        instance = await db.get(FactoryInstance, 1)
+        instance.instance_id = second
+        await db.flush()
+        assert await prepare_host_monitoring_start(db, now=NOW) == []
+        assert set(await db.scalars(select(HostHold.factory_id))) == {first}
