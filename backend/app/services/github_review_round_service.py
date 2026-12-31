@@ -98,14 +98,20 @@ def _changed_lines(pull):
     return None
 
 
-async def _notify(db, item, scope, evidence, *, stopped):
-    from app.services.agent_mail_service import agent_mail_service
+async def _recipient_ids(db, item, scope, *, owner):
+    """The Mail members of the team's Leader and, with ``owner``, of the item's owner."""
     from app.services.github_dispatch_service import github_dispatch_service
 
     leader_slot = await db.scalar(select(AgentTeamPreset.leader_slot_id).where(AgentTeamPreset.id == scope.preset_id))
     leader = await github_dispatch_service._slot_member(db, leader_slot) if leader_slot is not None else None
-    owner = await github_dispatch_service._owner_member(db, item) if stopped else None
-    recipients = {member.id for member in (leader, owner) if member is not None}
+    owner = await github_dispatch_service._owner_member(db, item) if owner else None
+    return sorted({member.id for member in (leader, owner) if member is not None})
+
+
+async def _notify(db, item, scope, evidence, *, stopped):
+    from app.services.agent_mail_service import agent_mail_service
+
+    recipients = await _recipient_ids(db, item, scope, owner=stopped)
     count, limit = evidence["round_count"], evidence["limit"]
     subject = f"Review round {'decision needed' if stopped else 'limit approaching'} for issue #{item.issue_number}"
     pr = f"https://github.com/{scope.repo_owner}/{scope.repo_name}/pull/{item.pr_number}"
@@ -125,7 +131,7 @@ async def _notify(db, item, scope, evidence, *, stopped):
                 link = f" [Source review]({finding['url']})" if finding["url"] else ""
                 body += f"\n- {label} ({cause}): {finding['summary']}{link}"
     notices = []
-    for recipient in sorted(recipients):
+    for recipient in recipients:
         sent = await agent_mail_service.send_message(db, MailMessageCreate(
             kind="message", recipient_member_id=recipient, subject=subject, body_markdown=body,
             payload={"kind": REVIEW_LIMIT if stopped else "review_round_warning", "work_item_id": item.id,
@@ -245,15 +251,32 @@ async def _read_decision_head(scope, item, expected_head, token):
 
 
 async def decision_notice(db, item, operation_id, body, evidence):
-    """Persist one decision Mail in the same transaction as the decision."""
+    """Add one decision Mail for the Leader and the owner to the decision's transaction.
+
+    A Mail that cannot be sent is logged and left out. It does not refuse the decision.
+    """
     from app.services.agent_mail_service import agent_mail_service
 
-    sent = await agent_mail_service.send_message(db, MailMessageCreate(
-        kind="broadcast", audience_type="work_item", audience_id=str(item.id),
-        subject=f"Review round decision for issue #{item.issue_number}", body_markdown=body,
-        payload={"kind": "review_round_decision", "work_item_id": item.id, **evidence},
-    ), commit=False, auto_nudge=False, delivery_key=f"review-round-decision:{item.id}:{operation_id}")
-    return [(member_id, sent.id) for member_id in await agent_mail_service.recipient_ids_for_message(db, sent.id)]
+    scope = await db.get(TeamGithubScope, item.scope_id)
+    item_id, subject = item.id, f"Review round decision for issue #{item.issue_number}"
+    notices = []
+    for recipient in await _recipient_ids(db, item, scope, owner=True):
+        # A broken transaction also fails the savepoint's rollback, which raises and refuses the decision.
+        savepoint = await db.begin_nested()
+        try:
+            sent = await agent_mail_service.send_message(db, MailMessageCreate(
+                kind="message", recipient_member_id=recipient, subject=subject, body_markdown=body,
+                payload={"kind": "review_round_decision", "work_item_id": item_id, **evidence},
+            ), commit=False, auto_nudge=False,
+                delivery_key=f"review-round-decision:{item_id}:{operation_id}:{recipient}")
+            await savepoint.commit()
+        except Exception:
+            await savepoint.rollback()
+            logger.exception("Could not send the review-round decision Mail for item %s to member %s",
+                             item_id, recipient)
+            continue
+        notices.append((recipient, sent.id))
+    return notices
 
 
 async def decide(db, item, scope, request, *, actor):
