@@ -68,6 +68,9 @@ const (
 	closePaneGone       = 4404
 )
 
+// maxPaneSide bounds the pane size that the client accepts: the screen it keeps grows with it.
+const maxPaneSide = 500
+
 // supervisorSilence is how long the terminal may receive no frame before it counts as lost.
 // The controller sends a ping every 20 seconds.
 const supervisorSilence = 60 * time.Second
@@ -119,6 +122,8 @@ type supervisorStream struct {
 	silence time.Duration // the longest wait for the next frame
 	lost    atomic.Bool   // another connection took over typing: input is dropped and the pane watches
 	write   sync.Mutex    // input, the mode message and pong answers share one writer
+	cols    int           // the pane's size, 0 until the controller tells a usable one; see PaneSize
+	rows    int
 }
 
 type supervisorFrame struct {
@@ -162,11 +167,18 @@ func (s *supervisorStream) control(data []byte) ([]byte, error) {
 		Type   string
 		Code   int
 		Reason string
+		Cols   int
+		Rows   int
 	}
 	if json.Unmarshal(data, &frame) != nil {
 		return nil, nil
 	}
 	switch frame.Type {
+	case "size":
+		// A v4.6 controller sends none. A size that makes no sense changes nothing.
+		if min(frame.Cols, frame.Rows) > 0 && max(frame.Cols, frame.Rows) <= maxPaneSide {
+			s.cols, s.rows = frame.Cols, frame.Rows
+		}
 	case "ping":
 		// The controller drops a client that does not answer.
 		if s.send(func() error { return websocket.JSON.Send(s.conn, map[string]string{"type": "pong"}) }) != nil {
@@ -194,6 +206,10 @@ func (s *supervisorStream) control(data []byte) ([]byte, error) {
 	}
 	return nil, nil // mode, pane_busy and input_limited do not end the terminal
 }
+
+// PaneSize is the size that the output from the last ReadOutput was drawn for, or 0, 0 when the
+// controller told none. Only the goroutine that calls ReadOutput may call it.
+func (s *supervisorStream) PaneSize() (cols, rows int) { return s.cols, s.rows }
 
 // TypingLost says that another connection took over typing while this one was attached.
 func (s *supervisorStream) TypingLost() bool { return s.lost.Load() }
