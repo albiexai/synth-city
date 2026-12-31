@@ -1,23 +1,27 @@
 """Operations findings: stuck states and silent background failures the factory found in itself (#941)."""
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_operator, require_route_authority
 from app.database import get_db
-from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldException, HostLevel, HostReading
+from app.models.database import HostGap, HostGapTeam, HostHold, HostHoldException, HostLevel
 from app.models.schemas import GithubRateLimitStatus
 from app.services import host_settings
 from app.services.host_levels import host_levels
-from app.services.host_monitoring_storage import CLOCKS_KIND
+from app.services.host_monitoring_storage import (REPORT_ROWS, REPORT_SERIES, REPORT_STEP_SECONDS, report_readings,
+                                                  take_folders)
 from app.services.host_reader import host_reader
 from app.services.instance_identity import read_factory_instance_id
 from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
+
+REPORT_GAPS = 50
+REPORT_GAP_TEAMS = 500  # at most REPORT_ROWS of them for one gap
 
 # Under /health on purpose: it is the detail behind the health fields, and the factory pages keep "operations" out
 # of the paths they read.
@@ -103,26 +107,55 @@ async def update_host_settings(patch: dict, response: Response, db: AsyncSession
 async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     factory_id = await read_factory_instance_id(db)
-    readings = await db.execute(select(HostReading.source_key, HostReading.kind, HostReading.observed_at,
-                                       HostReading.values).where(HostReading.factory_id == factory_id,
-                                                                 HostReading.kind != CLOCKS_KIND)
-                                .order_by(HostReading.observed_at))
-    report = {"readings": [dict(row) | ({"error": "cannot be read"} if row["kind"] == "disk" and row["values"] is None else {})
-                           for row in readings.mappings()]}
-    for name, model in (("levels", HostLevel), ("holds", HostHold), ("exceptions", HostHoldException), ("gaps", HostGap)):
-        report[name] = list(await db.scalars(select(model).where(model.factory_id == factory_id)))
-    teams = await db.execute(select(HostGapTeam.gap_id, HostGapTeam.preset_id, HostGapTeam.started_at,
-                                    HostGapTeam.reminder).join(HostGap).where(HostGap.factory_id == factory_id))
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    current = host_reader.readings()
+    main_disk = next((row.disk.device for row in current or () if row.disk.main), None)
+    report = {"step_seconds": REPORT_STEP_SECONDS}
+    report["readings"], left_out = await report_readings(db, factory_id, now=now, main_disk=main_disk)
+    # What holds or still counts comes first, then the newest.
+    for name, model, order in (
+            ("levels", HostLevel, (HostLevel.level != "critical", HostLevel.started_at.desc())),
+            ("holds", HostHold, (HostHold.started_at.desc(),)),
+            ("exceptions", HostHoldException,
+             (HostHoldException.expires_at <= now, HostHoldException.granted_at.desc())),
+            ("gaps", HostGap, (HostGap.id.desc(),))):
+        own = model.factory_id == factory_id
+        limit = REPORT_GAPS if model is HostGap else REPORT_ROWS
+        report[name] = list(await db.scalars(select(model).where(own).order_by(*order).limit(limit)))
+        left_out[name] = await db.scalar(select(func.count()).select_from(model).where(own)) - len(report[name])
+    recent = (select(HostGap.id).where(HostGap.factory_id == factory_id)
+              .order_by(HostGap.id.desc()).limit(REPORT_GAPS).subquery())
+    ranked = (select(HostGapTeam.gap_id, HostGapTeam.preset_id, HostGapTeam.started_at, HostGapTeam.reminder,
+                     func.row_number().over(partition_by=HostGapTeam.gap_id, order_by=HostGapTeam.preset_id)
+                     .label("position"))
+              .join(recent, recent.c.id == HostGapTeam.gap_id).subquery())
+    teams = await db.execute(select(ranked.c.gap_id, ranked.c.preset_id, ranked.c.started_at, ranked.c.reminder)
+                             .where(ranked.c.position <= REPORT_ROWS)
+                             .order_by(ranked.c.gap_id.desc(), ranked.c.preset_id).limit(REPORT_GAP_TEAMS))
     report["gap_teams"] = list(teams.mappings())
+    left_out["gap_teams"] = await db.scalar(select(func.count()).select_from(HostGapTeam).join(HostGap)
+                                            .where(HostGap.factory_id == factory_id)) - len(report["gap_teams"])
     # The in-memory levels and holds are authoritative if a recent persistence attempt failed.
+    levels = sorted(host_levels.levels().items(), key=lambda item: item[1].started_at, reverse=True)
+    levels.sort(key=lambda item: item[1].level != "critical")
     report["current_levels"] = [{"source_key": key[0], "reason": key[1], "level": level.level,
-                                 "started_at": level.started_at} for key, level in host_levels.levels().items()]
-    current_readings = host_reader.readings()
-    report["current_readings"] = None if current_readings is None else [
-        {"source_key": row.disk.device, "main": row.disk.main,
-         "folders": [[folder.role, folder.path] for folder in row.disk.folders],
-         "values": row.space._asdict() if row.space else None,
-         "error": None if row.space else "cannot be read"} for row in current_readings]
+                                 "started_at": level.started_at} for key, level in levels[:REPORT_ROWS]]
+    disks = None if current is None else sorted(current, key=lambda row: not row.disk.main)
+    report["current_readings"], room, folders_left_out = None, REPORT_ROWS, 0
+    if disks is not None:
+        report["current_readings"] = []
+        for row in disks[:REPORT_SERIES]:
+            folders, room, more = take_folders([[folder.role, folder.path] for folder in row.disk.folders], room)
+            folders_left_out += more
+            report["current_readings"].append(
+                {"source_key": row.disk.device, "main": row.disk.main, "folders": folders,
+                 "values": row.space._asdict() if row.space else None,
+                 "error": None if row.space else "cannot be read"})
     current_holds = host_levels.holds()
-    report["current_holds"] = {"restoring": current_holds.restoring, "held": sorted(current_holds.held)}
+    held = sorted(current_holds.held)
+    report["current_holds"] = {"restoring": current_holds.restoring, "held": held[:REPORT_ROWS]}
+    report["left_out"] = left_out | {
+        "current_folders": folders_left_out, "current_readings": max(0, len(disks or ()) - REPORT_SERIES),
+        "current_levels": len(levels) - len(report["current_levels"]),
+        "current_holds": len(held) - len(report["current_holds"]["held"])}
     return report

@@ -1,14 +1,16 @@
 """Admin host policy and report, including actual authorization and persistence."""
 import asyncio
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import insert, select
 
 from app.config import Settings, settings
-from app.models.database import FactoryAuditEvent, HostReading, HostLevel, HostHold, HostGap
+from app.models.database import (AgentTeamPreset, FactoryAuditEvent, HostGap, HostGapTeam, HostHold,
+                                 HostHoldException, HostLevel, HostReading)
 from app.services.instance_identity import read_factory_instance_id
 from tests.auth_clients import admin, anonymous, gated_app, member
 from tests.users.test_users_api import user_store  # noqa: F401
@@ -166,6 +168,121 @@ async def test_host_report_factory_isolation(user_store, monkeypatch):
     assert len(body["levels"]) == len(body["holds"]) == len(body["gaps"]) == 1
     assert body["current_readings"][0]["error"] == "cannot be read"
     assert "agents_see_differently" not in reply.text
+
+
+async def _report(user_store):
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as caller:
+            reply = await caller.get(HOST)
+    assert reply.status_code == 200
+    return reply.json()
+
+
+async def test_host_report_of_48_hours_is_small_and_keeps_newest_and_extreme_values(user_store):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with user_store.begin() as db:
+        factory = await read_factory_instance_id(db)
+        rows = []
+        for minute in range(2880):
+            at = {"factory_id": factory, "observed_at": now - timedelta(minutes=2879 - minute)}
+            for disk in range(5):
+                # Free space only grows, so the newest sample of a half hour is never its least free one.
+                values = {"free_bytes": 1 if (disk, minute) == (0, 100) else 10**10 + minute, "main": disk == 0,
+                          "folders": [["workspace", f"/w/{disk}/{folder}"] for folder in range(8)]}
+                if disk == 1 and 300 <= minute < 390 or disk == 3 and minute % 10 == 5:
+                    values = None
+                rows.append(at | {"source_key": f"disk{disk}", "kind": "disk", "values": values})
+            rows.append(at | {"source_key": "controller", "kind": "response", "values": {
+                "requests": 1, "p95_ms": 9000.0 if minute == 200 else 10.0, "max_ms": 20.0, "loop_delay_max_ms": None}})
+            rows.append(at | {"source_key": "agent-mail", "kind": "mail_call_counts",
+                              "values": {"calls": 2, "timeouts": 1}})
+        await db.execute(insert(HostReading), rows)
+    body = await _report(user_store)
+    points = body["readings"]
+    assert body["step_seconds"] == 1800 and len(points) <= 7 * 97
+    assert max(Counter((point["source_key"], point["kind"]) for point in points).values()) <= 97
+    assert body["left_out"]["readings"] == len(rows) - len(points)
+    assert body["left_out"]["series"] == body["left_out"]["folders"] == 0
+    series = {key: [point for point in points if point["source_key"] == key]
+              for key in ["controller", "agent-mail"] + [f"disk{disk}" for disk in range(5)]}
+    for disk in range(5):
+        [latest] = [point["latest"] for point in series[f"disk{disk}"] if "latest" in point]
+        assert latest["values"]["free_bytes"] == 10**10 + 2879
+        assert latest["values"]["folders"] == [["workspace", f"/w/{disk}/{folder}"] for folder in range(8)]
+    assert min(point["values"]["free_bytes"] for point in series["disk0"]) == 1
+    unreadable = [point for point in series["disk1"] if point["values"] is None]
+    assert 2 <= len(unreadable) <= 3 and all(point["error"] == "cannot be read" for point in unreadable)
+    assert all(point["values"] for point in series["disk3"])  # one failed reading does not hide the others
+    response = [point["values"] for point in series["controller"]]
+    assert max(point["max_minute_p95_ms"] for point in response) == 9000.0
+    assert sum(point["requests"] for point in response) == 2880
+    assert {point["loop_delay_max_ms"] for point in response} == {None}
+    assert sum(point["values"]["calls"] for point in series["agent-mail"]) == 5760
+    assert sum(point["samples"] for point in series["agent-mail"]) == 2880
+
+
+async def test_host_report_caps_every_list_and_counts_what_it_leaves_out(user_store, monkeypatch):
+    from app.services.host_disks import Disk, FolderDisk
+    from app.services.host_levels import Holds, Level, host_levels
+    from app.services.host_reader import host_reader
+    from app.services.host_reader_process import DiskReading
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    ago = lambda minutes: now - timedelta(minutes=minutes)  # noqa: E731
+    async with user_store.begin() as db:
+        factory = await read_factory_instance_id(db)
+        own = {"factory_id": factory}
+        # The main disk and the two other sources are the oldest: only their priority keeps them.
+        for source, kind in (("controller", "response"), ("agent-mail", "mail_call_counts")):
+            db.add(HostReading(**own, source_key=source, kind=kind, observed_at=ago(100), values={}))
+        db.add(HostReading(**own, source_key="older", kind="disk", observed_at=ago(49 * 60), values={}))
+        # A clock that was set back: times in the future, stored before the newest reading of d39.
+        db.add_all(HostReading(**own, source_key="controller", kind="response", observed_at=ago(-30 * number),
+                               values={}) for number in range(1, 101))
+        db.add(HostReading(**own, source_key="d39", kind="disk", observed_at=ago(-60), values={"free_bytes": 7}))
+        for disk in range(40):
+            folders = [["added", f"/f/{number}"] for number in range(250 if disk == 39 else 0)]
+            db.add(HostReading(**own, source_key=f"d{disk:02}", kind="disk", observed_at=ago(40 - disk),
+                               values={"free_bytes": 1, "main": disk == 0, "folders": folders}))
+        for number in range(205):
+            db.add(HostLevel(**own, source_key=f"l{number}", reason="free_space", started_at=ago(number + 1),
+                             level="warning" if number < 203 else "critical"))
+            db.add(HostHold(**own, disk_key=f"h{number}", reason="free_space", started_at=now, last_read_at=now))
+            db.add(HostHoldException(**own, disk_key=f"e{number}", reason="free_space", granted_at=ago(number),
+                                     expires_at=ago(-60 if number == 204 else 1)))
+        teams = [AgentTeamPreset(name=f"team{number}") for number in range(201)]
+        gaps = [HostGap(**own, kind="sleep", started_at=ago(1), ended_at=now) for _ in range(60)]
+        db.add_all(teams + gaps)
+        await db.flush()
+        db.add_all(HostGapTeam(gap_id=gap.id, preset_id=team.id, elapsed=1.0, seen={})
+                   for gap in gaps[-3:] for team in teams)
+    unknown = [DiskReading(Disk(f"c{number}", "ext4", tuple(
+        FolderDisk("added", Path(f"/c/{number}/{folder}"), None, None, None) for folder in range(10)),
+        number == 34), None) for number in range(35)]
+    monkeypatch.setattr(host_reader, "readings", lambda: tuple(unknown))
+    monkeypatch.setattr(host_levels, "levels", lambda: {
+        (f"m{number}", "free_space"): Level("critical" if number == 204 else "warning", ago(number), uuid4(), None)
+        for number in range(205)})
+    monkeypatch.setattr(host_levels, "holds", lambda: Holds(False, frozenset(
+        (f"k{number}", "free_space") for number in range(205))))
+    body = await _report(user_store)
+    sources = {point["source_key"] for point in body["readings"]}
+    assert len(sources) == 32 and {"controller", "agent-mail", "d00", "d39"} <= sources and "d01" not in sources
+    assert sum(point["source_key"] == "controller" for point in body["readings"]) == 97
+    assert sum(len(point.get("latest", {}).get("values", {}).get("folders", [])) for point in body["readings"]) == 200
+    assert len(body["current_readings"]) == 32 and body["current_readings"][0]["source_key"] == "c34"
+    assert sum(len(row["folders"]) for row in body["current_readings"]) == 200
+    lists = {"levels": 200, "holds": 200, "exceptions": 200, "current_levels": 200, "gaps": 50, "gap_teams": 500}
+    assert {name: len(body[name]) for name in lists} == lists
+    assert len(body["current_holds"]["held"]) == 200
+    assert [row["level"] for row in body["levels"][:3]] == ["critical", "critical", "warning"]
+    assert body["current_levels"][0]["source_key"] == "m204" and body["exceptions"][0]["disk_key"] == "e204"
+    assert max(Counter(row["gap_id"] for row in body["gap_teams"]).values()) == 200
+    assert min(row["id"] for row in body["gaps"]) == gaps[10].id
+    assert body["left_out"] == {
+        "readings": 14, "series": 10, "folders": 50, "current_readings": 3, "current_folders": 120,
+        "current_levels": 5, "current_holds": 5, "levels": 5, "holds": 5, "exceptions": 5, "gaps": 10,
+        "gap_teams": 103}
 
 
 async def test_host_policy_rolls_back_if_audit_fails(user_store, monkeypatch):
