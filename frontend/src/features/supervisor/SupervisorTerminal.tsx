@@ -13,6 +13,8 @@ const WRITER_TEXT: Readonly<Record<string, string>> = {
   'a paste': 'A screenshot is being pasted.',
   'break-glass': 'Someone is typing with the emergency key.',
 }
+const OTHER_WRITER_TEXT = 'Someone else is typing.'
+const REFUSAL_TEXTS: ReadonlySet<string> = new Set([...Object.values(WRITER_TEXT), OTHER_WRITER_TEXT])
 const CLOSE_TEXT: Readonly<Record<number, string>> = {
   4401: 'Sign in needed',
   4403: 'Not allowed',
@@ -100,13 +102,16 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
               }
               break
             case 'writer_status':
-              if (typeof message.busy === 'boolean') setBusySession(message.busy ? id : null)
+              if (typeof message.busy !== 'boolean') break
+              setBusySession(message.busy ? id : null)
+              // #3623: the new status replaces an older refusal to type. Other notices stay.
+              setNotice((current) => REFUSAL_TEXTS.has(current) ? '' : current)
               break
             case 'writer_busy':
               setWriter(null)
               setPasteOpen(false)
               setNotice(typeof message.holder === 'string' && Object.hasOwn(WRITER_TEXT, message.holder)
-                ? WRITER_TEXT[message.holder] : 'Someone else is typing.')
+                ? WRITER_TEXT[message.holder] : OTHER_WRITER_TEXT)
               break
             case 'writer_lost':
               typingOrLost = true

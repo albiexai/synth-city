@@ -238,6 +238,30 @@ it('explains why Type is unavailable while another terminal holds the writer', a
   expect(screen.queryByText('Someone else is typing')).not.toBeInTheDocument()
   fireEvent.click(button)
   expect(socket.send).toHaveBeenLastCalledWith('{"type":"mode","readOnly":false}')
+
+  // #3623: a refused attempt does not come back when the other terminal stops.
+  const advise = (busy: boolean) => act(() => socket.receive({ type: 'writer_status', busy }))
+  act(() => socket.receive({ type: 'writer_busy', holder: "the owner's terminal" }))
+  expect(screen.getByRole('status')).toHaveTextContent('You are typing in another tab.')
+  advise(true)
+  expect(screen.getByRole('status')).toHaveTextContent('Someone else is typing')
+  advise(false)
+  expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  socket.send.mockClear()
+  fireEvent.click(button)
+  expect(socket.send).toHaveBeenCalledWith('{"type":"mode","readOnly":false}')
+
+  // The refusal can arrive after the busy status.
+  advise(true)
+  act(() => socket.receive({ type: 'writer_busy' }))
+  advise(false)
+  expect(screen.queryByRole('status')).not.toBeInTheDocument()
+
+  // A notice that is not a refusal stays.
+  act(() => socket.receive({ type: 'pane_busy' }))
+  advise(true)
+  advise(false)
+  expect(screen.getByRole('status')).toHaveTextContent('The Supervisor’s pane is busy.')
 })
 
 it('says when live output is unavailable and reconnects on request', async () => {
