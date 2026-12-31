@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -53,6 +52,9 @@ abstract class TerminalDesk extends ChangeNotifier {
 
   /// The user asked to show or hide the screen's controls: a notice was read.
   void dismiss() {}
+
+  /// Set by the screen. A desk calls it when input went to the pane.
+  VoidCallback? onInput;
 }
 
 class TerminalScreen extends StatefulWidget {
@@ -104,10 +106,15 @@ class _TerminalScreenState extends State<TerminalScreen>
   bool _hasWatched = false;
   bool _showLandscapeControls = false;
   int _zoomSteps = 0; // Zero shows every column; each step enlarges by 25%.
+  static const _padding = 8.0;
   final _pointerPolicy = xterm.TerminalController(
     pointerInputs: const xterm.PointerInputs.none(),
   );
   final _noFocus = FocusNode(canRequestFocus: false, skipTraversal: true);
+  // The view keeps the cursor's row in sight until the reader drags it away.
+  bool _follow = true;
+  bool _dragged = false;
+  bool _followDue = false;
 
   bool get _visible {
     final lifecycle = WidgetsBinding.instance.lifecycleState;
@@ -119,10 +126,61 @@ class _TerminalScreenState extends State<TerminalScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    widget.desk?.addListener(_deskChanged);
+    widget.desk
+      ?..addListener(_deskChanged)
+      ..onInput = _showCursor;
   }
 
   void _deskChanged() => setState(() {});
+
+  // Input went to the pane: show where it arrives.
+  void _showCursor() {
+    _follow = true;
+    _followLater();
+  }
+
+  // After the frame, when the terminal view has laid out its rows.
+  void _followLater() {
+    if (_followDue) return;
+    _followDue = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _followDue = false;
+      if (mounted && _follow && !_dragged) _scrollToCursor();
+    });
+  }
+
+  xterm.TerminalViewState? get _viewState {
+    final terminal = _terminal;
+    return terminal == null
+        ? null
+        : GlobalObjectKey<xterm.TerminalViewState>(terminal).currentState;
+  }
+
+  // The end of the output, or the cursor's row at the top when it is above.
+  void _scrollToCursor() {
+    final view = _viewState;
+    final position = view?.scrollableState?.position;
+    if (position == null || !position.hasContentDimensions) return;
+    final row =
+        position.pixels + view!.renderTerminal.cursorOffset.dy - _padding;
+    position.jumpTo(row.clamp(0.0, position.maxScrollExtent));
+  }
+
+  bool _onScroll(ScrollNotification notification) {
+    if (notification is ScrollStartNotification &&
+        notification.dragDetails != null) {
+      _dragged = true;
+    } else if (notification is ScrollEndNotification && _dragged) {
+      _dragged = false;
+      final terminal = _viewState?.renderTerminal;
+      if (terminal == null) return false;
+      final top = terminal.cursorOffset.dy;
+      _follow =
+          top >= -0.5 &&
+          top + terminal.cursorSize.height <= terminal.size.height + 0.5;
+    }
+    return false;
+  }
 
   @override
   void didChangeDependencies() {
@@ -232,7 +290,9 @@ class _TerminalScreenState extends State<TerminalScreen>
               });
             case TerminalConnected():
               setState(() {
-                _terminal = _WatchTerminal();
+                _terminal = _WatchTerminal()..addListener(_followLater);
+                _follow = true;
+                _dragged = false;
                 _hasWatched = true;
                 _status = _Status.live;
               });
@@ -285,7 +345,9 @@ class _TerminalScreenState extends State<TerminalScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.desk?.removeListener(_deskChanged);
+    widget.desk
+      ?..removeListener(_deskChanged)
+      ..onInput = null;
     _stop();
     _noFocus.dispose();
     _pointerPolicy.dispose();
@@ -302,7 +364,10 @@ class _TerminalScreenState extends State<TerminalScreen>
         MediaQuery.orientationOf(context) == Orientation.landscape;
     final landscapeLive = landscape && _status == _Status.live;
     final hideSystemBars = landscape && _hasWatched && !_showLandscapeControls;
-    final fullscreen = landscapeLive && !_showLandscapeControls;
+    // With the keyboard open there is no room for the bar and the chips.
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final fullscreen =
+        landscapeLive && (!_showLandscapeControls || typing && keyboard);
     void toggleControls() => setState(() {
       widget.desk?.dismiss();
       _showLandscapeControls = !_showLandscapeControls;
@@ -411,15 +476,22 @@ class _TerminalScreenState extends State<TerminalScreen>
                       child: ExcludeFocus(
                         child: _WatchViewport(
                           zoom: 1 + _zoomSteps / 4,
+                          onLayout: _followLater,
+                          onScroll: _onScroll,
                           view: xterm.TerminalView(
                             terminal,
-                            key: ObjectKey(terminal),
+                            key: GlobalObjectKey<xterm.TerminalViewState>(
+                              terminal,
+                            ),
                             theme: _paneTheme,
-                            padding: const EdgeInsets.all(8),
+                            padding: const EdgeInsets.all(_padding),
                             textStyle: const xterm.TerminalStyle(fontSize: 14),
                             controller: _pointerPolicy,
                             focusNode: _noFocus,
-                            autoResize: false,
+                            // Scroll to the end, not to the cursor, so that
+                            // every row can be reached. The terminal ignores
+                            // the resize that this asks for.
+                            autoResize: true,
                             readOnly: true,
                             hardwareKeyboardOnly: true,
                             simulateScroll: false,
@@ -506,47 +578,51 @@ class _ImmersiveBarsState extends State<_ImmersiveBars> {
 // pane. Scale the rendered grid, never its row/column counts, when the phone or
 // the reader changes zoom.
 class _WatchViewport extends StatelessWidget {
-  const _WatchViewport({required this.view, required this.zoom});
+  const _WatchViewport({
+    required this.view,
+    required this.zoom,
+    required this.onLayout,
+    required this.onScroll,
+  });
   final double zoom;
   final xterm.TerminalView view;
+  final VoidCallback onLayout;
+  final NotificationListenerCallback<ScrollNotification> onScroll;
 
   @override
   Widget build(BuildContext context) {
     final cell = view.textStyle.measureCellSize(
       textScaler: MediaQuery.textScalerOf(context),
     );
-    final padding = view.padding!;
     final width =
         (cell.width * view.terminal.viewWidth).ceilToDouble() +
-        padding.horizontal;
-    final height =
-        (cell.height * view.terminal.viewHeight).ceilToDouble() +
-        padding.vertical;
+        view.padding!.horizontal;
     return LayoutBuilder(
       builder: (context, box) {
         if (box.maxWidth <= 0 || box.maxHeight <= 0)
           return const SizedBox.shrink();
+        onLayout();
         final displayWidth = box.maxWidth * zoom;
         final scale = displayWidth / width;
-        final displayHeight = math.max(box.maxHeight, height * scale);
-        Widget canvas = SizedBox(
-          width: displayWidth,
-          height: displayHeight,
-          child: FittedBox(
-            fit: BoxFit.fill,
-            child: SizedBox(
-              width: width,
-              height: displayHeight / scale,
-              child: view,
-            ),
-          ),
-        );
-        if (displayHeight > box.maxHeight) {
-          canvas = SingleChildScrollView(primary: false, child: canvas);
-        }
+        // The view is never taller than the box. So its own scroll, the only
+        // vertical one, reaches every row.
         return SingleChildScrollView(
           scrollDirection: Axis.horizontal,
-          child: canvas,
+          child: SizedBox(
+            width: displayWidth,
+            height: box.maxHeight,
+            child: FittedBox(
+              fit: BoxFit.fill,
+              child: SizedBox(
+                width: width,
+                height: box.maxHeight / scale,
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: onScroll,
+                  child: view,
+                ),
+              ),
+            ),
+          ),
         );
       },
     );
