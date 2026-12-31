@@ -2365,19 +2365,28 @@ async def _assert_verification_does_not_advance_a_stopped_amendment_round(db, he
     assert a.item.updated_at == noted_at, 'the reason is written once, not on every poll'
 
 
-async def _continue_after_a_rejected_amendment(db, a, monkeypatch, phase="implementation"):
-    """#3426: a rejected amendment (revision 1), then an approved and acknowledged continuation (revision 2)."""
+async def _prepare_open_pull(db, a, monkeypatch):
     monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
     a.item.pr_number = 5
     a.item.dispatch_base_ref = "release/v4.1"
     a.scope.merge_policy = "auto"
     await db.commit()
+
+
+async def _continue_after_a_rejected_amendment(db, a, monkeypatch, phase="implementation"):
+    """#3426: a rejected amendment (revision 1), then an approved and acknowledged continuation (revision 2)."""
+    await _prepare_open_pull(db, a, monkeypatch)
     rejected, request, _ = await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a))
     await github_approval_service.ensure_continuation_request_message(db, a.item, request, rejected)
     await github_approval_service.decide_continuation(db, a.item, authenticated_leader_member_id=a.leader.id,
         decision="rejected", reason="Not needed", request_id=request.id)
-    await github_dispatch_service.escalate_without_notification(db, a.item, "plan_blocked")
+    return await _continue_attempt(db, a, phase)
+
+
+async def _continue_attempt(db, a, phase="implementation"):
+    if a.item.dispatch_status != "escalated":
+        await github_dispatch_service.escalate_without_notification(db, a.item, "plan_blocked")
     proposal = amendment(a, ["src/base.py"])
     if phase == "diagnostic":
         proposal.update(phase=phase, allowed_actions=["revert_diagnostic_changes"])
@@ -2388,10 +2397,9 @@ async def _continue_after_a_rejected_amendment(db, a, monkeypatch, phase="implem
     return revision, approval
 
 
-async def _accepted_after_a_rejected_amendment(db, a, monkeypatch):
+async def _accept_continuation(db, a, monkeypatch, revision):
     from app.services.github_ci_watch_service import github_ci_watch_service
     monkeypatch.setattr(github_ci_watch_service, "_wake", AsyncMock(return_value=True))  # it needs a live terminal
-    revision, approval = await _continue_after_a_rejected_amendment(db, a, monkeypatch)
     await submit_revision(db, a, revision)
     await bind_submitted_review(db, a, revision)
     await db.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == a.reviewer.team_slot_id).values(role="verifier"))
@@ -2399,8 +2407,7 @@ async def _accepted_after_a_rejected_amendment(db, a, monkeypatch):
     await settle_accepted(db, a, await record_accepted(db, a))
     await db.refresh(a.item)
     assert (a.item.dispatch_status, revision.status) == ("verifying", "completed")
-    client = _HoldClient(pull=a.pull, check_runs=green_runs(a.head))
-    return revision, approval, client
+    return _HoldClient(pull=a.pull, check_runs=green_runs(a.head))
 
 
 async def _poll(db, a, client):
@@ -2410,11 +2417,28 @@ async def _poll(db, a, client):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recorded", [True, False], ids=["current", "activated_before_the_fix"])
-@pytest.mark.parametrize("by_hand", [False, True], ids=["automatic", "by_hand"])
-async def test_accepted_work_after_a_rejected_amendment_is_merged(db, healthy_attempt, monkeypatch, by_hand, recorded):
+@pytest.mark.parametrize("by_hand,recorded,diagnostic", [
+    pytest.param(False, True, False, id="automatic"),
+    pytest.param(False, True, True, id="automatic_after_a_diagnostic"),
+    pytest.param(True, True, False, id="by_hand"),
+    pytest.param(False, False, False, id="automatic_activated_before_the_fix"),
+    pytest.param(True, False, False, id="by_hand_activated_before_the_fix"),
+])
+async def test_accepted_work_after_a_rejected_amendment_is_merged(
+    db, healthy_attempt, monkeypatch, by_hand, recorded, diagnostic,
+):
     a = healthy_attempt
-    _revision, approval, client = await _accepted_after_a_rejected_amendment(db, a, monkeypatch)
+    revision, approval = await _continue_after_a_rejected_amendment(
+        db, a, monkeypatch, phase="diagnostic" if diagnostic else "implementation")
+    if diagnostic:
+        await github_verification_service.submit_diagnostic_completion(
+            db, a.item, a.scope, authenticated_owner_member_id=a.owner.id,
+            authenticated_owner_slot_id=a.owner.team_slot_id, revision_number=revision.revision,
+            dispatch_nonce=a.item.dispatch_nonce, current_head_sha=a.head, result_summary="Found the cause",
+            evidence={}, lease_token=a.workspace.lease_token)
+        await db.refresh(a.item)
+        revision, approval = await _continue_attempt(db, a)
+    client = await _accept_continuation(db, a, monkeypatch, revision)
     if not recorded:  # what an older version left behind: the acknowledgement stayed empty and one round behind
         await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == a.item.id).values(
             ack_received_at=None, ack_approval_round=1))
@@ -2435,9 +2459,25 @@ async def test_accepted_work_after_a_rejected_amendment_is_merged(db, healthy_at
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_a_continuation_after_a_rejected_first_plan_waits_for_a_human_merge(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    a.approval.status = "rejected"
+    assert await github_dispatch_service.apply_approval_decision(db, a.item, a.scope, decision="rejected",
+        approval_round=1, dispatch_nonce=a.item.dispatch_nonce, owner_member_id=a.owner.id)
+    await _prepare_open_pull(db, a, monkeypatch)
+    revision, _approval = await _continue_attempt(db, a)
+    client = await _accept_continuation(db, a, monkeypatch, revision)
+    await _poll(db, a, client)
+    assert (a.item.dispatch_status, client.merge_calls) == ("ready_for_review", 0), a.item.status_note
+    assert "approval was not recorded under enforced identity" in a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_a_new_amendment_after_the_acknowledged_continuation_stops_the_item_again(db, healthy_attempt, monkeypatch):
     a = healthy_attempt
-    _revision, _approval, client = await _accepted_after_a_rejected_amendment(db, a, monkeypatch)
+    revision, _approval = await _continue_after_a_rejected_amendment(db, a, monkeypatch)
+    client = await _accept_continuation(db, a, monkeypatch, revision)
     await github_approval_service.create_scope_amendment_request(
         db, a.item, a.scope, **amendment(a, ["src/base.py", "src/later.py"]))
     await _poll(db, a, client)
@@ -2479,6 +2519,7 @@ async def test_only_the_current_leaders_approval_of_this_round_is_recorded(db, h
 
     assert (await recorded())["ack_approval_round"] == approval.approval_round == 2
     assert await recorded(a.item, approval_round_count=3) == {}
+    assert await recorded(a.item, ack_enforcement_epoch=None) == {}
     assert await recorded(approval, status="rejected") == {}
     assert await recorded(approval, leader_member_id=a.owner.id) == {}
     assert await recorded(a.preset, leader_slot_id=a.owner.team_slot_id) == {}

@@ -691,8 +691,13 @@ class GithubDispatchService:
         that replaces it carries the current Leader's approval of that round, so the item records it, as an amendment
         does. The guards keep it true in the activation write. A diagnostic approves no work to merge, and an
         acknowledgement that is still present stays. The merge gate reads all of this again.
+
+        The item must still have its earlier enforced approval (``ack_enforcement_epoch``). An amendment request keeps
+        it; a rejected first plan, a handoff and a retry clear it. A continuation approves only its own paths, so it
+        never stands in for a plan that nobody approved.
         """
-        if revision.phase != "implementation" or item.ack_received_at is not None:
+        if (revision.phase != "implementation" or item.ack_received_at is not None
+                or item.ack_enforcement_epoch != 1):
             return (), {}
         _owner, leader = await agent_mail_service._dispatch_participants(db, item)
         request = await db.get(GithubApprovalRequest, revision.approval_request_id, populate_existing=True)
@@ -713,12 +718,12 @@ class GithubDispatchService:
         )
         if await db.scalar(select(GithubApprovalRequest.id).where(*approved)) is None:
             return (), {}
-        guards = (GithubWorkItem.ack_received_at.is_(None),
+        guards = (GithubWorkItem.ack_received_at.is_(None), GithubWorkItem.ack_enforcement_epoch == 1,
                   GithubWorkItem.approval_round_count == request.approval_round,
                   exists(select(GithubApprovalRequest.id).where(*approved)))
         return guards, dict(
             ack_received_at=now, ack_approver_member_id=leader.id, ack_approval_round=request.approval_round,
-            ack_enforcement_epoch=1, ack_evidence_message_id=request.decision_message_id)
+            ack_evidence_message_id=request.decision_message_id)
 
     async def activate_continuation_revision(
         self,
