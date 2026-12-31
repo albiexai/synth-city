@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -288,5 +291,42 @@ func TestPhoneDownloadsAReceivedFile(t *testing.T) {
 	p.spike.downloads.Wait()
 	if len(fetched) != 1 || fetched[0].GetDirectPath() != "/d" {
 		t.Errorf("fetched %v, want only the file of the chosen chat", fetched)
+	}
+}
+
+// Guard: the library's upload error holds the address with the media login. Nothing keeps it.
+func TestFailedUploadKeepsNoAddressOrLogin(t *testing.T) {
+	const address = "https://media.invalid/mms/document/x?auth=FAKE-LOGIN&token=t"
+	failure := &url.Error{Op: "Post", URL: address, Err: context.Canceled}
+	p := offline(t, false)
+	p.spike.lib = p
+	p.upload = func(context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+		return whatsmeow.UploadResponse{}, fmt.Errorf("failed to execute request: %w", failure)
+	}
+	if _, err := p.SendFile(context.Background(), fakeOwner, "ID1", trialFile("txt")); err == nil || err.Error() != "upload failed" {
+		t.Errorf("error %v", err)
+	}
+	var printed bytes.Buffer
+	log.SetOutput(&printed)
+	defer log.SetOutput(os.Stderr)
+	p.spike.send(context.Background(), fakeOwner, "ID1", 1, "txt")
+	kept := printed.String()
+	files, err := os.ReadDir(p.spike.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(p.spike.dir, file.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept += string(data)
+	}
+	if !strings.Contains(kept, "send failed: upload failed") || strings.Contains(kept, "FAKE-LOGIN") || strings.Contains(kept, "media.invalid") {
+		t.Errorf("log and state folder:\n%s", kept)
+	}
+	// The second guard: an address leaves no error text that another path prints.
+	if got := scrub(failure.Error()); strings.Contains(got, "FAKE-LOGIN") || strings.Contains(got, "media.invalid") {
+		t.Errorf("scrubbed: %q", got)
 	}
 }

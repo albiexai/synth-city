@@ -223,6 +223,10 @@ func (p *phone) Send(ctx context.Context, to, id, text string) (time.Time, error
 	return resp.Timestamp, err
 }
 
+// errUpload stands for the library's error. That error can hold the address of the upload, which
+// carries the media login of the session.
+var errUpload = errors.New("upload failed")
+
 // SendFile uploads the file, then sends the message that points to it.
 func (p *phone) SendFile(ctx context.Context, to, id string, file trial) (time.Time, error) {
 	jid, err := types.ParseJID(to)
@@ -235,7 +239,7 @@ func (p *phone) SendFile(ctx context.Context, to, id string, file trial) (time.T
 	}
 	up, err := p.upload(ctx, file.Data, kind)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, errUpload
 	}
 	msg := &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{URL: &up.URL, DirectPath: &up.DirectPath,
 		MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,

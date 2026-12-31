@@ -54,7 +54,12 @@ var (
 	accounts = regexp.MustCompile(`\S*@\S+|\d{5,}`)
 )
 
-func scrub(text string) string { return accounts.ReplaceAllString(text, "#") }
+// An address can carry a login, so no printed error keeps one.
+var addresses = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://\S+`)
+
+func scrub(text string) string {
+	return accounts.ReplaceAllString(addresses.ReplaceAllString(text, "#"), "#")
+}
 
 // incoming is one message, with no library types. Only Text holds content.
 type incoming struct {
