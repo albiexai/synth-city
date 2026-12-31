@@ -1,6 +1,6 @@
 """SQLAlchemy database models."""
 from datetime import datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -1173,6 +1173,73 @@ class FactoryInstance(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     instance_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+
+
+class HostReading(Base):
+    """A sample from a disk or another host signal. Times are stored in UTC."""
+
+    __tablename__ = "host_monitoring_readings"
+    __table_args__ = (Index("ix_host_monitoring_readings_factory_time", "factory_id", "observed_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    factory_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    source_key: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    values: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+
+
+class HostLevel(Base):
+    """Current level and its start time for one condition on one source."""
+
+    __tablename__ = "host_monitoring_levels"
+
+    factory_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    source_key: Mapped[str] = mapped_column(String, primary_key=True)
+    reason: Mapped[str] = mapped_column(String, primary_key=True)
+    level: Mapped[str] = mapped_column(String, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class HostHold(Base):
+    """An active hold for one factory, disk and condition."""
+
+    __tablename__ = "host_monitoring_holds"
+
+    factory_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    disk_key: Mapped[str] = mapped_column(String, primary_key=True)
+    reason: Mapped[str] = mapped_column(String, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_read_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class HostHoldException(Base):
+    """An exception to one hold, with a durable identity for audit events."""
+
+    __tablename__ = "host_monitoring_exceptions"
+    __table_args__ = (UniqueConstraint("factory_id", "disk_key", "reason"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    factory_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    disk_key: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str] = mapped_column(String, nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class HostGap(Base):
+    """A recorded outage interval, with boot IDs when the host provides them."""
+
+    __tablename__ = "host_monitoring_gaps"
+    __table_args__ = (Index("ix_host_monitoring_gaps_factory_time", "factory_id", "ended_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    factory_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ended_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    previous_boot_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    boot_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
 
 
 class FactoryUser(Base):

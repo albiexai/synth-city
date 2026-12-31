@@ -237,6 +237,7 @@ A controller older than 4.5 has no Overview route. The screen then says `Overvie
 
 - **Size.** The terminal keeps the size of the Supervisor's pane, not the size of your window. It never changes the pane.
 - **Small window.** You see the part of the pane around the cursor. Make the window larger to see more. Rows never wrap.
+- **Mouse wheel.** Some terminals send the wheel as arrow keys on this screen. `synth` asks your terminal for this setting (mode 1007). When it is on, `synth` turns it off while the view is open. A terminal that does not report it stays as it is: in `kitty`, the wheel still sends arrow keys.
 - **Limits.** Your terminal keeps no scrollback of this view. Mouse reports, the window title, clipboard writes and extended keyboard modes of the pane do not reach your terminal.
 - **Older controllers.** A controller that does not tell the size, such as v4.6, works as before: the output goes to your window as it is.
 - `Ctrl-]` returns to the Supervisor screen.
