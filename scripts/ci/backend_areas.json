@@ -47,6 +47,7 @@
     "backend/app/services/agent_config_settings.py": "imported by the upgrade code",
     "backend/app/services/campaign_record_service.py": "imported by the upgrade code",
     "backend/app/services/factory_audit_service.py": "imported by the upgrade code",
+    "backend/app/services/host_settings.py": "imported by the upgrade code",
     "backend/app/services/github_check_observation.py": "imported by the upgrade code",
     "backend/app/services/github_client.py": "imported by the upgrade code",
     "backend/app/services/github_offline.py": "imported by the upgrade code",

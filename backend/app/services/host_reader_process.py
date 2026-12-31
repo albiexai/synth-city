@@ -114,12 +114,12 @@ class Reader:
         threading.Thread(target=run, daemon=True).start()
         return result
 
-    def read(self, workspaces: Iterable[str]) -> list[DiskReading]:
+    def read(self, workspaces: Iterable[str], added: Iterable[str] = ()) -> list[DiskReading]:
         """One reading of every watched disk."""
         def watched():
             found, user = load_layout(), settings.harness_agent_user
             return host_disks.agent_account(found, user), host_disks.watched_folders(
-                found, database_url=settings.database_url, harness_user=user, workspaces=workspaces)
+                found, database_url=settings.database_url, harness_user=user, workspaces=workspaces, added=added)
 
         def mounts():
             return self._start(READ_SECONDS, lambda: host_disks.read_mounts("self"), "mounts")()
@@ -175,7 +175,9 @@ def main() -> None:
     threading.Thread(target=_end_with_controller, args=(requests.fileno(),), daemon=True).start()
     reader = Reader()
     for line in requests:
-        answers.write(json.dumps(reader.read(json.loads(line)), default=str).encode() + b"\n")
+        request = json.loads(line)
+        rows = reader.read(**request) if isinstance(request, dict) else reader.read(request)
+        answers.write(json.dumps(rows, default=str).encode() + b"\n")
         answers.flush()
 
 

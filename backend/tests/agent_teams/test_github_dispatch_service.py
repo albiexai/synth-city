@@ -3294,7 +3294,11 @@ def test_available_memory_mb_reads_memavailable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dispatch_queues_when_available_memory_below_floor(db, monkeypatch):
+@pytest.mark.parametrize("override,available", [(False, 2999), (True, 3999)])
+async def test_dispatch_queues_when_available_memory_below_floor(db, monkeypatch, override, available):
+    if override:
+        from app.services import host_settings
+        monkeypatch.setattr(host_settings, "_overrides", {"memory_min_mb": 4000})
     preset, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -3306,7 +3310,7 @@ async def test_dispatch_queues_when_available_memory_below_floor(db, monkeypatch
     )
     db.add(item)
     await db.commit()
-    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 2999)
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: available)
 
     async def fake_launcher(db_, preset_id, request):
         raise AssertionError("should not launch below the memory floor")
@@ -3325,7 +3329,11 @@ async def test_dispatch_queues_when_available_memory_below_floor(db, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_dispatch_proceeds_when_available_memory_above_floor(db, monkeypatch):
+@pytest.mark.parametrize("hold,available", [(True, 3001), (False, 1)])
+async def test_dispatch_proceeds_when_available_memory_above_floor(db, monkeypatch, hold, available):
+    if not hold:
+        from app.services import host_settings
+        monkeypatch.setattr(host_settings, "_overrides", {"hold_memory": False})
     preset, slots, scope = await _team(db)
     item = GithubWorkItem(
         scope_id=scope.id,
@@ -3337,7 +3345,7 @@ async def test_dispatch_proceeds_when_available_memory_above_floor(db, monkeypat
     )
     db.add(item)
     await db.commit()
-    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 3001)
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: available)
     launches = []
 
     class _Result:

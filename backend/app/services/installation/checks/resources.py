@@ -5,6 +5,7 @@ import asyncio
 import shutil
 from pathlib import Path
 
+from app.services import host_settings
 from app.services.installation.acknowledgements import default_fingerprint
 from app.services.installation.engine import CheckContext, CheckResult
 
@@ -32,11 +33,14 @@ async def _memory(ctx: CheckContext) -> Reading:
     available = await asyncio.to_thread(_memory_mib)
     if available is None or available < 0:
         return Reading("unknown", "Available memory could not be read")
-    limit = ctx.settings.github_min_available_memory_mb
-    evidence = {"available_MiB": str(available), "threshold_MiB": str(limit)}
+    policy = host_settings.current(ctx.settings)
+    limit = policy.memory_min_mb
+    evidence = {"available_MiB": str(available), "threshold_MiB": str(limit),
+                "hold_new_work": str(policy.hold_memory).lower()}
+    threshold = "dispatch threshold" if policy.hold_memory else "configured threshold (hold disabled)"
     if available < limit:
-        return Reading("warn", "Available memory is below the dispatch threshold", evidence)
-    return Reading("pass", "Available memory meets the dispatch threshold", evidence)
+        return Reading("warn", f"Available memory is below the {threshold}", evidence)
+    return Reading("pass", f"Available memory meets the {threshold}", evidence)
 
 
 async def _disk(ctx: CheckContext) -> Reading:

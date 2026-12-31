@@ -145,7 +145,7 @@ def test_a_folder_the_controller_cannot_see_is_unknown(host):
 
     assert by_path(rows) == {
         str(base / "seen"): ("8:1", None), str(base / "missing"): (None, "not_visible"),
-        str(base / "loop"): (None, "not_visible"), str(base / "a-file"): (None, "not_visible"),
+        str(base / "loop"): (None, "cannot_read"), str(base / "a-file"): (None, "not_visible"),
         "None": (None, "no_path"),
     }
     assert [row.main for row in rows] == [False, True, False, False, False]  # an unknown data folder stays Main
@@ -160,7 +160,7 @@ def test_a_folder_the_agents_see_differently_is_unknown(host, process, device, r
     shared = host.folder("shared/ws")
     (scratch.path / "ws").symlink_to("../shared/ws")
     (scratch.path / "hop").symlink_to(scratch.path / "ws")
-    linked = Folder("added", scratch.path / "hop")  # through two links to a folder outside the private mount
+    linked = Folder("system", scratch.path / "hop")  # through two links to a folder outside the private mount
     assert by_path(host.rows(linked)) == {str(shared.path): ("8:1", None)}
 
     host.see(process, (scratch.path, device, "tmpfs", root))
@@ -209,3 +209,10 @@ def test_a_database_that_is_not_on_this_computer_is_unknown(host, url):
                 if entry.role == "database"]
 
     assert [(row.device, row.folders[0].reason) for row in host.rows(*database)] == [(None, "no_path")]
+
+
+def test_added_folder_rejects_link(host):
+    target = host.folder("target")
+    link = host.base / "link"
+    link.symlink_to(target.path)
+    assert by_path(host.rows(Folder("added", link))) == {str(link): (None, "cannot_read")}

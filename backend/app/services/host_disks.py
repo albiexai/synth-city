@@ -183,7 +183,8 @@ def _proven(own: list[Mount] | None, parts: Sequence[str]) -> int:
     return len(Path(held.point).parts) - 1 if held is not None else 0
 
 
-def _resolve(path: Path, own: list[Mount] | None, touch: Callable[[str], None]) -> tuple[str, list[str]]:
+def _resolve(path: Path, own: list[Mount] | None, touch: Callable[[str], None],
+             *, follow_links: bool = True) -> tuple[str, list[str]]:
     """The real path, and the place of each symlink on the way to it. It calls `touch` before it asks for a step."""
     current, pending, links = "/", deque(path.absolute().parts[1:]), []
     while pending:
@@ -200,6 +201,8 @@ def _resolve(path: Path, own: list[Mount] | None, touch: Callable[[str], None]) 
             current = step
             continue
         links.append(step)
+        if not follow_links:
+            return step, links
         if len(links) > 40:  # Linux pathname link traversal limit.
             raise OSError(errno.ELOOP, "Too many symbolic links", step)
         target = Path(os.readlink(step))
@@ -225,7 +228,9 @@ def locate(folder: Folder, own: list[Mount] | None, views: list[list[Mount]] | N
     if folder.path is None:
         return unknown("no_path")
     try:
-        path, links = _resolve(folder.path, own, touch)
+        path, links = _resolve(folder.path, own, touch, follow_links=folder.role != "added")
+        if folder.role == "added" and links:
+            return unknown("cannot_read")
         touch(path)
         mode = os.stat(folder.path).st_mode  # the kernel also refuses what the walk lets through, as ".." after a file
     except FileNotFoundError:
