@@ -288,7 +288,8 @@ class ChatDelivery:
         # The screen comes last: a prompt can open while the database answers.
         reason = await refused()
         before = await self._look_until(enter_by)
-        if reason or before is None or not self._holds(before, text):
+        # Reading a large screen takes time, so the limit counts again after it (#3673).
+        if reason or before is None or not self._holds(before, text) or self.clock() > enter_by:
             return self._left(before or await self._look(), reason or "no_match")
         try:
             await send_input(self.tmux, self.pane.bound, [("key", "Enter")])

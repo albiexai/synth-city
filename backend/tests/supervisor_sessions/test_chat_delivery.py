@@ -16,7 +16,7 @@ from sqlalchemy import event
 from app.models.database import SupervisorSession, SupervisorWriterReservation as Reservation
 from app.services.supervisor_sessions import chat_delivery, pane_hub, writer
 from app.services.supervisor_sessions.chat_delivery import DeliveryProgress, DeliveryResult
-from tests.supervisor_sessions.test_chat_screen import BOTH, CAPTURES, HELLO, TEXTS, in_width, screen
+from tests.supervisor_sessions.test_chat_screen import BOTH, CAPTURES, HELLO, TEXTS, in_width, screen, with_art
 from tests.supervisor_sessions.test_pane_hub import layout as layout
 from tests.supervisor_sessions.test_pane_tmux import FakePane, allows_write, expand
 from tests.supervisor_sessions.test_writer_reservation import env as env, rows, take
@@ -166,6 +166,34 @@ async def test_empty_line_gets_text_then_one_enter(chat, provider):
     assert await chat.deliver() == DELIVERED
     assert chat.terminal.steps == [
         "read", "reserve", "read", "recheck", "paste", "read", "read", "recheck", "read", "Enter", "read"]
+    assert await rows(chat.env) == {"chat-1": (False, "done")}
+
+
+@BOTH
+async def test_no_enter_when_reading_the_last_screen_passes_the_limit(chat, monkeypatch, provider):
+    """The screen comes in time, but reading it ends after the limit. A large screen takes time to read (#3673)."""
+    held, reads = chat_delivery.box_holds, []
+    limit = chat_delivery.ENTER_WITHIN_SECONDS.get(provider, chat_delivery.TEXT_SHOWS_SECONDS)
+
+    def slow(*args, **kwargs):
+        reads.append(args)
+        if len(reads) == 3:  # the look directly before the Enter, after the two equal ones
+            chat.clock.now += limit
+        return held(*args, **kwargs)
+
+    monkeypatch.setattr(chat_delivery, "box_holds", slow)
+    assert await chat.deliver() == DeliveryResult("unclear", "text_left_in_line", "no_match")
+    assert len(reads) == 3 and "Enter" not in chat.terminal.steps
+
+
+@BOTH
+async def test_large_colourful_screen_gets_text_then_one_enter(chat, provider):
+    terminal = chat.terminal
+    terminal.show = lambda name: setattr(terminal, "screen", with_art(screen(provider, name)))
+    terminal.width, terminal.height = "200", "60"
+    terminal.show("idle-120x40")
+    assert len(terminal.screen) > 400_000
+    assert await chat.deliver() == DELIVERED
     assert await rows(chat.env) == {"chat-1": (False, "done")}
 
 

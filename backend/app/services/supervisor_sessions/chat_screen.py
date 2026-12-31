@@ -21,7 +21,9 @@ ScreenKind = Literal["empty_input", "unsent_text", "prompt", "unknown"]
 
 MEASURED_VERSIONS = {"claude-code": "2.1.357", "codex-cli": "0.180.0"}
 CHAT_HARNESSES: frozenset[str] = frozenset(MEASURED_VERSIONS)
-MAX_SCREEN_CHARS = 65536
+# The largest screen must fit, as for a viewer (``pane_hub.SUBSCRIBER_BYTES``): at 200 by 60, with other colours and
+# styles in each cell, tmux gave 933,925 bytes (#3673). A screen above this stays unknown.
+MAX_SCREEN_CHARS = 1024 * 1024
 
 
 @dataclass(frozen=True)
