@@ -6,6 +6,7 @@ Detection uses sessions of its own, against a file database here, so a second co
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ from app.services.operations_health_service import (
     VERIFYING_AFTER_MERGE_MINUTES, HostStart, OperationsHealthService,
 )
 from tests.agent_teams.ready_round import ReadyClient
-from tests.auth_clients import gated_app, member
+from tests.auth_clients import anonymous, emergency_key, gated_app, member
 
 
 @pytest_asyncio.fixture
@@ -61,6 +62,8 @@ async def ops(tmp_path, monkeypatch):
     monkeypatch.setattr(ops_module.operations_health_service, "_skips", {})
     monkeypatch.setattr(ops_module.operations_health_service, "_missing", {})
     monkeypatch.setattr(ops_module.operations_health_service, "_assigned_unwakeable_since", {})
+    monkeypatch.setattr(ops_module.operations_health_service, "_health_task", None, raising=False)
+    monkeypatch.setattr(ops_module.operations_health_service, "_last_findings_reasons", (), raising=False)
     yield SimpleNamespace(maker=maker, service=service, engine=engine)
     await engine.dispose()
 
@@ -843,6 +846,107 @@ async def test_health_still_answers_when_the_findings_cannot_be_read(ops, monkey
     assert await root_health() == {"status": "running"}
 
 
+@pytest.mark.asyncio
+async def test_authorized_health_answers_during_real_database_lock(ops, monkeypatch):
+    monkeypatch.setattr(ops_module, "HEALTH_READ_SECONDS", 0.05, raising=False)
+    service = ops_module.operations_health_service
+    await _seed(ops)
+    await service.record_poll_failure("o", "r", RuntimeError("private detail"))
+    assert (await health_check())["reasons"] == [POLL_ROLLED_BACK]
+    with gated_app(ops.maker) as app:
+        async with emergency_key(app) as caller, anonymous(app) as nobody, ops.engine.connect() as locked:
+            await locked.exec_driver_sql("BEGIN EXCLUSIVE")
+            try:
+                root = await asyncio.wait_for(nobody.get("/health"), 1)
+                assert root.json() == {"status": "running"}
+                report = await asyncio.wait_for(caller.get("/api/v1/health"), 1)
+                assert report.status_code == 200
+                body = report.json()
+                assert body["status"] == "ok" and body["health"] == "degraded"
+                assert body["reasons"] == ["findings_unreadable", POLL_ROLLED_BACK]
+                assert body["open_findings"] is None and "private detail" not in report.text
+                assert (await nobody.get("/api/v1/health")).status_code == 401
+            finally:
+                await locked.rollback()
+                pending = getattr(service, "_health_task", None)
+                if pending is not None:
+                    await asyncio.wait_for(pending, 5)
+            await service.record_poll_success("o", "r")
+            assert (await caller.get("/api/v1/health")).json()["health"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_two_authorized_health_reads_share_a_deliberately_blocked_query(ops, monkeypatch):
+    monkeypatch.setattr(ops_module, "HEALTH_READ_SECONDS", 0.05, raising=False)
+    service = ops_module.operations_health_service
+    await _seed(ops)
+    await service.record_poll_failure("o", "r", RuntimeError("fixture"))
+    assert (await health_check())["reasons"] == [POLL_ROLLED_BACK]
+    entered, finish = asyncio.Event(), asyncio.Event()
+    original = service._findings_health
+    calls = 0
+
+    async def blocked():
+        nonlocal calls
+        calls += 1
+        entered.set()
+        await finish.wait()
+        return await original()
+
+    monkeypatch.setattr(service, "_findings_health", blocked)
+    with gated_app(ops.maker) as app:
+        async with ops.maker() as db, member(app, db) as caller:
+            try:
+                first = asyncio.create_task(caller.get("/api/v1/health"))
+                await asyncio.wait_for(entered.wait(), 1)
+                second = asyncio.create_task(caller.get("/api/v1/health"))
+                for reply in await asyncio.wait_for(asyncio.gather(first, second), 1):
+                    assert reply.status_code == 200
+                    body = reply.json()
+                    assert body["reasons"] == ["findings_unreadable", POLL_ROLLED_BACK]
+                    assert body["open_findings"] is None
+                assert calls == 1
+            finally:
+                finish.set()
+                pending = getattr(service, "_health_task", None)
+                if pending is not None:
+                    await asyncio.wait_for(pending, 5)
+            await service.record_poll_success("o", "r")
+            assert (await caller.get("/api/v1/health")).json()["health"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_health_public_host_problem_requires_a_confirmed_level(ops, monkeypatch):
+    from app.services.host_levels import Holds, host_levels
+
+    memory = ("memory", "memory")
+    disk = ("private-folder", "free_space")
+    levels = {}
+    held = {memory}
+    monkeypatch.setattr(host_levels, "levels", lambda: levels)
+    monkeypatch.setattr(host_levels, "holds", lambda: Holds(False, frozenset(held)))
+    assert "host_problem" not in (await health_check())  # the immediate memory hold is not a red card
+    levels[disk] = SimpleNamespace(level="warning")
+    warning = await health_check()
+    assert warning["host_problem"] == {"level": "warning", "holding": False}
+    assert warning["reasons"] == ["host_warning"]
+    levels[memory] = SimpleNamespace(level="critical")
+    critical = await health_check()
+    assert critical["host_problem"] == {"level": "critical", "holding": True}
+    assert critical["reasons"] == ["host_critical", "host_warning"]
+    assert "private-folder" not in str(critical)
+
+    def unavailable():
+        raise RuntimeError("database is gone")
+
+    monkeypatch.setattr(ops_module.operations_health_service, "_session", unavailable)
+    unavailable_report = await health_check()
+    assert unavailable_report["host_problem"] == critical["host_problem"]
+    assert unavailable_report["reasons"] == ["findings_unreadable", "host_critical", "host_warning"]
+    assert "private-folder" not in str(unavailable_report)
+    assert await root_health() == {"status": "running"}
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_initialized_database_that_lost_the_findings_table_is_unreadable_not_healthy(ops):
@@ -851,10 +955,11 @@ async def test_an_initialized_database_that_lost_the_findings_table_is_unreadabl
     await _seed(ops)
     await ops.service.record_poll_failure("o", "r", RuntimeError("fixture"))
     assert (await ops.service.health())["health"] == "degraded"
+    assert (await health_check())["reasons"] == [POLL_ROLLED_BACK]
     async with ops.engine.begin() as connection:
         await connection.execute(text("DROP TABLE operations_findings"))
     for body in (await ops.service.health(), await health_check()):
-        assert body["health"] == "degraded" and body["reasons"] == ["findings_unreadable"]
+        assert body["health"] == "degraded" and body["reasons"] == ["findings_unreadable", POLL_ROLLED_BACK]
         assert body["open_findings"] is None
     assert await root_health() == {"status": "running"}
 

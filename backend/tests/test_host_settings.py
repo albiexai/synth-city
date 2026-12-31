@@ -1,6 +1,6 @@
 """Admin host policy and report, including actual authorization and persistence."""
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -166,6 +166,39 @@ async def test_host_report_factory_isolation(user_store, monkeypatch):
     assert len(body["levels"]) == len(body["holds"]) == len(body["gaps"]) == 1
     assert body["current_readings"][0]["error"] == "cannot be read"
     assert "agents_see_differently" not in reply.text
+
+
+async def test_compact_host_report_is_admin_only_and_keeps_recent_latest_rows(user_store, monkeypatch):
+    from app.services.host_disks import Disk, FolderDisk
+    from app.services.host_reader import host_reader
+    from app.services.host_reader_process import DiskReading, Space
+
+    current = DiskReading(Disk("8:1", "ext4", (FolderDisk("data", Path("/private/data"), "8:1", "ext4", None),), True),
+                          Space(20, 100, None, None, False))
+    monkeypatch.setattr(host_reader, "readings", lambda: (current,))
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with user_store.begin() as db:
+        factory = await read_factory_instance_id(db)
+        for identity, key, kind, age, free in (
+            (factory, "8:1", "disk", 60, 10), (factory, "8:1", "disk", 0, 20),
+            (factory, "memory", "memory", 0, 30), (factory, "old-disk", "disk", 3600, 40),
+            (factory, "swap", "swap", 0, 50), (uuid4(), "other-factory", "disk", 0, 60),
+        ):
+            db.add(HostReading(factory_id=identity, source_key=key, kind=kind,
+                               observed_at=now - timedelta(seconds=age), values={"free_bytes": free}))
+    with gated_app(user_store) as app:
+        async with user_store() as db, member(app, db) as person, anonymous(app) as nobody, admin(app, db) as operator:
+            path = HOST + "?summary=true"
+            assert (await person.get(path)).status_code == 403
+            assert (await nobody.get(path)).status_code == 401
+            reply = await operator.get(path)
+            assert reply.status_code == 200 and reply.headers["Cache-Control"] == "no-store"
+            body = reply.json()
+            assert {row["source_key"]: row["values"]["free_bytes"] for row in body["readings"]} == {"8:1": 20, "memory": 30, "swap": 50}
+            assert body["current_readings"][0]["folders"] == [["data", "/private/data"]]
+            assert "current_levels" in body and "current_holds" in body
+            assert not any(body.get(name) for name in ("levels", "holds", "gaps", "gap_teams", "exceptions"))
+            assert "other-factory" not in reply.text and "old-disk" not in reply.text
 
 
 async def test_host_policy_rolls_back_if_audit_fails(user_store, monkeypatch):
