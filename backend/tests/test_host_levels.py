@@ -1,5 +1,6 @@
 """Levels and holds from the disk readings (#3442)."""
 import asyncio
+import sqlite3
 import sys
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
+from app.models.base import stop_broken_connections_at_once
 from app.models.database import HostHold, HostLevel, HostReading
 from app.services import host_disks, host_levels, host_reader
 from app.services.host_disks import Disk, FolderDisk
@@ -285,14 +287,40 @@ async def test_a_slow_write_loses_no_round_and_no_start(clock, monitoring_db):  
     async with asyncio.timeout(30):
         while not calls:
             await asyncio.sleep(0.01)
-    for space in (WARNING, *[CRITICAL] * 10):
+    for space in (WARNING, *[CRITICAL] * 11):
         clock.seconds += 60
         levels.observe((disk(**space),))
     release.set()
     await writing
-    assert calls == [[], ["warning"], *[["critical"]] * 10] and len(started) == 2
-    async with session() as db:
+    assert calls == [[], ["warning"], *[["critical"]] * 11] and len(started) == 2  # also the warning
+    async with session() as db:  # the first was stored; then 10 minutes of rounds: the warning's sample went
         assert len(list(await db.scalars(select(HostReading)))) == 12
+
+
+async def test_refused_writes_keep_ten_minutes_of_rounds(clock, monitoring_db):  # noqa: F811
+    _, session, _ = monitoring_db
+    database, recorded = SimpleNamespace(down=True), []
+
+    def sessions():
+        if database.down:
+            raise OSError("database")
+        return session()
+
+    levels = recorded_levels(sessions, recorded)
+    for minute in range(13):
+        clock.seconds = 60 * minute
+        levels.observe((disk(**(CRITICAL if minute else WARNING)),))
+        await levels.store()
+    assert levels.holds().held == {("8:1", "free_space")}
+    assert [level for _, level in recorded[0]] == ["warning"]  # told although nothing was stored
+
+    database.down = False
+    await levels.store()
+    async with session() as db:
+        stored = sorted(row.observed_at.replace(tzinfo=None) for row in await db.scalars(select(HostReading)))
+        holds = [(hold.disk_key, hold.reason) for hold in await db.scalars(select(HostHold))]
+    assert stored == [(NOW + timedelta(minutes=minute)).replace(tzinfo=None) for minute in range(2, 13)]
+    assert holds == [("8:1", "free_space")]
 
 
 class Reader:
@@ -338,10 +366,11 @@ def slow_restore(monkeypatch, fails=False):
     release, prepare = asyncio.Event(), host_levels.prepare_host_monitoring_start
 
     async def waiting(db, *, now):
+        holds = await prepare(db, now=now)  # the cleanup: the writer lock is held from here
         await release.wait()
         if fails:
             raise OSError("database")
-        return await prepare(db, now=now)
+        return holds
 
     monkeypatch.setattr(host_levels, "prepare_host_monitoring_start", waiting)
     return release
@@ -393,7 +422,7 @@ async def test_a_kept_hold_counts_when_a_slow_restore_ends(
 ], ids=["error", "time-limit", "stop-before-the-limit", "stop-past-the-limit"])
 async def test_a_restore_that_fails_or_takes_too_long_keeps_no_hold(
         clock, monitoring_db, monkeypatch, caplog, ending, stop):  # noqa: F811
-    _, session, _ = monitoring_db
+    path, session, _ = monitoring_db
     await stored_critical_level(clock, session, 0)
     monkeypatch.setattr(host_levels, "FIRST_READ_SECONDS", 0.05)
     if ending == "time-limit":
@@ -407,6 +436,9 @@ async def test_a_restore_that_fails_or_takes_too_long_keeps_no_hold(
                 release.set()
             if not stop:
                 await until(lambda: recorded)
+                other = sqlite3.connect(path, timeout=1)  # another writer can write at once
+                other.execute("BEGIN IMMEDIATE")
+                other.close()
             elif ending == "restored":
                 asyncio.get_running_loop().call_later(0.2, release.set)
         release.set()  # a late end changes nothing
@@ -418,6 +450,42 @@ async def test_a_restore_that_fails_or_takes_too_long_keeps_no_hold(
     assert [record.message for record in caplog.records if "not restored" in record.message] == (
         [] if ending == "restored" else
         ["Host levels: the kept holds are not restored: " + ("OSError" if ending == "error" else "no answer")])
+
+
+@pytest.mark.parametrize("next_reading", [CRITICAL, {}], ids=["still-critical", "better"])
+async def test_a_stop_that_cannot_write_is_short_and_counts_the_lost_rounds(
+        clock, monitoring_db, monkeypatch, caplog, next_reading):  # noqa: F811
+    path, session, _ = monitoring_db
+    stop_broken_connections_at_once(session.kw["bind"].sync_engine)  # as the engine of the application (#3185)
+    monkeypatch.setattr(host_levels, "STOP_SECONDS", 0.5)
+    levels, loop = recorded_levels(session, []), asyncio.get_running_loop()
+
+    async def readings():
+        async with session() as db:
+            return len(list(await db.scalars(select(HostReading))))
+
+    other = sqlite3.connect(path)
+    try:
+        async with asyncio.timeout(20):
+            async with levels.running(Reader(0, disk(**WARNING))):
+                while not await readings():
+                    await asyncio.sleep(0.01)
+                other.execute("BEGIN IMMEDIATE")  # from now the database refuses every write
+                clock.seconds += 60
+                levels.observe((disk(**CRITICAL),))
+                assert levels.holds().held == {("8:1", "free_space")}
+                stopping = loop.time()
+            assert loop.time() - stopping < 3  # the database would wait 5 seconds
+    finally:
+        other.close()
+    assert [record.message for record in caplog.records if record.name == host_levels.__name__] == [
+        "Host levels: 1 rounds were not stored"]
+
+    second = recorded_levels(session, [])  # the next start: the first reading decides
+    async with asyncio.timeout(20):
+        async with second.running(Reader(0, disk(**next_reading))):
+            await until(lambda: not second.holds().restoring)
+            assert second.holds().held == ({("8:1", "free_space")} if next_reading else set())
 
 
 ONE_ROUND = """

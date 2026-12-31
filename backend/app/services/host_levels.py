@@ -21,6 +21,7 @@ from sqlalchemy import delete, select
 from app.database import AsyncSessionLocal
 from app.models.database import HostHold, HostLevel, HostReading
 from app.services.host_monitoring_storage import prepare_host_monitoring_start, prune_host_readings
+from app.services.conversation.tasks import stop_if_cancelled
 from app.services.host_reader import STALE_SECONDS
 from app.services.host_reader_process import DiskReading, Space
 from app.services.instance_identity import read_factory_instance_id
@@ -33,7 +34,8 @@ GIB = 1024**3
 LIMITS = (("critical", 5 * GIB, 3), ("warning", 20 * GIB, 10))  # level, bytes, percent; the worst first
 BETTER_SECONDS = 300  # a level ends, or steps down, after this long with better readings only
 FIRST_READ_SECONDS = 20.0  # the longest time that the start of the controller waits for the restore and the host
-PENDING_ROUNDS = 2880  # rounds that can wait for a write: the 48 hours of readings, one round each minute
+QUEUE_SECONDS = 600.0  # rounds that are not stored yet are kept and tried again for this long
+STOP_SECONDS = 5.0  # the longest time for the last attempt to store at a stop, all work together
 RESTORE_LIMIT_SECONDS = 300.0  # then the restore of the stored levels is given up
 _RANK = {None: 0, "warning": 1, "critical": 2}
 
@@ -89,10 +91,12 @@ class HostLevels:
         self._sessions = sessions
         self._record = record or operations_health_service.record_host_levels
         self._levels: dict[tuple[str, str], Level] = {}  # (disk, condition)
-        # The readings and the levels of each round that is not yet stored.
-        self._rounds: deque[tuple[list[dict], dict]] = deque(maxlen=PENDING_ROUNDS)
+        # The time, readings and levels of each round that is not yet stored, and the levels not yet told.
+        self._rounds: deque[tuple[float, list[dict], dict]] = deque()
+        self._untold: deque[dict] = deque()
         self._round: float | None = None
         self._restoring = self._given_up = False  # `running` restores; `restoring` lasts until then
+        self._stopping = False
         self._early: list[tuple] = []  # the rounds of the restore time, to apply again after it
         self._first, self._new, self._settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -138,9 +142,11 @@ class HostLevels:
             level = self._levels.get(key)
             if level is not None and seen == level.level and not hidden:
                 level.folders, level.unknown = here, unknown
-        if len(self._rounds) == self._rounds.maxlen:
-            logger.warning("Host levels: a round was dropped before it was stored")
-        self._rounds.append(([self._reading(row, now) for row in readings], self.levels()))
+        levels = self.levels()
+        self._untold.append(levels)
+        self._rounds.append((clock, [self._reading(row, now) for row in readings], levels))
+        while clock - self._rounds[0][0] > QUEUE_SECONDS:  # the newest state stays, the oldest readings go
+            self._rounds.popleft()
         self._new.set()
 
     def _change(self, key: tuple[str, str], found: str | None, now: datetime, clock: float) -> None:
@@ -179,14 +185,15 @@ class HostLevels:
     async def restore(self, started: datetime | None = None) -> None:
         """The levels and the kept holds of the database, under the rules for a start (#3438).
 
-        The age of a kept hold counts to `started`, the start of the controller. A restore that ends after
-        `_end_restoring` gave it up changes nothing.
+        The age of a kept hold counts to `started`, the start of the controller. It reads without the writer
+        lock. A restore that is given up changes nothing.
         """
         async with self._sessions() as db:
-            holds = {(hold.disk_key, hold.reason): hold.last_read_at
-                     for hold in await prepare_host_monitoring_start(db, now=started or _now())}
             factory_id = await read_factory_instance_id(db)
             rows = list(await db.scalars(select(HostLevel).where(HostLevel.factory_id == factory_id)))
+        async with self._sessions() as db:  # one short write: nothing else runs while it holds the lock
+            holds = {(hold.disk_key, hold.reason): hold.last_read_at
+                     for hold in await prepare_host_monitoring_start(db, now=started or _now())}
             if self._given_up:
                 return
             await db.commit()
@@ -197,9 +204,16 @@ class HostLevels:
             row.level, row.started_at, row.start_id, holds.get((row.source_key, row.reason))) for row in rows}
         self._round = None
         self._rounds.clear()
+        self._untold.clear()
         for early in self._early:
             self._apply(*early)
         self._end_restoring()
+
+    def _give_up(self, restore: asyncio.Task) -> None:
+        """Stop a restore at its limit. Its transaction is rolled back before `restoring` ends."""
+        if self._restoring and not restore.done() and not self._given_up:
+            self._given_up = True
+            restore.cancel()  # once: a second stop could leave the connection in a bad state
 
     def _end_restoring(self, problem: str | None = None) -> None:
         """Success, an error or the time limit. With a problem, the state comes only from new readings."""
@@ -214,17 +228,30 @@ class HostLevels:
         self._new.set()  # the waiting rounds can be stored now
 
     async def store(self) -> None:
-        """Keep the waiting rounds in their order: readings, levels and holds. Tell about the levels of each.
+        """Keep the waiting rounds in their order: readings, levels and holds. Then tell the levels of each.
 
-        While the stored levels are being restored, the rounds wait: a write or a list now would replace them.
+        A round that the database refuses stays, and the next call tries it again; its levels are told all the
+        same. While the stored levels are being restored, the rounds wait: a write or a list now would replace them.
         """
-        while self._rounds and not self._restoring:
-            readings, levels = self._rounds.popleft()
-            try:
-                await self._save(readings, levels)
-            except Exception as error:  # noqa: BLE001  (a full disk can stop the database: these readings are lost)
-                logger.warning("Host levels: not stored: %s", type(error).__name__)
-            await self._record([HostStart(level.start_id, level.level, level.started_at) for level in levels.values()])
+        refused = False
+        while (self._rounds or self._untold) and not self._restoring and not refused:
+            while self._rounds and not refused:
+                waiting = self._rounds[0]
+                try:
+                    await self._save(*waiting[1:])
+                except Exception as error:  # noqa: BLE001  (a full disk can stop the database)
+                    stop_if_cancelled()
+                    refused = True
+                    if not self._stopping:
+                        logger.warning("Host levels: not stored: %s", type(error).__name__)
+                else:
+                    if self._rounds and self._rounds[0] is waiting:  # it can have become too old meanwhile
+                        self._rounds.popleft()
+            while self._untold:
+                levels = self._untold.popleft()
+                await self._record([HostStart(level.start_id, level.level, level.started_at)
+                                    for level in levels.values()])
+                stop_if_cancelled()
 
     async def _save(self, readings: list[dict], levels: dict) -> None:
         async with self._sessions() as db:
@@ -254,11 +281,10 @@ class HostLevels:
     async def running(self, reader):
         """Restore and read the host once, before new work can start. Both together wait 20 seconds at most."""
         self._first, self._new, self._settled, ended = (asyncio.Event() for _ in range(4))
-        self._restoring, self._given_up, self._early = True, False, []
-        limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._end_restoring, "no answer")
+        self._restoring, self._given_up, self._stopping, self._early = True, False, False, []
         reader.on_readings = self.observe
-        # Never cancelled: a cancelled database call can hang later ones.
-        restore = self._restore = asyncio.create_task(self._restore_at_start(_now()))
+        restore = asyncio.create_task(self._restore_at_start(_now()))
+        limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._give_up, restore)
         writer = asyncio.create_task(self._write(ended), name="host-levels")
         try:
             async with reader.running(first_after=0):
@@ -268,18 +294,34 @@ class HostLevels:
                 yield
         finally:
             reader.on_readings = None
-            await self._settled.wait()  # the end of the restore, or its time limit
+            self._stopping = True
+            last = asyncio.create_task(self._store_last(ended, writer))
+            await asyncio.wait({last}, timeout=STOP_SECONDS)
             limit.cancel()
-            ended.set()
-            self._new.set()
-            await asyncio.wait({writer})  # wait() cancels no task, so a write in progress ends
-            await self.store()  # the rounds that still wait
+            self._give_up(restore)
+            for task in (last, writer):
+                task.cancel()  # what still runs is rolled back, and nothing waits for it
+            if self._rounds:
+                logger.warning("Host levels: %d rounds were not stored", len(self._rounds))
+
+    async def _store_last(self, ended: asyncio.Event, writer: asyncio.Task) -> None:
+        """The one last attempt at a stop: after the restore and the write that still run."""
+        await self._settled.wait()
+        ended.set()
+        self._new.set()
+        await asyncio.wait({writer})
+        await self.store()
 
     async def _restore_at_start(self, started: datetime) -> None:
+        problem = "no answer"  # after a success, `restore` has ended `restoring` already
         try:
             await self.restore(started)
+        except asyncio.CancelledError:
+            if not self._given_up:
+                raise
         except Exception as error:  # noqa: BLE001  (the state then comes from new readings)
-            self._end_restoring(type(error).__name__)
+            problem = "no answer" if self._given_up else type(error).__name__
+        self._end_restoring(problem)
 
 
 host_levels = HostLevels(AsyncSessionLocal)
