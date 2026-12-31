@@ -68,11 +68,14 @@ function AdminHostProblem({ problem }: { problem: HostProblem }) {
   const snapshot = report ? parseServerTime(report.observed_at).getTime() : NaN;
   const now = read.serverAt === null ? NaN : read.serverAt + elapsed;
   const fresh = report && now - snapshot >= 0 && now - snapshot < STALE_MS;
-  // An immediate memory hold must not become the reason for a card until its level is confirmed.
-  const confirmed = report?.current_holds.held.filter(([source, reason]) => report.current_levels.some(level =>
-    level.source_key === source && level.reason === reason && level.level === "critical"));
+  // An immediate memory hold or exception needs a confirmed level to be a reason for this card.
+  const confirmed = (source: string, reason: string) => report?.current_levels.some(level =>
+    level.source_key === source && level.reason === reason && level.level === "critical");
   const view = fresh && report.current_readings && hostView({ ...report,
-    current_holds: { ...report.current_holds, held: confirmed ?? [] },
+    current_holds: { ...report.current_holds,
+      held: report.current_holds.held.filter(([source, reason]) => confirmed(source, reason)),
+      excepted: report.current_holds.excepted?.filter(item => confirmed(item.source_key, item.reason)),
+    },
   }, { serverAt: read.serverAt, readAt: read.readAt, elapsed, failed: false }).state;
   const known = view && view.tone !== "ok" && view.tone !== "unknown";
   const lines = fresh ? signalDetails(report, now) : [];
