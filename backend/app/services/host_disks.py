@@ -37,6 +37,7 @@ class Mount(NamedTuple):
     root: str  # the folder of the filesystem that is mounted
     point: str
     filesystem: str
+    source: str = ""  # for a Windows drive its letter, as in "C:\\"
 
 
 class FolderDisk(NamedTuple):
@@ -106,7 +107,8 @@ def read_mounts(process: int | str) -> list[Mount] | None:
         for line in Path(_PROC, str(process), "mountinfo").read_text(errors="surrogateescape").splitlines():
             left, _, right = line.partition(" - ")
             number, parent, device, root, point = left.split()[:5]
-            mounts.append(Mount(int(number), int(parent), device, plain(root), plain(point), right.split()[0]))
+            filesystem, source = right.split()[:2]
+            mounts.append(Mount(int(number), int(parent), device, plain(root), plain(point), filesystem, plain(source)))
     except (OSError, ValueError, IndexError):
         return None
     return mounts or None

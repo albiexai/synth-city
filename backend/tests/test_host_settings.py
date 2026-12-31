@@ -65,7 +65,8 @@ async def test_host_settings_rejects_invalid_values_and_folders(user_store, tmp_
         async with user_store() as db, admin(app, db) as caller:
             before = (await caller.get(POLICY)).json()
             for patch in ({"free_critical_percent": 99}, {"free_critical_percent": 10}, {"memory_min_mb": -1}, {"hold_memory": 1},
-                          {"free_warning_gib": "30"}, {"made_up": True}):
+                          {"free_warning_gib": "30"}, {"made_up": True}, {"windows_drive": "CD"},
+                          {"windows_drive": "c"}, {"windows_drive": 3}):
                 assert (await caller.patch(POLICY, json=patch)).status_code == 422
             for paths in (["relative"], [str(link)], [str(link / "child")], [str(tmp_path / "missing")],
                           [str(tmp_path / str(i)) for i in range(11)]):
@@ -78,6 +79,11 @@ async def test_host_settings_rejects_invalid_values_and_folders(user_store, tmp_
             FactoryAuditEvent.event_kind == "host_setting_changed")))
     assert len(facts) == 1 and facts[0].after_values["host_setting"] == "added_folders"
     assert str(folder) not in str(facts[0].after_values)
+    with gated_app(user_store) as app:
+        async with user_store() as db, admin(app, db) as caller:
+            for letter in ("D", "", "D", None):  # an empty value returns to the question to Windows
+                reply = await caller.patch(POLICY, json={"windows_drive": letter})
+                assert (reply.status_code, reply.json()["windows_drive"]) == (200, letter)
 
 
 @pytest.mark.parametrize("legacy_signin", [None, "false"])

@@ -80,7 +80,8 @@ class HostReader:
     async def _read(self) -> None:
         await self._update_workspaces()
         asked_at = monotonic()
-        request = {"workspaces": self._workspaces, "added": host_settings.current().added_folders}
+        policy = host_settings.current()
+        request = {"workspaces": self._workspaces, "added": policy.added_folders, "windows_drive": policy.windows_drive}
         async with asyncio.timeout(ANSWER_SECONDS):
             self._process.stdin.write(json.dumps(request).encode() + b"\n")
             await self._process.stdin.drain()

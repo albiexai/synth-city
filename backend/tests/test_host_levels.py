@@ -567,3 +567,20 @@ async def test_configured_hold_persists_only_enabled(monitoring_db, monkeypatch)
     async with session() as db:
         assert {hold.reason for hold in await db.scalars(select(HostHold))} == {"free_files"}
         assert {level.reason for level in await db.scalars(select(HostLevel))} == {"free_files", "free_space"}
+
+
+async def test_the_windows_drive_has_its_own_hold_setting_and_unknown_answer(watch, monkeypatch):
+    from app.services import host_settings
+
+    drive = disk(device="windows:D", folder="/mnt/d", **CRITICAL)
+    silent = DiskReading(Disk(None, None, (FolderDisk("windows_drive", None, None, None, "windows_no_answer"),), False),
+                         None)
+    watch.read(disk(**CRITICAL), drive)
+    assert watch.holds().held == {("8:1", "free_space"), ("windows:D", "free_space")}
+    monkeypatch.setattr(host_settings, "_overrides", {"hold_windows": False})
+    assert watch.holds().held == {("8:1", "free_space")}
+    monkeypatch.setattr(host_settings, "_overrides", {})
+
+    for _ in range(7):  # a Linux disk that is gone ends its level; the silent drive keeps its own
+        watch.read(silent)
+    assert watch.holds().held == {("windows:D", "free_space")}

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services import host_disks, host_reader, host_reader_process
+from app.services import host_disks, host_reader, host_reader_process, host_windows_drive
 from app.services.host_disks import Folder, Mount
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -450,3 +450,44 @@ async def test_added_folders_reach_reader(controller, tmp_path, monkeypatch):
     async with reader.running():
         await values(reader)
         assert any(folder.path == extra for row in reader.readings() for folder in row.disk.folders)
+
+
+@pytest.mark.parametrize(("wsl", "chosen", "answer", "rows"), [
+    (True, None, "D", [("windows:D", ["windows_drive", "workspace"], None, None)]),
+    (True, "D", None, [("windows:D", ["windows_drive", "workspace"], None, None)]),  # the admin's letter
+    (True, "E", "D", [("0:50", ["workspace"], None, 3), (None, ["windows_drive"], "not_visible", None)]),
+    (True, None, None, [("0:50", ["workspace"], None, 3), (None, ["windows_drive"], "windows_no_answer", None)]),
+    (False, None, "D", [("0:50", ["workspace"], None, 3)]),  # normal Linux has no row
+])
+def test_only_wsl_has_a_row_for_the_windows_drive(disks, monkeypatch, wsl, chosen, answer, rows):
+    drive = disks.base / "d"
+    drive.mkdir()
+    disks.mounts.append(Mount(9, 1, "0:50", "/", str(drive), "9p", "D:\\"))
+    disks.folder(drive / "work", "workspace")
+    monkeypatch.setattr(host_reader_process, "load_layout", lambda: SimpleNamespace(layout=SimpleNamespace(wsl=wsl)))
+    monkeypatch.setattr(host_windows_drive, "ask_windows", lambda mounts: answer)
+
+    read = disks.reader.read([], windows_drive=chosen)
+
+    assert [(row.disk.device, sorted(folder.role for folder in row.disk.folders), row.disk.folders[0].reason,
+             row.space and row.space.free_files) for row in read] == rows
+
+
+def test_a_windows_that_does_not_answer_does_not_hold_the_round(disks, monkeypatch):
+    drive, answer = disks.base / "d", threading.Event()
+    drive.mkdir()
+    disks.mounts.append(Mount(9, 1, "0:50", "/", str(drive), "9p", "D:\\"))
+    monkeypatch.setattr(host_reader_process, "load_layout", lambda: SimpleNamespace(layout=SimpleNamespace(wsl=True)))
+    monkeypatch.setattr(host_windows_drive, "ask_windows", lambda mounts: answer.wait(30) and "D")
+
+    def round_of_disks():
+        began = time.monotonic()
+        rows = disks.reader.read([])
+        return [row.disk.folders[0].reason for row in rows], time.monotonic() - began
+
+    reasons, seconds = round_of_disks()
+    # The controller's limit for a round holds every limit of the reader, also this one.
+    assert reasons == ["windows_no_answer"] and seconds < 2 * host_reader_process.READ_SECONDS + 1
+    answer.set()
+    until(lambda: disks.reader.read([])[0].disk.device == "windows:D")
+
