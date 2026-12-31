@@ -60,6 +60,7 @@ class Gap(NamedTuple):
     before: Clocks
     after: Clocks
     seconds: float
+    start_known: bool = True
 
     @property
     def told(self) -> bool:
@@ -80,7 +81,8 @@ def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None
     """``unknown``: a controller ran between the two for an unknown time. Then only sleep and a restart are proven."""
     if before.boot_id != after.boot_id:
         # The two boots share only the wall clock. The factory was at least away until this boot.
-        return Gap("computer", before, after, max((after.wall - before.wall).total_seconds(), after.boot))
+        return Gap("computer", before, after, max((after.wall - before.wall).total_seconds(), after.boot),
+                   not unknown)
     away = after.boot - before.boot
     jump = (after.wall - before.wall).total_seconds() - away
     if jump >= TELL_SECONDS:
@@ -90,7 +92,7 @@ def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None
         away = slept
     if away < RECORD_SECONDS:
         return None
-    return Gap("sleep" if slept * 2 >= away else "controller", before, after, away)
+    return Gap("sleep" if slept * 2 >= away else "controller", before, after, away, not unknown)
 
 
 def _note_columns(dialect: str) -> list:
@@ -182,7 +184,7 @@ class TimeAway:
         if last is None or (last.boot_id or clocks.boot_id) is None:
             return now
         away = clocks.boot - last.boot
-        lost = sum(gap.seconds for gap in self._unstored) + (away if away >= RECORD_SECONDS else 0)
+        lost = sum(gap.seconds for gap in self._unstored if gap.start_known) + (away if away >= RECORD_SECONDS else 0)
         return now - timedelta(seconds=lost - DOUBT_SECONDS) if lost else now
 
     async def check(self) -> None:
@@ -302,6 +304,8 @@ class TimeAway:
         when one can have ended before the gap, or can have been set after it, while nobody had noticed the gap."""
         from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL
 
+        if not gap.start_known:
+            return
         lost = timedelta(seconds=gap.seconds)
         began = max(gap.before.wall, gap.after.wall - lost) + timedelta(seconds=DOUBT_SECONDS)
         item, revision = GithubWorkItem, GithubAttemptScopeRevision

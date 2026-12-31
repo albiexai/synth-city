@@ -913,6 +913,35 @@ async def test_an_end_time_that_is_set_after_the_wake_gets_nothing(away_db, host
     assert {name for name in after if after[name] != before[name]} == {"proposed", "approved", "queued"}
 
 
+@pytest.mark.parametrize("kind", ["sleep", "computer"])
+async def test_a_gap_with_an_unknown_start_opens_nothing_again(away_db, host, monkeypatch, kind):
+    """A controller ran without the boot ID. The next one knows how long the outage was, and not when it began."""
+    session, _ = away_db
+    await run(session, host)
+    host.unread = True
+    blind = TimeAway(session, host)
+    for _ in range(2):
+        await blind.check()
+    if kind == "sleep":
+        host.sleep(13 * HOUR)
+    item = await add_end_times(session, host.now.wall)  # after the sleep, or before the restart
+    host.run(2 * HOUR)  # each of them ends now
+    async with session.begin() as db:  # this one is still open at the next start
+        db.add(revision_row(item, 20, "new", status="approved", expires_at=host.now.wall + timedelta(minutes=30)))
+    before, host.unread = await end_times_of(session), False
+    if kind == "computer":
+        host.restart(10 * HOUR)
+    controller = TimeAway(session, host)
+    with monkeypatch.context() as patch:
+        patch.setattr(TimeAway, "_follow_teams", lambda *_: (_ for _ in ()).throw(RuntimeError("stopped")))
+        await controller.check()
+    assert not await rows(session, HostGap)
+    assert controller.end_time_clock(host.now.wall) == host.now.wall
+    await controller.check()
+    assert [gap.kind for gap in await rows(session, HostGap)] == [kind]
+    assert await end_times_of(session) == before
+
+
 @pytest.mark.parametrize("fails", [False, True], ids=["not noticed yet", "not stored"])
 async def test_the_gap_counts_before_it_is_stored(away_db, host, fails):
     """What a gap keeps open is open at once, and what it leaves ended stays ended."""
