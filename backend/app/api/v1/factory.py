@@ -38,6 +38,7 @@ from app.services import factory_projection_service as projections
 from app.services import milestone_state_service
 from app.services.dependency_projection import Reader, reader_for
 from app.services.principal import Principal
+from app.services.ready_list_service import has_ready_label
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
 from app.services.shared_read_cache import shared_read_cache
 from app.utils.repo_utils import is_primary_github_checkout
@@ -256,10 +257,10 @@ async def setup_preflight(
             return unknown, unknown
         return tuple(
             SetupPreflightCheck(
-                status="ready" if label in labels else "blocked",
-                code="selected_label_exists" if label in labels else "selected_label_missing",
+                status="ready" if found else "blocked",
+                code="selected_label_exists" if found else "selected_label_missing",
             )
-            for label in (request.dispatch_label, request.design_label)
+            for found in (has_ready_label(labels, request.dispatch_label), request.design_label in labels)
         )
 
     def observed_branch() -> str | None:

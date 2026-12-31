@@ -550,6 +550,30 @@ async def test_same_second_return_requires_ready_label_on_confirmation(db):
 
 
 @pytest.mark.asyncio
+async def test_return_with_the_ready_label_of_another_case_is_confirmed(db):
+    scope = await _make_scope(db, milestone="V1")
+    prior = await _prior_route(db, scope)
+    await defer_milestone_exit(db, scope, prior, "V2", "2026-07-04T00:00:00Z")
+    returned = _milestone_issue(scope, "V1")
+    returned["labels"] = [{"name": scope.dispatch_label.upper()}]
+
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[returned], by_number={1: returned}))
+
+    assert len((await db.scalars(select(GithubWorkItem.id))).all()) == 2
+
+
+@pytest.mark.asyncio
+async def test_new_issue_with_the_ready_label_of_another_case_gets_a_milestone_wait(db):
+    scope = await _make_scope(db, milestone="V1")
+    issue = _milestone_issue(scope, "v1")
+    issue["labels"] = [{"name": scope.dispatch_label.upper()}]
+
+    await github_watcher_service.poll_scope(db, scope, _FakeClient(labeled=[issue]))
+
+    assert await _milestone_wait_titles(db) == {scope.id: "v1"}
+
+
+@pytest.mark.asyncio
 async def test_milestone_deferral_records_observed_departure_time(db):
     scope = await _make_scope(db, milestone="V1")
     prior = await _prior_route(db, scope)
@@ -1219,6 +1243,24 @@ async def test_ready_label_removal_escalates_and_notifies_the_owner(db):
         message.kind == "message" and message.recipient_member_id == member.id
         for message in messages
     )
+
+
+@pytest.mark.asyncio
+async def test_ready_label_of_another_case_is_not_a_removal(db):
+    """#3670: GitHub has one label for both spellings."""
+    scope = await _make_scope(db)
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=9, issue_title="x", issue_url="u",
+        github_updated_at=datetime(2026, 7, 1), dispatch_status="dispatched",
+    )
+    db.add(item)
+    await db.commit()
+    client = _FakeClient(labeled=[], by_number={9: _issue(9, [scope.dispatch_label.upper()])})
+
+    await github_watcher_service.poll_scope(db, scope, client)
+
+    await db.refresh(item)
+    assert (item.dispatch_status, item.escalation_reason) == ("dispatched", None)
 
 
 @pytest.mark.asyncio

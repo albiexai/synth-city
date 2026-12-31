@@ -176,6 +176,14 @@ def isolated_claim_start_flag(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_time_away(monkeypatch):
+    # #3724: a test that starts the whole app leaves its clock reading in this object. Two minutes later, every timer
+    # in the tests after it would wait. Only the fields are new: the app holds the object itself.
+    from app.services.host_time_away import TimeAway, time_away
+    monkeypatch.setattr(time_away, "__dict__", vars(TimeAway(time_away._sessions, time_away._clocks)))
+
+
+@pytest.fixture(autouse=True)
 def isolated_github_rate_limit_state(monkeypatch):
     # The rate-limit service is process-wide; a 403 recorded by one test must not pause /health in the next.
     from app.services.github_rate_limit_service import github_rate_limit_service

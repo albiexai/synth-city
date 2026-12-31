@@ -51,6 +51,7 @@ from app.services.github_workspace_readiness import work_item_workspace_wait_rea
 from app.services.initial_path_wait import InitialPathReason, initial_path_reason
 from app.services.other_factory_label_service import OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE, issues_elsewhere
 from app.services.providers import get_providers
+from app.services.ready_list_service import has_ready_label
 from app.services.work_dependencies import WorkDependencies, load_dependencies
 from app.services.work_item_states import ATTENTION_STATUSES, DONE_STATUSES, FINISHED_STATUSES
 
@@ -362,12 +363,14 @@ async def repository_projections(db, rows, runtime, now):
     by_identity = defaultdict(list)
     for candidate in collisions:
         identity = github_identity(candidate)
-        by_identity[(identity.owner.lower(), identity.name.lower(), candidate.dispatch_label)].append(candidate.id)
+        ready = candidate.dispatch_label.casefold()  # GitHub has one label for both spellings
+        by_identity[(identity.owner.lower(), identity.name.lower(), ready)].append(candidate.id)
     result = []
     for scope, team in rows:
         identity = github_identity(scope)
         configured = bool(team.autonomy_enabled and scope.enabled)
-        others = sorted(i for i in by_identity[(identity.owner.lower(), identity.name.lower(), scope.dispatch_label)]
+        ready = scope.dispatch_label.casefold()
+        others = sorted(i for i in by_identity[(identity.owner.lower(), identity.name.lower(), ready)]
                         if i != scope.id) if configured else []
         effective = intake(scope, team, runtime)
         result.append(wire.RepositoryProjection(
@@ -1138,7 +1141,7 @@ def _not_started_reason(issue, scope, routes, blocked, builders, busy):
         return "scope_filtered", []
     if scope.design_label in issue.labels:
         return "design_label", []
-    if scope.dispatch_label not in issue.labels:
+    if not has_ready_label(issue.labels, scope.dispatch_label):
         return "dispatch_label_missing", []
     labels = set(issue.labels)
     difficulty = difficulty_from_labels(labels)

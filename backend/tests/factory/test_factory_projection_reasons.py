@@ -224,6 +224,45 @@ async def test_unlabelled_issue_shows_label_and_blocker(world, person):
 
 
 @pytest.mark.asyncio
+async def test_issue_with_the_ready_label_of_another_case_is_not_missing_the_label(world, person):
+    async with world.store.maker() as db:
+        label = (await db.get(TeamGithubScope, world.scope)).dispatch_label
+    await read(world.store, labels={2: (label,)}, r=[2])
+    await change(world.store, TeamGithubScope, world.scope, dispatch_label=label.upper())
+
+    rows = (await page(person, world))["campaign"]["not_started"]
+
+    assert [row["reason"] == "dispatch_label_missing" for row in rows] == [False]
+
+
+@pytest.mark.asyncio
+async def test_blocker_of_an_issue_with_the_ready_label_of_another_case_says_so(world, person):
+    """#3670: #1 is queued, so its blocker #3, which has no label, shows that work waits for it."""
+    async with world.store.maker() as db:
+        label = (await db.get(TeamGithubScope, world.scope)).dispatch_label
+    await world.shown(decision(1, issue(OPEN, 3)), decision(3))
+    await read(world.store, labels={1: (label.upper(),)}, r=[1, 3])
+
+    rows = {row["issue_number"]: row for row in (await page(person, world))["campaign"]["not_started"]}
+
+    assert "dependencies" in rows[3]
+
+
+@pytest.mark.asyncio
+async def test_two_teams_whose_ready_labels_differ_only_in_case_get_the_warning(world, person):
+    await change(world.store, AgentTeamPreset, world.team, autonomy_enabled=True)
+    await change(world.store, AgentTeamPreset, world.other_team, autonomy_enabled=True)
+    async with world.store.maker() as db:
+        label = (await db.get(TeamGithubScope, world.scope)).dispatch_label
+    await change(world.store, TeamGithubScope, world.other, repo_name="r", dispatch_label=label.upper())
+
+    response = await person.get(f"/api/v1/factory/repositories/{world.scope}")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["repository"]["overlap"] == {"state": "warning", "other_scope_ids": [world.other]}
+
+
+@pytest.mark.asyncio
 async def test_warning_for_started_item(world, person):
     """The item decides whether it has started, not the older decision. ``quiet``: nothing holds or warns these."""
     waits, moment = [issue(OPEN)], START + timedelta(hours=2)
