@@ -21,7 +21,7 @@ HoldReason = Literal[
     "repository_unresolved",  # the factory has records under a name that it cannot match to a repository
     "blocker_cancelled",  # closed as not planned or as a duplicate, also after a delivery
     "blocker_reopened",  # delivered by this factory, then opened again
-    "merge_unproven",  # a factory pull request whose outcome, commit or comparison is not known
+    "merge_unproven",  # a pull request whose outcome, commit or comparison is not known, or that was not read
     "merge_not_in_base",  # delivered, but not in the code this item starts from
     "blocked",  # an undone blocker, by rule 2 or an open issue under rule 5
 ]
@@ -53,6 +53,9 @@ class BlockerFacts:
     link_unverified: bool = False  # each unresolved one is merged, but no exact record links it to the issue
     repository_id: int | None = None  # the current number, for a blocker that came without one
     unproven: Unproven | None = None
+    # For an issue that this factory did not deliver: each merge commit that delivered it, the newest first, and whether
+    # it is in the head of the target. None: not read. Empty: it was closed without a pull request.
+    closing: tuple[tuple[str, bool | None], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -155,8 +158,30 @@ def judge(blocker: Blocker, facts: BlockerFacts, target: BaseTarget) -> tuple[Ru
     if facts.repository_unresolved:
         return "3", "repository_unresolved", None
     if closed_as == "COMPLETED":
-        return "4", None, None
+        return _closed_by_others(blocker, facts, target)
     return "5", "blocked", None
+
+
+def _closed_by_others(
+    blocker: Blocker, facts: BlockerFacts, target: BaseTarget,
+) -> tuple[Rule, HoldReason | None, str | None]:
+    """Rule 4: completed, and not by this factory. A pull request that delivered it must be in the target (#3220).
+
+    One merge in the target is enough: a backport to another branch must not hold the item for ever.
+    """
+    same_repository = _same_repository(blocker, target, facts.repository_id)
+    if same_repository is False:
+        return "4", None, None
+    if same_repository is None:
+        return "4", "repository_unresolved", None
+    if facts.closing is None:
+        return "4", "merge_unproven", None
+    if not facts.closing:
+        return "4", None, None
+    if found := next((sha for sha, contained in facts.closing if contained), None):
+        return "4", None, found
+    unknown = any(contained is None for _, contained in facts.closing)
+    return "4", "merge_unproven" if unknown else "merge_not_in_base", facts.closing[0][0]
 
 
 def evaluate(

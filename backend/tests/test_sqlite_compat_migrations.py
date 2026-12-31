@@ -32,7 +32,11 @@ pytestmark = pytest.mark.invariant
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
-async def test_amendment_ack_metadata_is_additive_on_startup(tmp_path, monkeypatch, dialect):
+@pytest.mark.parametrize(("table", "fields"), [
+    ("github_attempt_scope_revisions", {"previous_initial_ack_at": True, "initial_ack_restored": True}),
+    ("maintainer_messages", {"urgent": False, "rate_limited_until": True}),
+])
+async def test_additive_metadata_is_added_on_startup(tmp_path, monkeypatch, dialect, table, fields):
     from app import database
     from app.config import settings
 
@@ -48,8 +52,6 @@ async def test_amendment_ack_metadata_is_additive_on_startup(tmp_path, monkeypat
     monkeypatch.setattr(database, "engine", engine)
     monkeypatch.setattr(settings, "database_url", url)
     monkeypatch.setattr(settings, "test_instance", True)
-    table = "github_attempt_scope_revisions"
-    fields = {"previous_initial_ack_at", "initial_ack_restored"}
 
     def columns(conn):
         return {column["name"]: column["nullable"] for column in inspect(conn).get_columns(table)}
@@ -59,13 +61,13 @@ async def test_amendment_ack_metadata_is_additive_on_startup(tmp_path, monkeypat
             if schema:
                 await conn.execute(text(f"CREATE SCHEMA {schema}"))
             await conn.run_sync(Base.metadata.create_all)
-            for name in sorted(fields & (await conn.run_sync(columns)).keys()):
+            for name in sorted(fields.keys() & (await conn.run_sync(columns)).keys()):
                 await conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {name}"))
         for _startup in range(2):
             await database.init_db()
             async with engine.connect() as conn:
                 columns_after_start = await conn.run_sync(columns)
-                assert {name: columns_after_start.get(name) for name in fields} == dict.fromkeys(fields, True)
+                assert {name: columns_after_start.get(name) for name in fields} == fields
     finally:
         if schema:
             async with engine.begin() as conn:

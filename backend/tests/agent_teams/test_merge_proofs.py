@@ -2,6 +2,8 @@
 
 Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated, disposable database to run the same tests on PostgreSQL.
 """
+import json
+import re
 from datetime import datetime, timedelta
 
 import httpx
@@ -54,6 +56,12 @@ class GitHub:
         path, credential = request.url.path, request.headers["authorization"].removeprefix("Bearer ")
         self.sent.append(path)
         self.credentials.add(credential)
+        if path == "/graphql":  # nothing but the factory's pull requests closed an issue here
+            none = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}
+            numbers = re.findall(r"i(\d+): issue\(", json.loads(request.content)["query"])
+            return httpx.Response(200, json={"data": {"repository": {"databaseId": APP, "nameWithOwner": "Acme/App"} | {
+                f"i{number}": {"number": int(number), "closedByPullRequestsReferences": none, "timelineItems": none}
+                for number in numbers}}})
         if path.startswith("/repositories/"):
             return httpx.Response(200, json={"id": int(path[14:]), "full_name": "Acme/Moved"})
         _, _, owner, name, *rest = path.split("/", 5)
@@ -341,7 +349,8 @@ async def test_blocker_that_needs_more_than_a_round_does_not_stop_the_others(sto
     scope_id = await _scope(store)
     blockers = [blocker(40, COMPLETED), *(blocker(number) for number in range(100, 130))]
     # A blocker that is done without a request comes before it, and does not count as asked.
-    assert await play(github, scope_id, *blockers, blocker(39, COMPLETED)) == [TOO_MANY] + [UNPROVEN] * 30 + [DONE]
+    done = blocker(39, COMPLETED, "acme/lib", LIB)
+    assert await play(github, scope_id, *blockers, done) == [TOO_MANY] + [UNPROVEN] * 30 + [DONE]
     # It was the only one asked and did not finish, so the next one starts. What one round read is not kept for it.
     assert await play(github, scope_id, *blockers) == [UNPROVEN] + [DONE] * 30
     assert asked(github, "compare")[0] == f"{sha(100)}...{HEAD}" and len(asked(github, "pulls")) == 19
@@ -378,7 +387,7 @@ async def test_blockers_that_no_reading_can_release_cost_no_request(store, githu
     await _item(store, pull=7, status="in_progress")
     await _delivered(store, [41, 42])
     cancelled, reopened = blocker(41, ("closed", "NOT_PLANNED")), blocker(42, ("open", "REOPENED"))
-    others = blocker(43), blocker(44, COMPLETED)
+    others = blocker(43), blocker(44, COMPLETED, "acme/lib", LIB)
     results = await play(github, await _scope(store), blocker(), cancelled, reopened, *others)
     assert [reason for reason, _ in results] == ["blocked", "blocker_cancelled", "blocker_reopened", "blocked", None]
     assert len(github.sent) == 1  # only the head of the branch

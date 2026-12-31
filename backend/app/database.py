@@ -1028,6 +1028,10 @@ _SUPERVISOR_ATTACHMENT_INDEX = (
 
 
 async def _run_sqlite_compat_migrations(conn) -> None:
+    message_columns = await _sqlite_columns(conn, "maintainer_messages")
+    for name, spec in (("urgent", "BOOLEAN DEFAULT FALSE NOT NULL"), ("rate_limited_until", "DATETIME")):
+        if message_columns and name not in message_columns:
+            await conn.execute(text(f"ALTER TABLE maintainer_messages ADD COLUMN {name} {spec}"))
     attachment_columns = await _sqlite_columns(conn, "bridge_session_attachments")
     if attachment_columns:
         if "supervisor_session_id" not in attachment_columns:
@@ -1812,6 +1816,10 @@ async def init_db() -> None:
             await install_factory_instance(conn)
             await _add_host_level_start_ids(conn)
             if conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE maintainer_messages ADD COLUMN IF NOT EXISTS urgent BOOLEAN DEFAULT FALSE NOT NULL, "
+                    "ADD COLUMN IF NOT EXISTS rate_limited_until TIMESTAMP"
+                ))
                 await conn.execute(text(
                     "ALTER TABLE bridge_session_attachments ADD COLUMN IF NOT EXISTS supervisor_session_id "
                     "INTEGER REFERENCES supervisor_sessions (id)"

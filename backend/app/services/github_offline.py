@@ -154,6 +154,14 @@ class OfflineCampaignClient:
 
         return {number: answer(number) if number in issues else None for number in numbers}
 
+    async def read_closing(self, owner, repo, numbers, *, cursor=None, token=None):
+        def none():
+            return {"pageInfo": {"hasNextPage": False}, "nodes": []}  # the seed has no pull requests
+
+        return {"databaseId": None, "nameWithOwner": f"{owner}/{repo}"} | {
+            f"i{number}": {"number": number, "closedByPullRequestsReferences": none(), "timelineItems": none()}
+            for number in numbers}
+
     async def list_milestones(self, owner, repo):
         return copy.deepcopy(self._repo(owner, repo)["milestones"])
 

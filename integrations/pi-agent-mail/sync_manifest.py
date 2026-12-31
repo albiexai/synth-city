@@ -7,11 +7,15 @@ import asyncio
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 
 
 def render_manifest() -> str:
     root = Path(__file__).resolve().parents[2]
+    backend = str(root / "backend")
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
     os.environ["SYNTH_CITY_PROVIDER"] = "pi-cli"
     spec = importlib.util.spec_from_file_location(
         "pi_manifest_shim", root / "backend/mcp_shim/agent_mail_server.py"

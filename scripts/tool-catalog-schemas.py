@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,9 @@ SNAPSHOT = ROOT / "backend/app/services/tool_catalog_schemas.json"
 
 
 def render() -> str:
+    backend = str(ROOT / "backend")
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
     spec = importlib.util.spec_from_file_location("tool_catalog_shim", ROOT / "backend/mcp_shim/agent_mail_server.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -129,6 +129,151 @@ def test_idle_escape_flushes_after_input_deadline():
     assert batch.flush(now=0.060) == [("key", "Escape")]
 
 
+@pytest.mark.parametrize("frames", [
+    [(0, b"\x1byes\r")],
+    [(0, b"\x1b"), (0.010, b"yes\r")],
+    [(0, b"\x1b"), (0.150, b"yes\r")],
+], ids=["one-read", "within-escape-window", "after-escape-window"])
+def test_escape_then_type_and_enter_delivers_the_whole_text(frames):
+    batch = InputBatch()
+    items = []
+    for now, frame in frames:
+        ready, notice = batch.feed(frame, now=now)
+        assert notice is None
+        items.extend(ready)
+    items.extend(batch.flush(now=0.200))
+    assert items == [("key", "Escape"), ("text", "yes"), ("key", "Enter")]
+
+
+def test_escape_before_printable_unicode_preserves_text_with_or_without_enter():
+    for enter in (False, True):
+        decoder = InputDecoder()
+        text = "é界"
+        assert decoder.feed(b"\x1b") == []
+        suffix = b"\r" if enter else b""
+        expected = [("key", "Escape"), ("text", text)]
+        if enter:
+            expected.append(("key", "Enter"))
+        assert decoder.feed(text.encode() + suffix) == expected
+
+
+def test_escape_preserves_a_split_utf8_character():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b\xc3") == [("key", "Escape")]
+    assert decoder.feed(b"\xa9") == [("text", "é")]
+
+
+def test_unprintable_escaped_text_without_enter_is_not_sent_in_part():
+    decoder = InputDecoder()
+    assert decoder.feed("\x1bye\u200bs".encode()) == []
+
+
+@pytest.mark.parametrize("frame", [
+    b"yes\xff\r",
+    b"\x1byes\xe2\x82\r",
+    "ye\u200bs\r".encode(),
+])
+def test_incomplete_literal_submit_emits_neither_text_nor_enter(frame):
+    decoder = InputDecoder()
+    assert decoder.feed(frame) == []
+    assert decoder.feed(b"\r") == [("key", "Enter")]
+
+
+@pytest.mark.parametrize(("frame", "known_keys"), [
+    (b"[yes\r", []),
+    (b"Oyes\r", []),
+    (b"[A\r", [("key", "Up")]),
+    (b"[\r", []),
+    (b"[1\r", []),
+    (b"O\r", []),
+    (b" \r", []),
+])
+@pytest.mark.parametrize("split_escape", [False, True], ids=["joined-escape", "split-escape"])
+@pytest.mark.parametrize(("following", "items"), [
+    (b"yes\r", [("text", "yes"), ("key", "Enter")]),
+    (b"\r", [("key", "Enter")]),
+], ids=["next-submission", "independent-enter"])
+def test_ambiguous_escape_text_suppresses_the_same_frame_submit(
+    frame, known_keys, split_escape, following, items,
+):
+    batch = InputBatch()
+    if split_escape:
+        assert batch.feed(b"\x1b", now=0) == ([], None)
+    else:
+        frame = b"\x1b" + frame
+    assert batch.feed(frame, now=0.010) == ([], None)
+    assert batch.feed(following, now=0.020) == (known_keys, None)
+    assert batch.flush(now=0.030) == items
+
+
+@pytest.mark.parametrize(("introducer", "terminator"), [(b"]", b"\x07"), (b"P", b"\x1b\\")])
+def test_carriage_return_in_split_control_string_remains_discarded(introducer, terminator):
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b" + introducer) == []
+    assert decoder.feed(b"hidden\r") == []
+    assert decoder.feed(terminator + b"visible\r") == [("text", "visible"), ("key", "Enter")]
+
+
+@pytest.mark.parametrize("mouse_start", [b"[M\r", b"[M!\r"], ids=["two-bytes-left", "one-byte-left"])
+@pytest.mark.parametrize("submission", [b"no\r", b"yes\r", b"\x1byes\r"])
+def test_submission_overlapping_a_mouse_report_emits_neither_text_nor_enter(mouse_start, submission):
+    batch = InputBatch()
+    assert batch.feed(b"\x1b", now=0) == ([], None)
+    assert batch.feed(mouse_start, now=0.010) == ([], None)
+    assert batch.feed(submission, now=0.020) == ([], None)
+    assert batch.flush(now=0.030) == []
+    assert batch.feed(b"\r", now=0.035) == ([], None)
+    assert batch.flush(now=0.040) == [("key", "Enter")]
+
+
+@pytest.mark.parametrize("mouse_start", [b"[M\r", b"[M!\r"])
+@pytest.mark.parametrize("split_escape", [False, True], ids=["joined-escape", "split-escape"])
+def test_independent_enter_after_rejected_mouse_submit(mouse_start, split_escape):
+    decoder = InputDecoder()
+    if split_escape:
+        assert decoder.feed(b"\x1b") == []
+    else:
+        mouse_start = b"\x1b" + mouse_start
+    assert decoder.feed(mouse_start) == []
+    assert decoder.feed(b"\r") == [("key", "Enter")]
+    assert decoder.feed(b"next\r") == [("text", "next"), ("key", "Enter")]
+
+
+def test_established_mouse_report_discards_carriage_return_payload():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b[M") == []
+    assert decoder.feed(b"!\r") == []
+    assert decoder.feed(b"\r") == []
+    assert decoder.feed(b"visible") == [("text", "visible")]
+    assert decoder.feed(b"\r") == [("key", "Enter")]
+
+
+def test_raw_mouse_payload_is_discarded_after_an_ambiguous_frame():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b[M!\r") == []
+    assert decoder.feed(b"~visible") == [("text", "visible")]
+    assert decoder.feed(b"\r") == [("key", "Enter")]
+
+
+def test_split_arrow_and_independent_enter_remain_separate_keys():
+    batch = InputBatch()
+    assert batch.feed(b"\x1b", now=0) == ([], None)
+    assert batch.feed(b"[", now=0.010) == ([], None)
+    assert batch.feed(b"A", now=0.020) == ([], None)
+    assert batch.feed(b"\r", now=0.0205) == ([], None)
+    assert batch.flush(now=0.030) == [("key", "Up"), ("key", "Enter")]
+
+
+def test_independent_enter_flushes_a_pending_escape():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b") == []
+    assert decoder.feed(b"\r") == [("key", "Escape"), ("key", "Enter")]
+
+
+def test_a_two_byte_unknown_escape_without_a_text_boundary_is_still_discarded():
+    assert InputDecoder().feed(b"\x1bc") == []
+
+
 def test_rate_limit_is_per_writer_and_renews_a_second_after_input():
     first, second = InputBatch(), InputBatch()
     assert first.feed(b"a" * 65_536, now=0) == ([], None)

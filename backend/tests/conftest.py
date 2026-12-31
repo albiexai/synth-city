@@ -4,6 +4,7 @@ import atexit
 from functools import cache
 import json
 import os
+import re
 import subprocess
 import tempfile
 from collections import OrderedDict
@@ -168,6 +169,13 @@ def isolate_bridge_tmux(monkeypatch, isolated_settings):
 
 
 @pytest.fixture(autouse=True)
+def isolated_claim_start_flag(monkeypatch):
+    # #3647: a worker start that fails leaves this true, and then no later test can claim a "yes".
+    from app.services.conversation import claims
+    monkeypatch.setattr(claims, "_old_requests_left", False)
+
+
+@pytest.fixture(autouse=True)
 def isolated_github_rate_limit_state(monkeypatch):
     # The rate-limit service is process-wide; a 403 recorded by one test must not pause /health in the next.
     from app.services.github_rate_limit_service import github_rate_limit_service
@@ -186,6 +194,7 @@ class GatedGithub:
         self.changes: dict[int, dict] = {}  # other fields of a ready issue
         self.links_failure = None  # the answer to every reading of links
         self.answers = {}  # path: the JSON or the httpx.Response of a request that a test expects
+        self.closing_failure = None  # the answer to every reading of what closed a blocker
         self.during = {}  # a part of a path: what happens once, while that request runs
         self.client = GithubClient(httpx.AsyncClient(
             base_url="https://api.github.com", transport=httpx.MockTransport(self._answer)), token="fixture")
@@ -219,6 +228,8 @@ class GatedGithub:
             following = request.url.copy_set_param("page", page + 1)
             answer = httpx.Response(200, json=rows[(page - 1) * 100:page * 100], headers={
                 "link": f'<{following}>; rel="next"'} if len(rows) > page * 100 else {})
+        elif path == "/graphql" and b"fragment closing" in request.content:
+            answer = self.closing_failure or self._closing(json.loads(request.content)["query"])
         elif path == "/graphql":
             answer = self.links_failure or {"data": {"repository": {f"i{number}": {
                 "number": number, "issueDependenciesSummary": {"totalBlockedBy": len(blockers)},
@@ -236,6 +247,14 @@ class GatedGithub:
         if answer is None:
             pytest.fail(f"Unexpected GitHub request: {path}")
         return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+
+    @staticmethod
+    def _closing(query):
+        """No pull request closed a blocker, and none names it."""
+        none = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}
+        return {"data": {"repository": {"databaseId": 1, "nameWithOwner": "Acme/App"} | {
+            f"i{number}": {"number": int(number), "closedByPullRequestsReferences": none, "timelineItems": none}
+            for number in re.findall(r"i(\d+): issue\(", query)}}}
 
     async def read(self, db, scope):
         """What a poll reads before its evaluation: the ready list and the links of its issues."""

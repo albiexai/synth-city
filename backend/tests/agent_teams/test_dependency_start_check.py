@@ -37,8 +37,9 @@ TARGET = BaseTarget("Acme/App", 1, "main", "e" * 40)
 @pytest.fixture
 def check(team):  # noqa: F811
     """Add item 1 with ``item``, and check its start for the builder. GitHub gives the issue with ``fields``."""
-    async def run(*, blockers=(), labels=(READY, AREA), method="label", item=None, **fields):
-        await team.add(1, **(item or {}))
+    async def run(*, blockers=(), labels=(READY, AREA), method="label", item=None, add=True, **fields):
+        if add:
+            await team.add(1, **(item or {}))
         team.github.listed = {1: list(blockers)}
         team.github.changes[1] = {"labels": [{"name": name} for name in labels], **fields}
         before = await team.seen()
@@ -100,6 +101,24 @@ async def test_link_added_after_the_poll_holds(team, check, failure, held):  # n
 async def test_done_blocker_does_not_hold(team, check):  # noqa: F811
     found = await check(blockers=[team.blocker(40, "CLOSED", "COMPLETED")])
     assert (found.outcome, [result.rule for result in found.evaluation.results]) == ("start", ["4"])
+
+
+async def test_the_start_check_holds_when_a_page_fails_after_the_poll_passed(team, check):  # noqa: F811
+    """#3220: no reading is kept, so an earlier one that found nothing cannot release the item."""
+    done = [team.blocker(40, "CLOSED", "COMPLETED")]
+    await team.add(1)
+    team.github.listed = {1: done}
+    async with team.store() as db:
+        scope = await db.get(TeamGithubScope, team.ids.scope)
+        ready, links = await team.github.read(db, scope)
+        await team.github.gate.evaluate_scope(db, scope, team.github.client, ready, links)
+    assert (await team.seen())[1].dependency_hold is None  # the poll has passed it
+    team.github.closing_failure = httpx.Response(502)
+
+    found = await check(blockers=done, add=False)
+
+    result, = found.evaluation.results
+    assert (found.outcome, result.reason, result.unproven) == ("held", "merge_unproven", "unreadable")
 
 
 async def test_facts_that_cannot_be_loaded_hold(team, check, monkeypatch, caplog):  # noqa: F811
