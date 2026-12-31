@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -198,6 +198,14 @@ child.main()
 """
 
 
+def database(scalars):
+    @asynccontextmanager
+    async def sessions():
+        yield SimpleNamespace(scalars=scalars)
+
+    return sessions
+
+
 @pytest.fixture
 def controller(tmp_path, monkeypatch):
     """The controller's side with a real process, and the workspaces `good` and `hangs`."""
@@ -209,14 +217,10 @@ def controller(tmp_path, monkeypatch):
     async def scalars(_):
         return paths
 
-    @asynccontextmanager
-    async def sessions():
-        yield SimpleNamespace(scalars=scalars)
-
     for name, seconds in {"FIRST": 0, "INTERVAL": 0.2, "RETRY": 0.1}.items():
         monkeypatch.setattr(host_reader, f"{name}_SECONDS", seconds)
     return lambda failure="": host_reader.HostReader(
-        sessions, [sys.executable, "-c", CHILD, str(BACKEND), str(base), failure])
+        database(scalars), [sys.executable, "-c", CHILD, str(BACKEND), str(base), failure])
 
 
 async def values(reader):
@@ -224,6 +228,76 @@ async def values(reader):
         while (found := reader.readings()) is None:
             await asyncio.sleep(0.01)
     return {row.disk.folders[0].path.name: row.space for row in found}
+
+
+async def next_values(reader):
+    last = reader._read_at
+    async with asyncio.timeout(30):
+        while reader._read_at == last:
+            await asyncio.sleep(0.01)
+    return await values(reader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ConnectionRefusedError, FileNotFoundError])
+async def test_a_database_server_that_is_down_leaves_the_last_known_folders(controller, error):
+    reader, failed = controller(), []
+
+    async def down(_):
+        failed.append(1)
+        raise error
+
+    async with reader.running():
+        await values(reader)
+        process, reader._sessions = reader._process, database(down)
+        while len(failed) < 2:
+            found = await next_values(reader)
+        assert set(found) == {"good", "hangs"}
+        assert reader._process is process
+
+
+@pytest.mark.asyncio
+async def test_a_database_that_does_not_answer_does_not_stop_the_readings(controller, tmp_path, monkeypatch):
+    monkeypatch.setattr(host_reader, "QUERY_SECONDS", 0.1)
+    reader, asked, answer = controller(), [], asyncio.Event()
+
+    async def silent(_):
+        asked.append(1)
+        await answer.wait()
+        return [str(tmp_path.resolve() / "good")]
+
+    async with reader.running():
+        await values(reader)
+        process, reader._sessions = reader._process, database(silent)
+        for _ in range(3):
+            assert set(await next_values(reader)) == {"good", "hangs"}
+        assert len(asked) == 1
+        assert reader._process is process
+        answer.set()  # the late answer counts in a later round
+        async with asyncio.timeout(30):
+            while set(await next_values(reader)) != {"good"}:
+                pass
+
+
+@pytest.mark.asyncio
+async def test_the_shutdown_does_not_wait_for_a_query_that_does_not_end(controller, monkeypatch):
+    monkeypatch.setattr(host_reader, "QUERY_SECONDS", 0.1)
+    reader, release = controller(), asyncio.Event()
+
+    async def stuck(_):
+        while not release.is_set():
+            with suppress(asyncio.CancelledError):
+                await release.wait()
+        return []
+
+    reader._sessions = database(stuck)
+    asyncio.get_running_loop().call_later(20, release.set)  # so that a failure cannot hang the tests
+    async with reader.running():
+        async with asyncio.timeout(10):
+            while not reader._read_at:
+                await asyncio.sleep(0.01)
+    assert not release.is_set()
+    release.set()
 
 
 @pytest.mark.asyncio
