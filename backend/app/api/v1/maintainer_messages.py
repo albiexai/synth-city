@@ -59,6 +59,17 @@ class MessageSent(BaseModel):
     id: int
 
 
+class SupervisorSend(MessageSend):
+    urgent: bool = False
+
+
+class SupervisorSent(MessageSent):
+    maintainer_last_seen_at: Timestamp | None
+
+
+TeamFilter = Annotated[int | None, Query(ge=1, le=2**31 - 1)]
+
+
 class MessageRead(MessageSent):
     team_id: int
     team_name: str
@@ -76,7 +87,10 @@ async def _answer(db: AsyncSession, work: Awaitable[T]) -> T:
     try:
         result = await work
     except messages.MessageRefused as refused:
-        await db.rollback()
+        if refused.code == "maintainer_message_limit":
+            await db.commit()  # Keep the bounded refusal marker even though no message was stored.
+        else:
+            await db.rollback()
         headers = {"Retry-After": str(refused.retry_after)} if refused.retry_after else None
         raise HTTPException(refused.status, detail=refused.code, headers=headers) from None
     await db.commit()
@@ -102,16 +116,17 @@ async def mark_message_as_maintainer(message_id: RowId, caller: Maintainer, db: 
 
 
 @router.get(SUPERVISOR, response_model=UnreadMessages)
-async def read_messages_as_supervisor(actor: Supervisor, db: Database):
-    return {"messages": await messages.read_as_supervisor(db, actor)}
+async def read_messages_as_supervisor(actor: Supervisor, db: Database, team_id: TeamFilter = None):
+    return {"messages": await _answer(db, messages.read_as_supervisor(db, actor, team_id))}
 
 
-@router.post(SUPERVISOR, response_model=MessageSent, status_code=201)
-async def send_message_as_supervisor(payload: MessageSend, actor: Supervisor, db: Database):
-    return {"id": await _answer(db, messages.send_as_supervisor(
-        db, actor, payload.team_id, payload.text, payload.idempotency_key))}
+@router.post(SUPERVISOR, response_model=SupervisorSent, status_code=201)
+async def send_message_as_supervisor(payload: SupervisorSend, actor: Supervisor, db: Database):
+    message_id, last_seen = await _answer(db, messages.send_as_supervisor(
+        db, actor, payload.team_id, payload.text, payload.idempotency_key, payload.urgent))
+    return {"id": message_id, "maintainer_last_seen_at": last_seen}
 
 
 @router.post(SUPERVISOR + "/{message_id}/read", status_code=204)
-async def mark_message_as_supervisor(message_id: RowId, actor: Supervisor, db: Database):
-    await _answer(db, messages.mark_as_supervisor(db, actor, message_id))
+async def mark_message_as_supervisor(message_id: RowId, actor: Supervisor, db: Database, team_id: TeamFilter = None):
+    await _answer(db, messages.mark_as_supervisor(db, actor, message_id, team_id))

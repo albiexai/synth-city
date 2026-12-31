@@ -15,6 +15,8 @@ def actor_transport(monkeypatch):
 
     def request(method, url, **kwargs):
         calls.append((method, url, kwargs))
+        if url.endswith("/maintainer-messages/26/read"):
+            return httpx.Response(204, request=httpx.Request(method, url))
         return httpx.Response(200, json={"message": {"id": 26}}, request=httpx.Request(method, url))
 
     monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", "17", raising=False)
@@ -55,6 +57,32 @@ def test_actor_checkin_uses_the_same_credential_free_transport(actor_transport):
     assert shim.synth_city_supervisor_checkin(3, "2026-12-15T21:00:00Z")["ok"]
     assert actor_transport[0][1].endswith("/external/agent-mail/supervisor-checkin")
     assert actor_transport[0][2]["headers"] == {"X-Synth-City-Supervisor-Session": "17"}
+
+
+@pytest.mark.parametrize("managed", [True, False], ids=["pane", "bearer"])
+def test_supervisor_maintainer_tools_keep_credentials_separate(actor_transport, monkeypatch, managed):
+    if not managed:
+        monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", None)
+    sent = shim.synth_city_send_maintainer_message(11, "Check disks", "fixture-key", urgent=True)
+    read = shim.synth_city_read_maintainer_messages(11)
+    marked = shim.synth_city_mark_maintainer_message_read(11, 26)
+    assert all(result["ok"] for result in (sent, read, marked))
+    assert [(method, url.rsplit("/agent-mail", 1)[1]) for method, url, _ in actor_transport] == [
+        ("POST", "/maintainer-messages"), ("GET", "/maintainer-messages"),
+        ("POST", "/maintainer-messages/26/read"),
+    ]
+    expected = {"X-Synth-City-Supervisor-Session": "17"} if managed else {"Authorization": "Bearer fixture-actor"}
+    assert all(options["headers"] == expected for _, _, options in actor_transport)
+    assert actor_transport[0][2]["json"]["urgent"] is True
+    assert all(options["params"] == {"team_id": 11} for _, _, options in actor_transport[1:])
+
+
+def test_report_only_supervisor_does_not_send_maintainer_messages(actor_transport, monkeypatch):
+    monkeypatch.setattr(shim, "_SUPERVISOR_SESSION", None)
+    monkeypatch.setattr(shim, "_MANAGED_RUN", "report-only-fixture")
+    result = shim.synth_city_send_maintainer_message(11, "Check disks", "fixture-key")
+    assert result == {"ok": False, "error": {"code": "supervisor_reporting_only"}}
+    assert actor_transport == []
 
 
 def test_reply_to_owner_sends_every_argument_by_pane_identity(actor_transport):

@@ -49,6 +49,7 @@ _SUFFIXES = {
     "extend_effort_limit", "render_pull_summary", "publish_pull_summary",
     "leader_cancel_revision", "leader_end_stopped", "leader_finalize_merged", "leader_release_workspace",
     "reply_to_owner", "claim_confirmation",
+    "send_maintainer_message", "read_maintainer_messages", "mark_maintainer_message_read",
 }
 
 
