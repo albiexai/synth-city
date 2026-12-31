@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import exists, or_, select, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope
@@ -23,6 +23,7 @@ from app.models.schemas import (
 from app.services import agent_activity_service as activity
 from app.services import decision_wait_service as decision_waits
 from app.services.github_terminal_revision_service import TERMINAL_ITEMS
+from app.services.sqlite_busy_retry import sqlite_error_name
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,17 @@ async def _keep_loaded(db: AsyncSession):
         yield
     finally:
         session.expire_on_commit = previous
+
+
+async def _finish_advisory_failure(db: AsyncSession, error: BaseException) -> None:
+    # A failed outer flush or invalidated connection cannot be treated as an advisory miss.
+    if not db.is_active or (isinstance(error, DBAPIError) and error.connection_invalidated):
+        raise error
+    if sqlite_error_name(error) == "SQLITE_BUSY_SNAPSHOT":
+        # ROLLBACK TO leaves the outer WAL snapshot in place. End that read transaction,
+        # keeping the ORM rows loaded for the monitor. Other errors retain the outer work.
+        async with _keep_loaded(db):
+            await db.commit()
 
 
 def _minutes_text(value) -> str:
@@ -204,14 +216,16 @@ class GithubEffortLimitService:
             try:
                 async with db.begin_nested():
                     observations = await activity.observe_poll_team(db, scope.preset_id, timeout=2, source="effort_ledger")
-            except Exception as exc:  # a failed advisory read leaves the rest of the poll usable
+            except Exception as exc:
+                await _finish_advisory_failure(db, exc)
                 observations = None
                 logger.warning("effort_provider_observation_failed scope_id=%s error_type=%s",
                                scope.id, type(exc).__name__)
         for row in items:
             try:
                 await self.tick_item(db, row.id, now=now, provider_observations=observations)
-            except Exception as exc:  # advisory accounting must never break the monitor
+            except Exception as exc:
+                await _finish_advisory_failure(db, exc)
                 logger.warning("effort_ledger_tick_failed work_item_id=%s error_type=%s", row.id, type(exc).__name__)
 
     async def _owner_lease(self, db, item):
@@ -358,7 +372,8 @@ class GithubEffortLimitService:
                                 effort_last_tick_at=now if working else None,
                             ).execution_options(synchronize_session=False))
                 await db.commit()
-        except OperationalError:
+        except OperationalError as error:
+            await _finish_advisory_failure(db, error)
             return "lost"  # another writer won the race: this tick counts nothing
         if result == "counted":
             async with _keep_loaded(db):
