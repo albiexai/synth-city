@@ -145,6 +145,15 @@ async def _facts(settings) -> dict[str, object]:
         await engine.dispose()
 
 
+def _scope_rows():
+    """Only the columns consumed by this check; never cache incomplete ORM rows."""
+    from sqlalchemy import select
+    from app.models.database import TeamGithubScope as Scope
+
+    return select(Scope.id, Scope.preset_id, Scope.repo_owner, Scope.repo_name, Scope.enabled,
+                  Scope.github_auth_mode, Scope.github_app_installation_id, Scope.base_ref, Scope.dispatch_label)
+
+
 async def _withdraw(db, client, scope_id: int) -> None:
     """Withdraw as the poll does it, but never for a team that dispatches, or by settings that changed."""
     from app.models.database import TeamGithubScope
@@ -163,7 +172,7 @@ async def _withdraw(db, client, scope_id: int) -> None:
 
     if hold_code():
         raise _Refused("nothing was withdrawn: an operator hold is on")
-    scope = await db.get(TeamGithubScope, scope_id)
+    scope = (await db.execute(_scope_rows().where(TeamGithubScope.id == scope_id))).one()
     await db.commit()
     await withdraw_absent(db, scope, await read_ready_list(client, scope, absent=absent_rows(db, scope)))
 
@@ -372,8 +381,6 @@ async def _check_scope(db, client, scope, settings, back: bool, on: bool) -> dic
 
 
 async def _run(client, settings, back: bool, failed: dict[int, str]) -> list[dict]:
-    from sqlalchemy import select
-
     from app.models.database import TeamGithubScope
     from app.services.github_client import GithubClient
 
@@ -386,7 +393,7 @@ async def _run(client, settings, back: bool, failed: dict[int, str]) -> list[dic
     try:
         async with sessions() as db:
             # Every one, also switched off: it may be switched on later.
-            scopes = (await db.scalars(select(TeamGithubScope).order_by(TeamGithubScope.id))).all()
+            scopes = (await db.execute(_scope_rows().order_by(TeamGithubScope.id))).all()
         entries = []
         for scope in scopes:
             entry = {"repository": f"{scope.repo_owner}/{scope.repo_name}", "scope_id": scope.id,

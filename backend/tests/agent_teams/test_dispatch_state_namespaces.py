@@ -72,6 +72,7 @@ EXPECTED_ESCALATION_REASONS = frozenset(
         "owner_observation_unavailable",
         "integration_update_conflict",
         "retry_count_exhausted",
+        "review_rounds_exhausted",
         "continuation_revision_exhausted",
         "amendment_budget_exhausted",
         "continuation_budget_exhausted",
@@ -600,6 +601,7 @@ def test_whole_tree_writers_stay_inside_declared_namespaces():
         if write.field == "dispatch_status" and write.form == "assignment_unknown"
     ]
     assert sorted(write.path.as_posix() for write in dynamic_dispatch) == [
+        "services/github_review_round_service.py",
         "services/github_verification_service.py",
         "services/github_verification_service.py",
         "services/github_verification_service.py",

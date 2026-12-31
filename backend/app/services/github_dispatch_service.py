@@ -72,7 +72,7 @@ from app.services.other_factory_label_service import (
 from app.services.session_recovery import recover_session
 from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
-    _RELEASABLE_STATUSES,
+    _RELEASABLE_STATUSES, retained_review_stop,
     GithubWorkspaceConfigError,
     GithubWorkspaceCredentialRevokeError,
     GithubWorkspaceRemoteError,
@@ -251,6 +251,7 @@ ESCALATION_REASONS = frozenset(
         "owner_observation_unavailable",
         "integration_update_conflict",
         "retry_count_exhausted",
+        "review_rounds_exhausted",
         "continuation_revision_exhausted",
         "amendment_budget_exhausted",
         "continuation_budget_exhausted",
@@ -3081,6 +3082,9 @@ class GithubDispatchService:
             if item is None or item.scope_id != scope.id or item.handoff_state != "queued":
                 await db.commit()
                 continue
+            if item.escalation_reason == "review_rounds_exhausted":
+                await db.commit()
+                continue
             now = datetime.utcnow()
             target_id = item.handoff_target_slot_id
             if item.handoff_expires_at is None or item.handoff_expires_at <= now or target_id is None:
@@ -3110,6 +3114,7 @@ class GithubDispatchService:
                     GithubWorkItem.handoff_state == "queued",
                     GithubWorkItem.handoff_target_slot_id == target_id,
                     GithubWorkItem.handoff_expires_at > now,
+                    GithubWorkItem.escalation_reason.is_distinct_from("review_rounds_exhausted"),
                     _eligible_handoff_target(target_id, preset_id),
                 )
                 .values(handoff_state="pending", handoff_expires_at=None, updated_at=now)
@@ -3197,6 +3202,8 @@ class GithubDispatchService:
             raise ResumeAttemptError("attempt_changed", "The handoff attempt changed")
         if item.owner_slot_id != initiating_slot_id:
             raise ResumeAttemptError("not_item_owner", "Only the current owner may initiate a handoff")
+        if item.escalation_reason == "review_rounds_exhausted":
+            raise ResumeAttemptError("review_rounds_exhausted", "The review stop requires a decision before handoff")
         target = await db.get(AgentTeamSlot, target_slot_id, populate_existing=True)
         leader_slot_id = await db.scalar(select(AgentTeamPreset.leader_slot_id).where(
             AgentTeamPreset.id == scope.preset_id))
@@ -3251,6 +3258,8 @@ class GithubDispatchService:
         return (target, notice) if not busy else None
 
     async def _stage_handoff(self, db, item, target_slot_id, busy, now, *, actor, source, request_id=None):
+        if item.escalation_reason == "review_rounds_exhausted":
+            raise GithubApprovalError("review_rounds_exhausted")
         item.handoff_state = "queued" if busy else "pending"
         item.handoff_target_slot_id = target_slot_id
         item.handoff_expires_at = now + HANDOFF_QUEUE_TTL if busy else None
@@ -3390,6 +3399,8 @@ class GithubDispatchService:
                 raise ValueError("handoff workspace or work item is unavailable")
             if item.handoff_state != "pending" or item.handoff_target_slot_id != accepting_slot_id:
                 raise ValueError("handoff state changed before acceptance")
+            if item.escalation_reason == "review_rounds_exhausted":
+                raise ResumeAttemptError("review_rounds_exhausted", "The review stop requires a decision before handoff")
             scope = (
                 await db.execute(
                     select(TeamGithubScope)
@@ -3445,6 +3456,7 @@ class GithubDispatchService:
                 GithubWorkItem.owner_slot_id == old_owner_slot_id,
                 GithubWorkItem.handoff_state == "pending",
                 GithubWorkItem.handoff_target_slot_id == accepting_slot_id,
+                GithubWorkItem.escalation_reason.is_distinct_from("review_rounds_exhausted"),
             )
             item_update = (
                 update(GithubWorkItem)
@@ -4618,7 +4630,7 @@ class GithubDispatchService:
     def lease_must_end() -> ColumnElement[bool]:
         """A stopped item, or an unstarted one whose release failed. Another pending item keeps its lease in silence."""
         return or_(
-            GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+            and_(GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES), ~retained_review_stop()),
             and_(GithubWorkItem.dispatch_status == "pending", GithubWorkItem.pending_reason == WORKSPACE_NOT_RELEASED),
         )
 

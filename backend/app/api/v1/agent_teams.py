@@ -650,6 +650,7 @@ def _scope_response(
         max_approval_rounds=scope.max_approval_rounds,
         max_concurrent_dispatched=scope.max_concurrent_dispatched,
         max_verification_retries=scope.max_verification_retries,
+        max_review_rounds=scope.max_review_rounds,
         max_auto_merges_per_day=scope.max_auto_merges_per_day,
         max_item_effort_minutes=scope.max_item_effort_minutes,
         merge_check_wait_minutes=scope.merge_check_wait_minutes,
@@ -872,7 +873,7 @@ _SCOPE_CONFIGURATION_FIELDS = (
     "preset_id", "repo_owner", "repo_name", "repo_path", "dispatch_label", "design_label", "design_review",
     "merge_policy", "review_hold_label", "test_suites", "review_causes", "size_exclusion_globs", "max_approval_rounds",
     "other_ready_labels",
-    "max_concurrent_dispatched", "max_verification_retries",
+    "max_concurrent_dispatched", "max_verification_retries", "max_review_rounds",
     "max_auto_merges_per_day", "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "base_ref",
     "builds_out_of_tree", "build_dir_template",
     "build_command_hint", "max_build_parallelism", "github_auth_mode", "github_app_installation_id",
@@ -998,6 +999,8 @@ def _apply_scope_create(
         scope.max_concurrent_dispatched = request.max_concurrent_dispatched
     if request.max_verification_retries is not None:
         scope.max_verification_retries = request.max_verification_retries
+    if isinstance(request, TeamGithubScopeCreate) or "max_review_rounds" in request.model_fields_set:
+        scope.max_review_rounds = request.max_review_rounds
     if request.max_auto_merges_per_day is not None:
         scope.max_auto_merges_per_day = request.max_auto_merges_per_day
     if request.max_item_effort_minutes is not None:
@@ -1647,6 +1650,8 @@ async def report_dispatch_status(
                 403, "not_owner_slot", "only the owner slot may release its workspace")
         if report.lease_token is None:
             await refuse_release(400, "lease_token_required", "lease_token required")
+        if item.escalation_reason == "review_rounds_exhausted":
+            await refuse_release(409, "review_rounds_exhausted", "The review stop retains the workspace until a decision.")
         if item.dispatch_status not in _RELEASABLE_STATUSES:
             await refuse_release(
                 409,

@@ -10342,3 +10342,55 @@ async def test_dispatch_pause_after_a_committed_claim_keeps_that_start_in_flight
         labels={9155: ["area:backend"]}, require_autonomy=True)
     launcher.assert_awaited_once()
     assert item.dispatch_status == "dispatched" and preset.dispatch_paused
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff_state", [None, "pending", "queued", "racing"])
+async def test_review_round_stop_refuses_handoff(db, monkeypatch, handoff_state):
+    _, (owner, target), scope = await _team(db)
+    racing = handoff_state == "racing"
+    if racing:
+        handoff_state = "pending"
+    item = GithubWorkItem(
+        scope_id=scope.id, issue_number=9022, issue_title="Stopped review", issue_url="u",
+        github_updated_at=datetime.utcnow(), dispatch_status="dispatched" if racing else "escalated",
+        escalation_reason=None if racing else "review_rounds_exhausted",
+        owner_slot_id=owner.id, handoff_state=handoff_state,
+        handoff_target_slot_id=target.id if handoff_state else None,
+        handoff_expires_at=datetime.utcnow() + timedelta(minutes=10) if handoff_state == "queued" else None,
+    )
+    db.add(item)
+    await db.flush()
+    workspace = await _lease_for(db, scope, item)
+    notify = AsyncMock()
+    monkeypatch.setattr(github_dispatch_service, "_notify_handoff", notify)
+    if racing:
+        async def stop_during_config(_workspace):
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item.id)
+                .values(dispatch_status="escalated", escalation_reason="review_rounds_exhausted")
+                .execution_options(synchronize_session=False))
+            await db.commit()
+            return None
+
+        monkeypatch.setattr(github_workspace_service, "snapshot_worktree_config", stop_during_config)
+        with pytest.raises(ValueError, match="handoff state changed"):
+            await github_dispatch_service.accept_handoff(
+                db, item, target.id, accepting_pane_pid=202, accepting_pane_proc_start="2002")
+    else:
+        with pytest.raises(ResumeAttemptError, match="review stop"):
+            await github_dispatch_service.initiate_handoff(
+                db, item, scope, initiating_slot_id=owner.id, target_slot_id=target.id)
+    if not racing and handoff_state == "pending":
+        with pytest.raises(ResumeAttemptError, match="review stop"):
+            await github_dispatch_service.accept_handoff(
+                db, item, target.id, accepting_pane_pid=202, accepting_pane_proc_start="2002")
+    elif handoff_state == "queued":
+        await github_dispatch_service._advance_queued_handoffs(db, scope, require_autonomy=False)
+    await db.refresh(item)
+    await db.refresh(workspace)
+    await db.refresh(owner)
+    assert item.escalation_reason == "review_rounds_exhausted"
+    assert item.owner_slot_id == owner.id and item.handoff_state == handoff_state
+    assert workspace.leased_item_id == item.id
+    notify.assert_not_awaited()

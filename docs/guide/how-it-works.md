@@ -10,7 +10,7 @@ Most settings make sense once you know three ideas.
 
 1. **Agree before you build.** A builder writes a plan first. The plan lists the files it will change, the commands it will run and the time it needs. The Leader approves it. The approved plan sets the **work item scope**: the agreed limits of the work. A verifier checks in review that the PR stayed inside the plan. Synth City also compares the changed files with the approved file list. For a continuation, it refuses any file that is not on the list. For a first plan that has a recorded file list, it holds automatic merge on a file outside the list, and on evidence that is not conclusive. This idea explains: Leader, plan approval, approval rounds, amendments, continuation.
 2. **Trust the checks, not the agent.** An agent that says "done, tests pass" proves nothing. A PR merges only when CI is green and a different agent, a verifier, accepted that exact commit. This idea explains: verifier role, review hold label, required checks, merge policy.
-3. **Every attempt has a budget.** Agents do not tire and do not give up. Without limits, a stuck item can loop for hours and use your quota. Each kind of retry has a counter. When a counter runs out, the item stops and asks for a person or the Supervisor. This idea explains: approval rounds, verification retries, effort limit, continuation limits, daily merge cap.
+3. **Every attempt has a budget.** Agents do not tire and do not give up. Without limits, a stuck item can loop for hours and use your quota. Each kind of retry has a counter. When a counter runs out, the item stops and asks for a person or the Supervisor. This idea explains: approval rounds, verification retries, review rounds, effort limit, continuation limits, daily merge cap.
 
 ## One issue's journey
 
@@ -61,7 +61,8 @@ The budgets take over.
 | The Leader rejects a plan again and again | After the last allowed round, the item is escalated and waits for a decision. | Approval rounds |
 | The work takes longer than the plan | The limit is advisory. Messages start at the limit. The Leader may extend it, up to the ceiling of the repository scope. | Effort limit, effort ceiling |
 | An estimate is bigger than the plan limit | Synth City refuses the plan and suggests that you split the issue. | Plan size limit |
-| Review or CI keeps failing | After the allowed retries, the item is escalated. | Verification retries |
+| Checks fail or verification cannot classify the PR or required signals | The item escalates after the allowed verification failures. | Verification retries |
+| A verifier requests changes on successive exact heads | Each distinct negative head counts once. One round before the configured limit the Leader gets a notice. The first excess round stops work for a decision and keeps the PR and workspace. | Review rounds |
 | The work needs files outside the plan | While the item is healthy, the builder asks for an amendment. The Leader approves the new files. | Amendment limit |
 | An escalated item can continue | A continuation is a new, bounded revision on the same branch. Its limits run out in the end. | Continuation limits |
 | The limits run out | You end the item, or you file a follow-up issue. | None |

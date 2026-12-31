@@ -10,6 +10,7 @@ import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlo
 import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
 import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
 import { useAdminReadAccess, usePermissions } from '@/features/auth/usePermissions'
+import { useAuthState } from '@/features/auth/useSession'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { RefreshButton } from '@/components/shared/RefreshButton'
 import { Badge } from '@/components/ui/badge'
@@ -44,6 +45,7 @@ import {
 import { AgentMailHelpDialog } from './AgentMailHelpDialog'
 import { ComposeDialog, type ComposePreset } from './ComposeDialog'
 import { ConversationsTab } from './ConversationsTab'
+import { MaintainerMessagesTab } from './MaintainerMessagesTab'
 import {
   ALL_TEAMS,
   buildConversations,
@@ -77,6 +79,9 @@ function CountLink({ label, onClick, children }: { label: string; onClick: () =>
 
 export function AgentMailPage() {
   const permissions = usePermissions()
+  const { me } = useAuthState()
+  const canReadMaintainer = permissions.mode === 'session' && me?.credential === 'session' &&
+    (me.role === 'admin' || (Array.isArray(me.directed_preset_ids) && me.directed_preset_ids.length > 0))
   const manage = useTeamAction('settings')
   const compose = useTeamAction('any_user')
   const composeNoticeId = useId()
@@ -112,7 +117,9 @@ export function AgentMailPage() {
   const [installLoading, setInstallLoading] = useState(true)
   // The tab lives in the URL, so the sidebar can link to it. Other query parameters stay.
   const [searchParams, setSearchParams] = useSearchParams()
-  const activeTab = searchParams.get('tab') === 'conversations' ? 'conversations' : 'team'
+  const requestedTab = searchParams.get('tab')
+  const activeTab = requestedTab === 'maintainer' && canReadMaintainer ? 'maintainer' :
+    requestedTab === 'conversations' ? 'conversations' : 'team'
   const setActiveTab = useCallback((tab: string) => setSearchParams((current) => {
     const next = new URLSearchParams(current)
     next.set('tab', tab)
@@ -487,7 +494,7 @@ export function AgentMailPage() {
       />
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
-        <TabsList className="grid h-auto w-full grid-cols-2 md:w-[360px]">
+        <TabsList className={canReadMaintainer ? "grid h-auto w-full grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)_minmax(0,1fr)] [&>button]:min-w-0 [&>button]:px-1 [&>button]:gap-1 [&>button]:whitespace-normal md:w-[540px] md:grid-cols-3" : "grid h-auto w-full grid-cols-2 md:w-[360px]"}>
           <TabsTrigger value="team" className="gap-2">
             <Users className="h-4 w-4" />
             Team
@@ -496,6 +503,12 @@ export function AgentMailPage() {
             <Inbox className="h-4 w-4" />
             Conversations
           </TabsTrigger>
+          {canReadMaintainer && (
+            <TabsTrigger value="maintainer" className="gap-2 whitespace-normal leading-tight">
+              <Mail className="h-4 w-4" />
+              Maintainer messages
+            </TabsTrigger>
+          )}
         </TabsList>
         <TabsContent value="team" className="mt-3">
           <TeamTab
@@ -529,6 +542,11 @@ export function AgentMailPage() {
             onOpenThread={setThreadMessage}
           />
         </TabsContent>
+        {canReadMaintainer && (
+          <TabsContent value="maintainer" className="mt-3">
+            <MaintainerMessagesTab key={JSON.stringify([me.user_id, me.role, me.directed_preset_ids])} />
+          </TabsContent>
+        )}
       </Tabs>
 
       {setUpNames.length > 0 && (

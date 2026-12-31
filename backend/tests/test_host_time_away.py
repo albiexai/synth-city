@@ -1,5 +1,7 @@
 """The time away of the factory: found, recorded, and told to the Supervisor of each team (#3448)."""
 import asyncio
+import json
+import logging
 import os
 import shutil
 from datetime import datetime, timedelta
@@ -8,7 +10,8 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select, update
+from sqlalchemy import event, select, text, update
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
@@ -569,3 +572,135 @@ async def test_the_supervisor_sees_both_messages_and_no_changed_one(away_db, hos
                                {"extra": 1}, {"notice": "other"}, {"gap_id": 0}, {"gap_id": "1"}, {"reason": "other"},
                                {"started_at": ""}, {"ended_at": None}, {"supervisor_actor_id": True}))):
                 assert not is_supervisor_message(SimpleNamespace(**{**fields, **change})), change
+
+
+async def damage(session, stored, column="values"):
+    """The stored note gets this text, as a damaged database or an edit by hand can leave it."""
+    async with session.begin() as db:
+        await db.execute(text(f'UPDATE host_monitoring_readings SET "{column}" = CAST(:stored AS TEXT)'), {"stored": stored})
+
+
+async def note(session):
+    return (await rows(session, HostReading))[0]
+
+
+def readable(**change):
+    values = {"boot_id": str(uuid4()), "boot": 1, "awake": 1, "earlier": 0, **change}
+    return json.dumps(values)
+
+
+DAMAGED = {
+    "no values": (None,), "an empty object": ("{}",), "not an object": ("[1]",), "not JSON": ("private",), "not UTF-8": (b"\xff",),
+    "a wrong boot ID": (readable(boot_id="private"),), "a negative number": (readable(boot=-1),),
+    "not a number": (readable(earlier=float("nan")),), "no time": ("private", "observed_at"),
+    "a time with a zone": ("2026-12-31 08:00:00+00:00", "observed_at"), "nested too deeply": ("[" * 100_000,),
+}
+
+
+@pytest.mark.parametrize("blind", [False, True], ids=["boot ID read", "boot ID missing at first"])
+@pytest.mark.parametrize("damaged", DAMAGED.values(), ids=DAMAGED)
+async def test_a_damaged_note_is_replaced_and_no_outage_is_guessed(away_db, host, caplog, damaged, blind):
+    session, _ = away_db
+    await run(session, host)
+    await damage(session, *damaged)
+    host.restart(HOUR)
+    controller = TimeAway(session, host)
+    if blind:  # nothing is parsed or written until the boot ID can be read
+        host.unread = True
+        for _ in range(2):
+            await controller.check()
+        assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+        host.unread = False
+    await controller.check()
+    assert (await note(session)).values["boot_id"] == str(host.now.boot_id)
+    assert await rows(session, HostGap) == []
+    host.sleep(HOUR)
+    await controller.check()
+    assert [gap.kind for gap in await rows(session, HostGap)] == ["sleep"]
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == [
+        "host_time_away_note_unreadable"]
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize(("restarts", "up", "answered", "earlier", "due"), [
+    ([HOUR], 0, False, 8580, [24 * HOUR]),
+    ([HOUR, 10 * HOUR], 0, False, 44580, [14 * HOUR, 24 * HOUR]),
+    ([HOUR], 5 * HOUR, False, 0, [24 * HOUR - 9420]),
+    ([HOUR], 0, True, 0, []),
+], ids=["one open team", "two open teams", "a boot longer than the stored value", "no open team"])
+async def test_the_24_hours_go_on_after_a_damaged_note(away_db, host, restarts, up, answered, earlier, due):
+    session, _ = away_db
+    for seconds in restarts:  # one more team before each restart
+        await add_team(session, 6, autonomy=True)
+        await run(session, host)
+        host.restart(seconds)
+        await run(session, host)
+    if answered:
+        async with session.begin() as db:
+            await db.execute(update(HostGapTeam).values(started_at=host.now.wall))
+    host.run(up)
+    await damage(session, "{}")
+    controller = TimeAway(session, host)
+    await controller.check()
+    assert (await note(session)).values["earlier"] == earlier
+
+    passed = 0
+    for told, at in enumerate(due):  # each reminder after the rest of its time
+        for seconds, expected in ((at - 1, told), (at, told + 1)):
+            host.run(seconds - passed)
+            passed = seconds
+            await controller.check()
+            assert len(await reminders(session)) == expected
+    host.run(24 * HOUR)
+    await controller.check()
+    assert len(await reminders(session)) == len(due)  # and each only once
+
+
+async def test_postgresql_reads_the_plain_columns(away_db, host, monkeypatch, caplog):
+    """PostgreSQL has no cast from JSON or a time to bytes, and it checks both itself. No server runs here."""
+    statement = select(*module._note_columns("postgresql")).compile(dialect=postgresql.dialect())
+    assert "CAST" not in str(statement)
+    session, _ = away_db
+    await run(session, host)
+    columns = module._note_columns
+    monkeypatch.setattr(module, "_note_columns", lambda _: columns("postgresql"))  # finished values, not bytes
+    host.restart(HOUR)
+    await run(session, host)
+    assert [gap.kind for gap in await rows(session, HostGap)] == ["computer"]
+    assert "host_time_away_note_unreadable" not in caplog.text
+    await damage(session, "{}")
+    await TimeAway(session, host).check()
+    assert "host_time_away_note_unreadable" in caplog.text
+
+
+async def test_a_team_keeps_only_the_inbox_reads_of_its_own_members(away_db, host):
+    session, _ = away_db
+    teams = [await add_team(session, 6), await add_team(session, 6)]
+    slots = [slot for team in teams for slot in (team.leader, team.builder)]
+    for slot in slots:
+        await answer(session, slot, host.now.wall)
+    async with session.begin() as db:  # an agent outside every team
+        db.add(MailTeamMember(identity_key="repo:r", repo_id="r", repo_path="/r", repo_name="r", display_name="A",
+                              last_inbox_checked_at=host.now.wall))
+    await run(session, host)
+    host.restart(HOUR)
+    controller = await run(session, host)
+
+    async with session() as db:
+        own = {slot: str(member) for member, slot in await db.execute(
+            select(MailTeamMember.id, MailTeamMember.team_slot_id))}
+    assert [set(row.seen["inbox"]) for row in await rows(session, HostGapTeam, HostGapTeam.preset_id)] == [
+        {own[team.leader], own[team.builder]} for team in teams]
+
+    async with session.begin() as db:  # connected again, but no inbox was read since the restart
+        for slot in slots:
+            member = await db.scalar(select(MailTeamMember).where(MailTeamMember.team_slot_id == slot))
+            db.add(MailAgentSession(
+                member_id=member.id, provider="claude-code", source="mcp", session_key=uuid4().hex, pid=os.getpid(),
+                team_preset_id=member.team_preset_id, team_slot_id=slot, last_seen_at=datetime.utcnow()))
+    await controller.check()
+    assert await started(session) == [None, None]
+    async with session.begin() as db:  # one new read each is all that was missing
+        await db.execute(update(MailTeamMember).values(last_inbox_checked_at=datetime.utcnow()))
+    await controller.check()
+    assert None not in await started(session)

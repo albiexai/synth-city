@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import exists, select, update
+from sqlalchemy import and_, exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -46,6 +46,14 @@ _GIT_ENV = {
 
 _RECLAIMABLE_STATUSES = ("escalated", "failed", "merged", "completed")
 _RELEASABLE_STATUSES = ("merged", "completed", "escalated", "failed")
+
+
+def retained_review_stop():
+    """An undecided review-limit stop keeps its acquisition, including when its owner is idle."""
+    return and_(
+        GithubWorkItem.dispatch_status == "escalated",
+        GithubWorkItem.escalation_reason.is_not_distinct_from("review_rounds_exhausted"),
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -905,12 +913,23 @@ class GithubWorkspaceService:
                     GithubWorkspace.lease_last_owner_contact_at
                     == expected_last_owner_contact_at
                 )
+            if owner_slot_id is not None or expected_owner_pid is not _UNSET:
+                # Serialize the release against the verdict writer. A review stop which
+                # committed during workspace inspection retains the acquisition and credentials.
+                item_claim = await db.execute(update(GithubWorkItem).where(
+                    GithubWorkItem.id == item_id, ~retained_review_stop(),
+                ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
+                if item_claim.rowcount != 1:
+                    await db.rollback()
+                    await observe_release("rejected", "review round decision pending")
+                    return False
             if owner_slot_id is not None:
                 predicates.append(
                     exists().where(
                         GithubWorkItem.id == item_id,
                         GithubWorkItem.owner_slot_id == owner_slot_id,
                         GithubWorkItem.dispatch_status.in_(_RELEASABLE_STATUSES),
+                        ~retained_review_stop(),
                     )
                 )
             result = await db.execute(
@@ -1339,6 +1358,7 @@ class GithubWorkspaceService:
                 .where(
                     GithubWorkspace.scope_id == scope.id,
                     GithubWorkItem.dispatch_status.in_(_RECLAIMABLE_STATUSES),
+                    ~retained_review_stop(),
                 )
                 .order_by(GithubWorkspace.id)
             )

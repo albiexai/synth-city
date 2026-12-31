@@ -35,6 +35,8 @@ pytestmark = pytest.mark.invariant
 @pytest.mark.parametrize(("table", "fields"), [
     ("github_attempt_scope_revisions", {"previous_initial_ack_at": True, "initial_ack_restored": True}),
     ("maintainer_messages", {"urgent": False, "rate_limited_until": True}),
+    ("team_github_scopes", {"max_review_rounds": True}),
+    ("github_work_items", {"review_round_state": True}),
 ])
 async def test_additive_metadata_is_added_on_startup(tmp_path, monkeypatch, dialect, table, fields):
     from app import database

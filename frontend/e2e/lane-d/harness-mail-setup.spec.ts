@@ -40,7 +40,7 @@ test('@active Agent Mail has no setup tab and links to Harnesses', async ({ page
   // The real instance state, with no rewrite: Agent Mail is not set up.
   await page.goto('/agent-mail')
   await expect(page.getByRole('heading', { name: 'Agent Mail', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab')).toHaveText(['Team', 'Conversations'])
+  await expect(page.getByRole('tab')).toHaveText(['Team', 'Conversations', 'Maintainer messages'])
   await expect(page.getByText('Agent setup required')).toBeVisible()
   await expect(page.locator('main a[href="/harnesses"]').filter({ hasText: 'Set up in Harnesses' })).toBeVisible()
 })

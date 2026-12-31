@@ -69,6 +69,29 @@ function directorReadHeaders(): Record<string, string> {
   return credential ? credentialHeaders(credential) : {}
 }
 
+export interface MaintainerMessage {
+  id: number
+  team_id: number
+  team_name: string
+  maintainer_name: string
+  direction: 'to_supervisor' | 'to_maintainer'
+  text: string
+  created_at: string
+  read_at: string | null
+  urgent: boolean
+}
+
+export interface MaintainerMessagePage {
+  messages: MaintainerMessage[]
+  next_before: number | null
+}
+
+export function fetchMaintainerMessages(before: number | undefined, signal: AbortSignal): Promise<MaintainerMessagePage> {
+  return apiClient(buildEndpoint('agent-mail/maintainer-messages', { before }), {
+    headers: directorReadHeaders(), cache: 'no-store', signal,
+  })
+}
+
 export function fetchAgentMailTeam(sync = true): Promise<TeamListResponse> {
   return apiClient<TeamListResponse>(buildEndpoint('agent-mail/team', { sync }), { headers: directorReadHeaders() })
 }
