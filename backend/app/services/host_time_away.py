@@ -118,6 +118,8 @@ class TimeAway:
                     if gap := find_gap(before, self._first):
                         self._unstored.insert(0, gap)
                 self._first = None
+                if not self._unstored:
+                    return  # a start without a gap changes nothing in the database (T-G2)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
             values = {"boot_id": str(now.boot_id), "boot": now.boot, "awake": now.awake}
             if not (await db.execute(update(HostReading).where(*note).values(

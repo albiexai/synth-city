@@ -128,6 +128,14 @@ async def answer(session, slot_id, at, *, inbox=True, seen=None, **fields):
             member.last_inbox_checked_at = at
 
 
+async def run(session, host):
+    """A controller that runs. Its start alone stores nothing."""
+    controller = TimeAway(session, host)
+    for _ in range(2):
+        await controller.check()
+    return controller
+
+
 async def started(session):
     return [row.started_at for row in await rows(session, HostGapTeam, HostGapTeam.gap_id, HostGapTeam.preset_id)]
 
@@ -146,8 +154,7 @@ async def test_an_outage_is_recorded_and_told_once_to_each_supervisor(
         away_db, host, outage, new_controller, reason):
     session, factory_id = away_db
     teams = [await add_team(session, supervisor) for supervisor in (6, 6, 7, None)]
-    controller = TimeAway(session, host)
-    await controller.check()
+    controller = await run(session, host)
     before = host.now
     outage(host)
     after = host.now
@@ -180,10 +187,21 @@ async def test_an_outage_is_recorded_and_told_once_to_each_supervisor(
 async def test_a_short_outage(away_db, host, outage, recorded, told):
     session, _ = away_db
     await add_team(session, 6)
-    await TimeAway(session, host).check()
+    await run(session, host)
     outage(host)
     await TimeAway(session, host).check()
     assert (len(await rows(session, HostGap)), len(await rows(session, MailMessage))) == (recorded, told)
+
+
+async def test_controllers_that_end_right_after_their_start_do_not_end_an_outage(away_db, host):
+    session, _ = away_db
+    await run(session, host)
+    for gaps in (0, 0, 0, 0, 1):
+        host.run(25)
+        await TimeAway(session, host).check()
+        assert len(await rows(session, HostGap)) == gaps
+    gap, = await rows(session, HostGap)
+    assert gap.ended_at - gap.started_at == timedelta(seconds=125)
 
 
 @pytest.mark.parametrize("new_controller", [False, True], ids=["running", "at a start"])
@@ -192,8 +210,7 @@ async def test_a_short_outage(away_db, host, outage, recorded, told):
 async def test_a_changed_clock_is_no_outage(away_db, host, caplog, seconds, logged, new_controller):
     session, _ = away_db
     await add_team(session, 6)
-    controller = TimeAway(session, host)
-    await controller.check()
+    controller = await run(session, host)
     host.run(30)
     host.set_clock(seconds)
     controller = TimeAway(session, host) if new_controller else controller
@@ -216,7 +233,7 @@ async def test_a_changed_clock_is_no_outage(away_db, host, caplog, seconds, logg
 async def test_a_restart_with_an_old_note_or_a_wrong_clock(away_db, host, seconds, up, away):
     """With a wrong clock, the time away is at least the time since the new boot."""
     session, factory_id = away_db
-    await TimeAway(session, host).check()
+    await run(session, host)
     host.restart(seconds, up)
     async with session.begin() as db:
         await prune_host_readings(db, factory_id, now=host.now.wall)  # another service can be first
@@ -247,8 +264,7 @@ async def test_a_database_that_fails_is_no_outage_and_loses_none(away_db, host):
             raise OSError("disk full")
         return session()
 
-    controller = TimeAway(sessions, host)
-    await controller.check()
+    controller = await run(sessions, host)
     broken = True
     for _ in range(20):  # ten minutes without the database
         host.run(30)
@@ -279,14 +295,15 @@ async def test_a_database_that_fails_is_no_outage_and_loses_none(away_db, host):
 async def test_a_gap_and_its_messages_are_stored_together(away_db, host, monkeypatch):
     session, _ = away_db
     await add_team(session, 6)
-    await TimeAway(session, host).check()
+    await run(session, host)
     host.restart(HOUR)
     controller = TimeAway(session, host)
     with monkeypatch.context() as patch:
         patch.setattr(module, "MailMessage", lambda **_: (_ for _ in ()).throw(RuntimeError("no message")))
         await controller.check()
     assert not await rows(session, HostGap) and not await started(session)
-    await TimeAway(session, host).check()  # also a new controller still finds it
+    for _ in range(2):  # a new controller still finds it, and the next one does not find it again
+        await TimeAway(session, host).check()
     assert len(await rows(session, HostGap)) == len(await rows(session, MailMessage)) == 1
 
 
@@ -317,7 +334,7 @@ async def test_a_team_is_started_when_the_leader_and_each_agent_with_work_answer
     session, _ = away_db
     team = await add_team(session, 6, work=work)
     await add_team(session, 6)  # another team, not started
-    await TimeAway(session, host).check()
+    await run(session, host)
     host.restart(HOUR)
     controller = TimeAway(session, host)
     await controller.check()
@@ -331,7 +348,7 @@ async def test_a_team_is_started_when_the_leader_and_each_agent_with_work_answer
 async def test_after_two_restarts_only_an_answer_after_the_last_one_counts(away_db, host):
     session, _ = away_db
     team = await add_team(session, 6, work="dispatched")
-    await TimeAway(session, host).check()
+    await run(session, host)
     host.restart(HOUR)
     await TimeAway(session, host).check()
     for slot in (team.leader, team.builder):
@@ -357,14 +374,13 @@ async def test_after_two_restarts_only_an_answer_after_the_last_one_counts(away_
 async def test_one_more_message_after_24_hours(away_db, host, team, answers, reminders):
     session, _ = away_db
     ids = await add_team(session, **{"supervisor": 6, **team})
-    await TimeAway(session, host).check()
+    await run(session, host)
     host.restart(HOUR)
 
     async def told():
         if answers:
             await answer(session, ids.leader, host.now.wall)
-        for _ in range(2):
-            await TimeAway(session, host).check()
+        await run(session, host)
         return sum(row.payload["notice"] == "host_team_not_started" for row in await rows(session, MailMessage))
 
     assert await told() == 0
@@ -380,7 +396,7 @@ async def test_one_more_message_after_24_hours(away_db, host, team, answers, rem
 async def test_a_team_in_use_only_later_is_reminded_after_its_next_restart(away_db, host):
     session, _ = away_db
     await add_team(session, 6)
-    await TimeAway(session, host).check()
+    await run(session, host)
 
     async def after_a_day():
         host.restart(HOUR)
@@ -401,11 +417,10 @@ async def test_a_team_in_use_only_later_is_reminded_after_its_next_restart(away_
 async def test_the_supervisor_sees_both_messages_and_no_changed_one(away_db, host):
     session, _ = away_db
     await add_team(session, 6, autonomy=True)
-    await TimeAway(session, host).check()
-    host.restart(HOUR)
-    await TimeAway(session, host).check()
-    host.restart(24 * HOUR)
-    await TimeAway(session, host).check()
+    await run(session, host)
+    for seconds in (HOUR, 24 * HOUR):
+        host.restart(seconds)
+        await run(session, host)
     async with session() as db:
         seen = await supervisor_inbox(db, SimpleNamespace(id=6))
         assert sorted(row.payload["notice"] for row in seen) == [
