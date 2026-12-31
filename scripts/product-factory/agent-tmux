@@ -23,6 +23,9 @@ SUPERVISOR_SOCKET = os.path.join(os.path.dirname(LIVE_SOCKET), "tmux-supervisor.
 _LEGACY_LIVE_SOCKET = "/home/deckproduct/.local/state/claude-deck-product/tmux.sock"
 _ARG_OPTION_CHARS = frozenset("cfTLS")
 _SEPARATORS = (";", "\\;")
+# tmux accepts unambiguous prefixes. kill-se also matches kill-session.
+# Aliases defined in a tmux configuration file are out of scope.
+_KILL_SERVER_NAMES = frozenset({"kill-ser", "kill-serv", "kill-serve", "kill-server"})
 _TOOLS_DIR = "/opt/albiex-synth-city-product/tools"
 _TEAM_SLOT_ENV = "SYNTH_CITY_TEAM_SLOT_ID="
 
@@ -122,6 +125,10 @@ def command_names(argv):
     return names
 
 
+def contains_kill_server(commands: list[str]) -> bool:
+    return not _KILL_SERVER_NAMES.isdisjoint(commands)
+
+
 def targets_live(socket, *, deny_legacy=False):
     if socket is None:
         return True
@@ -177,7 +184,7 @@ def main(argv=None):
         return 0
     socket = caller_socket(args)
     commands = command_names(args)
-    if "kill-server" in commands and targets_live(socket, deny_legacy=True):
+    if contains_kill_server(commands) and targets_live(socket, deny_legacy=True):
         print("agent-tmux: refusing kill-server against the live agent server", file=sys.stderr)
         return 1
     if socket is not None and not targets_live(socket):
