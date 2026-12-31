@@ -701,6 +701,8 @@ async def test_two_splits_at_once_end_the_item_one_time_and_block_no_other_write
             await asyncio.sleep(0.5)  # the second request arrives now and reaches the same lock
             return {}
 
+        # The second request waits on the workspace lock, which binds it to this test's loop: use a fresh table.
+        monkeypatch.setattr(github_workspace_service, "_config_locks", {})
         monkeypatch.setattr(github_workspace_service, "snapshot_worktree_config", snapshot)
         for name in ("delegated_release_blocker", "revoke_push_token", "remove_managed_worktree_config"):
             monkeypatch.setattr(github_workspace_service, name, AsyncMock(return_value=None))
