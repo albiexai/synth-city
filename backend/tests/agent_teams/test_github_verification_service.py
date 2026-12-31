@@ -31,7 +31,8 @@ from app.models.database import (
 )
 from app.services.agent_mail_service import agent_mail_service
 from app.services.github_ci_watch_service import github_ci_watch_service
-from app.services.github_client import confirmed_merge
+from app.services.github_client import GithubClientResponseError, confirmed_merge
+from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_verification_service import github_verification_service
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_work_item_projection import _work_item_response
@@ -4496,6 +4497,26 @@ class _HoldClient(_Client):
 
     async def get_issue(self, owner, repo, number):
         return self.issue
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("failure", ["malformed", "limited"])
+async def test_failed_initial_verification_read_clears_old_draft_text(db, failure):
+    scope = await _scope(db, merge_policy="auto")
+    item = await _item(db, scope, dispatch_status="verifying", pr_number=5)
+    item.status_note = "PR #5 is draft. The owner must mark it ready."
+    await db.commit()
+    client = _HoldClient()
+    error = (GithubRateLimited(datetime.utcnow() + timedelta(minutes=5),
+              httpx.Request("GET", "https://api.github.com/")) if failure == "limited"
+             else GithubClientResponseError("invalid response"))
+    client.get_pull = AsyncMock(side_effect=error)
+    with pytest.raises(type(error)):
+        await github_verification_service.process_scope(db, scope, client=client)
+    await db.refresh(item)
+    assert item.dispatch_status == "verifying" and client.merge_calls == 0
+    assert "is draft" not in item.status_note and "a GitHub read failed" in item.status_note
 
 
 @pytest.mark.asyncio

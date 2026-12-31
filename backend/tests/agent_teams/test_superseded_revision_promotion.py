@@ -27,7 +27,9 @@ from tests.agent_teams.test_github_verification_service import (  # noqa: F401  
     _HoldClient, _implementation_revision, _item, _owner, _scope, _database, db,
 )
 from tests.agent_teams.test_head_acceptance import slot_member, twin  # noqa: F401  (fixtures and helpers shared)
-from tests.agent_teams.test_settled_revision_promotion import _promotion_mocks, _promotion_race_database
+from tests.agent_teams.test_settled_revision_promotion import (
+    _promotion_mocks, _promotion_race_database, failed_read_tick, unread_pull,
+)
 
 OLD = "c" * 40  # the head the superseded revision submitted
 HEAD = "a" * 40  # the head pushed afterwards and accepted
@@ -714,12 +716,13 @@ async def test_a_refusal_note_never_overwrites_a_replaced_attempt(twin):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["stopped", "plain"])
-async def test_a_failed_read_on_a_superseded_revision_replaces_the_draft_text(db, shape):
+@pytest.mark.parametrize("failure", ["transport", "malformed", "limited", "unclassifiable"])
+async def test_a_failed_read_on_a_superseded_revision_replaces_the_draft_text(db, shape, failure):
     """#3649: the status text does not say "is draft" for a PR that could not be read."""
     case = await superseded_case(db, shape=shape, draft=True)
     await case.tick()
     assert case.item.status_note == "PR #5 is draft. The owner must mark it ready."
-    case.client.get_pull = AsyncMock(side_effect=httpx.ConnectError("down"))
-    await case.tick()
+    case.client.get_pull = unread_pull(failure)
+    await failed_read_tick(case, failure)
     assert "draft" not in case.item.status_note and "a GitHub read failed" in case.item.status_note
     _untouched(case)
