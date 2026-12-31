@@ -22,7 +22,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.config import settings
-from app.services import host_disks
+from app.services import host_disks, host_windows_drive
 from app.services.host_disks import Disk, Folder, FolderDisk
 from app.services.installation.layout import load_layout
 
@@ -87,7 +87,8 @@ class Reader:
     def __init__(self) -> None:
         self._locks: dict[str | None, threading.Lock] = {}
         self._slots = threading.Semaphore(MAX_WAITING)
-        self._watched: tuple[str | None, list[Folder]] = None, []
+        self._watched: tuple[str | None, list[Folder], bool] = None, [], False
+        self._drive: str | None = None  # the answer of Windows, kept while this process lives
 
     def _start(self, seconds: float, work: Callable, step: str | None = None) -> Callable:
         """Run work(ask) in a thread, or work() of a named step. The result is its answer, None after the limit."""
@@ -114,30 +115,57 @@ class Reader:
         threading.Thread(target=run, daemon=True).start()
         return result
 
-    def read(self, workspaces: Iterable[str], added: Iterable[str] = ()) -> list[DiskReading]:
-        """One reading of every watched disk."""
+    def read(self, workspaces: Iterable[str], added: Iterable[str] = (),
+             windows_drive: str | None = None) -> list[DiskReading]:
+        """One reading of every watched disk. ``windows_drive`` is the letter that an admin chose."""
         def watched():
             found, user = load_layout(), settings.harness_agent_user
-            return host_disks.agent_account(found, user), host_disks.watched_folders(
+            folders = host_disks.watched_folders(
                 found, database_url=settings.database_url, harness_user=user, workspaces=workspaces, added=added)
+            return host_disks.agent_account(found, user), folders, bool(found and found.layout.wsl)
 
         def mounts():
             return self._start(READ_SECONDS, lambda: host_disks.read_mounts("self"), "mounts")()
 
         def one(folder: Folder, ask: Callable) -> tuple[FolderDisk | None, Space | None]:
-            found = host_disks.locate(folder, own, views, ask)
+            if folder.role == "windows_drive":  # no agent writes to it, so their view does not matter
+                found = FolderDisk(folder.role, folder.path, drive.device, drive.filesystem, None)
+            else:
+                found = host_disks.locate(folder, own, views, ask)
             if found is None or found.device is None:
                 return found, None
             ask(found.device)
             try:
-                return found, _space(found.path)
+                space = _space(found.path)
             except OSError:
                 return found._replace(device=None, filesystem=None, reason="cannot_read"), None
+            if found.device in aliases:
+                # One row for the drive, under a name that a restart keeps. Its counts of files are made up.
+                found = found._replace(device=f"windows:{letter}")
+                space = space._replace(free_files=None, total_files=None)
+            return found, space
 
         # A layout file on a disk that hangs does not change: the last answer still names the folders.
-        self._watched = agent, folders = self._start(READ_SECONDS, watched, "layout")() or self._watched
+        self._watched = agent, folders, wsl = self._start(READ_SECONDS, watched, "layout")() or self._watched
         views = self._start(AGENTS_SECONDS, lambda: host_disks.agent_views(agent), "agents")() if agent else None
         own = mounts()
+        letter = drive = unseen = None
+        aliases: set[str] = set()  # the devices of every mount of the drive
+        if wsl:
+            if not windows_drive and not self._drive:
+                def ask_windows() -> None:  # an answer after the limit counts from the next round
+                    self._drive = host_windows_drive.ask_windows(own or [])
+
+                # A short limit: the controller ends a process that takes too long for one round.
+                self._start(READ_SECONDS, ask_windows, "windows")()
+            letter = windows_drive or self._drive
+            mounted = host_windows_drive.drive_mounts(own or []).get(letter, [])
+            aliases = {mount.device for mount in mounted}  # known also when the drive itself is not visible
+            if drive := host_windows_drive.whole_drive(mounted):
+                folders = [*folders, Folder("windows_drive", Path(drive.point))]
+            else:
+                reason = "not_visible" if letter else "windows_no_answer"
+                unseen = FolderDisk("windows_drive", None, None, None, reason)
         answers = [self._start(READ_SECONDS, partial(one, folder)) for folder in folders]
         found_all = [(folder, *(answer() or (FolderDisk(folder.role, folder.path, None, None, "no_answer"), None)))
                      for folder, answer in zip(folders, answers, strict=True)]
@@ -150,6 +178,8 @@ class Reader:
                 found, space = found._replace(device=None, filesystem=None, reason="mount_changed"), None
             if found is not None:
                 spaces[found] = space
+        if unseen is not None:
+            spaces[unseen] = None
         rows = []
         for disk in host_disks.disk_rows(spaces):
             space = spaces[disk.folders[0]]

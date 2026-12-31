@@ -61,6 +61,11 @@ def levels_of(space: Space) -> dict[str, str]:
     return found
 
 
+def _may_hold(policy, disk: str, reason: str) -> bool:
+    """Whether the settings let a critical level of this disk hold new work."""
+    return getattr(policy, f"hold_{reason}", True) and (policy.hold_windows or not disk.startswith("windows:"))
+
+
 class Holds(NamedTuple):
     restoring: bool  # the kept holds are not restored yet: that is not "no hold"
     held: frozenset[tuple[str, str]]  # the disks and conditions whose holds count now
@@ -113,7 +118,7 @@ class HostLevels:
         policy = host_settings.current()
         return Holds(self._restoring, frozenset(
             key for key, level in self._levels.items() if level.level == "critical" and level.read_at
-            and getattr(policy, f"hold_{key[1]}", True)))
+            and _may_hold(policy, *key)))
 
     def observe(self, readings: tuple[DiskReading, ...]) -> None:
         """Take one round of the reader, empty when it failed. An unknown reading starts no level and ends none."""
@@ -155,7 +160,10 @@ class HostLevels:
                 if before is not None:
                     before.better_since = None
                 continue  # no trend: an unknown reading starts and ends no hold
-            hidden = before is not None and before.may_be_hidden(reason, here, unknown)
+            # A Windows drive that does not answer (#3447) says nothing about a Linux disk.
+            silent = unknown if disk.startswith("windows:") else frozenset(
+                folder for folder in unknown if folder[0] != "windows_drive")
+            hidden = before is not None and before.may_be_hidden(reason, here, silent)
             if before is not None and _RANK[seen] < _RANK[before.level] and hidden:
                 before.better_since = None
                 continue
@@ -299,7 +307,7 @@ class HostLevels:
             for (disk, reason), level in levels.items():
                 db.add(HostLevel(factory_id=factory_id, source_key=disk, reason=reason, level=level.level,
                                  started_at=level.started_at, start_id=level.start_id))
-                if level.level == "critical" and level.read_at and getattr(policy, f"hold_{reason}", True):
+                if level.level == "critical" and level.read_at and _may_hold(policy, disk, reason):
                     db.add(HostHold(factory_id=factory_id, disk_key=disk, reason=reason,
                                     started_at=level.started_at, last_read_at=level.read_at))
             db.add_all(HostReading(factory_id=factory_id, **reading) for reading in readings)

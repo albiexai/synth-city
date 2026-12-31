@@ -52,6 +52,8 @@ class HostPolicy(BaseModel):
     hold_response: bool = False
     hold_mail_timeouts: bool = False
     added_folders: list[str] = Field(default_factory=list, max_length=10)
+    # WSL (#3447): the letter of the drive that holds the Linux disk. Empty: the factory asks Windows.
+    windows_drive: str | None = Field(None, pattern="^[A-Z]?$")
 
     @model_validator(mode="after")
     def valid_limits_and_folders(self):
