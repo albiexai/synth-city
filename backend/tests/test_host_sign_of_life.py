@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager, nullcontext
+from importlib import import_module
 from types import SimpleNamespace
 from ipaddress import ip_address
 from unittest.mock import AsyncMock, Mock
@@ -418,6 +419,132 @@ async def test_response_writer_marks_after_store_not_while_stalled(monkeypatch, 
         finish.set()
         await asyncio.wait_for(task, 1)
         assert fake.ready()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def _core_loop(monkeypatch, case, fake, rest, work):
+    """The real loop of one mark. ``work`` stands for its work, ``rest`` for the time until its next round."""
+    name, _, last_part = case.partition(", ")
+    module = import_module("app.services." + {
+        "host-reader": "host_reader", "supervisor-reconcile": "supervisor_sessions.reconcile",
+        "installation": "installation.runner", "revocation": "access_revocation",
+        "response-delay": "host_response_times", "response-minute": "host_response_times",
+        "campaign-reading": "campaign_reading_job", "campaign-finish": "campaign_finish_service"}[name])
+
+    async def rest_then_work(*args):
+        await rest()
+        await work()
+
+    stand_in = SimpleNamespace(**vars(asyncio))  # only this module gets the changed functions
+    stand_in.sleep = rest_then_work if name == "response-delay" else rest
+    monkeypatch.setattr(module, "asyncio", stand_in)
+    monkeypatch.setattr(module, "loop_progress", fake)
+    first, last = (AsyncMock(return_value=0), work) if last_part else (work, AsyncMock())
+
+    async def inside(running):
+        async with running:
+            await asyncio.Event().wait()
+
+    if name == "host-reader":
+        process = Mock()
+
+        async def process_ends():
+            if not process.kill.called:
+                await rest()
+                raise TimeoutError  # it still runs at the end of the interval
+
+        process.wait = process_ends
+        stand_in.create_subprocess_exec = AsyncMock(return_value=process)
+        reader = module.HostReader(None)
+        monkeypatch.setattr(reader, "_read", work)
+        return inside(reader.running())
+    if name == "supervisor-reconcile":
+        sessions = Mock(side_effect=lambda: nullcontext(AsyncMock()))
+        sessions.begin = sessions
+        monkeypatch.setattr(module, "load_layout", lambda: SimpleNamespace(errors=["synthetic"]))
+        for other in ("forget_cached_summaries", "serialize_policy_write", "lock_registered_actor"):
+            monkeypatch.setattr(module, other, AsyncMock())
+        monkeypatch.setattr(module, "reconcile_all", first)
+        monkeypatch.setattr(module, "sync_factory_supervisor", last)
+        return inside(module.reconcile_supervisor_sessions(sessions))
+    if name == "installation":
+        from app.services.operations_health_service import operations_health_service
+
+        runner = module.InstallationRunner()
+        runner.layout = SimpleNamespace(source="file")
+        monkeypatch.setattr(module, "load_layout", lambda: runner.layout)
+        monkeypatch.setattr(module, "run_checks", work)
+        monkeypatch.setattr(module.engine, "check_cache", Mock())
+        monkeypatch.setattr(operations_health_service, "record_installation_checks", AsyncMock())
+        return runner.run()
+    if name == "revocation":
+        monkeypatch.setattr(module, "recheck", work)
+        return inside(module.revocation_sweep())
+    if name == "response-delay":
+        return module.ResponseTimes(None)._watch_loop()
+    if name == "response-minute":
+        times = module.ResponseTimes(None)
+
+        def take():
+            assert not fake.ready()
+            return {}
+
+        monkeypatch.setattr(times, "take", take)
+        return times._end_each_minute(SimpleNamespace(wait=rest_then_work), asyncio.Event(), deque(maxlen=3))
+    if name == "campaign-reading":
+        monkeypatch.setattr(module.campaign_reading_job, "poll_once", work)
+        return inside(module.campaign_reading_job.poller())
+    monkeypatch.setattr(module, "poll_once", first)
+    monkeypatch.setattr(module, "operations_health_service", SimpleNamespace(record_campaign_finish_poll=last))
+    return inside(module.poller())
+
+
+@pytest.mark.parametrize("case, ends", [
+    ("host-reader", (None, OSError())),
+    ("supervisor-reconcile", (None, OSError())),
+    ("supervisor-reconcile, last part", (None, OSError())),
+    ("installation", (None, OSError())),
+    ("revocation", (None, OSError())),
+    ("response-delay", (None, None)),  # its work is the wait itself
+    ("response-minute", (TimeoutError(), TimeoutError())),  # the end of the minute
+    ("campaign-reading", (None, OSError())),
+    ("campaign-finish", (None, OSError())),
+    ("campaign-finish, last part", (None, None)),  # it handles its own errors
+], ids=lambda value: value if isinstance(value, str) else "")
+async def test_core_loop_marks_each_round_only_after_its_work(monkeypatch, case, ends):
+    limits = {case.partition(", ")[0]: 180}
+    fake = sign.LoopProgress()
+    fake.configure(limits)
+    seen, results = asyncio.Queue(), asyncio.Queue()
+
+    async def rest(*args):
+        seen.put_nowait(("rest", fake.ready()))
+        fake.configure(limits)  # the next round needs a mark of its own
+        await asyncio.sleep(0)
+
+    async def work(*args, **kwargs):
+        seen.put_nowait(("work", fake.ready()))
+        if error := await results.get():
+            raise error
+        return 0
+
+    async def next_step():
+        return await asyncio.wait_for(seen.get(), 5)
+
+    task = asyncio.create_task(_core_loop(monkeypatch, case, fake, rest, work))
+    try:
+        step = await next_step()
+        if step == ("rest", False):  # some loops wait before their first round
+            step = await next_step()
+        for error in ends:
+            assert step == ("work", False)
+            await asyncio.sleep(0)
+            assert not fake.ready()  # the work still waits
+            results.put_nowait(error)
+            assert await next_step() == ("rest", True)
+            step = await next_step()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
