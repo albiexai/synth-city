@@ -133,7 +133,8 @@ async def test_team_is_paused(team, refused):  # noqa: F811
 
 
 @pytest.mark.parametrize("values", [
-    {"base_ref": "origin/next"}, {"repo_name": "Other"}, {"dispatch_label": "other"}], ids=lambda values: next(iter(values)))
+    {"base_ref": "origin/next"}, {"repo_name": "Other"}, {"dispatch_label": "other"},
+    {"other_ready_labels": ["other-ready"]}], ids=lambda values: next(iter(values)))
 async def test_base_branch_setting_changes(team, refused, values):  # noqa: F811
     team.github.listed = {1: []}
     await refused(setting(team, TeamGithubScope, team.ids.scope, **values))

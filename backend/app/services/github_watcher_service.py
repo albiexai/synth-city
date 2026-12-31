@@ -39,6 +39,7 @@ from app.services.github_terminal_revision_service import TERMINAL_ITEMS
 from app.services.github_withdrawal_service import reading_is_newer, withdraw_absent
 from app.services.issue_links_service import IssueLinks
 from app.services.operations_health_service import is_redirect, operations_health_service, record_uncovered_notice
+from app.services.other_factory_label_service import OTHER_FACTORY_LABEL, tell_leader_of_begun_work
 from app.services.ready_list_service import ReadyList
 from app.services.repository_identity import refresh_names
 from app.services.session_recovery import recover_session
@@ -605,6 +606,7 @@ class GithubWatcherService:
         # #941: a labeled issue still without a work item after its commit, poll after poll, is a finding.
         await operations_health_service.record_admissions(scope_id, admission_candidates)
         await withdraw_absent(db, scope, ready)
+        await tell_leader_of_begun_work(db, scope, ready)
         # The two steps compare with ``scope``. A failure can load it again, with settings that this poll did not read.
         polled = _PollSettings(polled_owner, polled_name, polled_label, milestone or None)
         if await _current_settings(db, scope_id) == polled:
@@ -703,7 +705,8 @@ class GithubWatcherService:
         issue_is_current = github_updated_at >= existing.github_updated_at
         existing.github_updated_at = github_updated_at
         existing.issue_title = issue["title"]
-        held = existing.dispatch_status == "pending" and existing.dependency_hold is not None
+        held = existing.dispatch_status == "pending" and (
+            existing.dependency_hold is not None or existing.pending_reason == OTHER_FACTORY_LABEL)
         if not held or db.is_modified(existing):  # a held item waits for days and must not look changed (#3041)
             existing.updated_at = datetime.utcnow()
         return existing, issue_is_current

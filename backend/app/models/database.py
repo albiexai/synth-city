@@ -296,6 +296,8 @@ class TeamGithubScope(Base):
     # Legacy seeds can omit optional suite configuration. The scope API exposes an empty list in that case.
     test_suites: Mapped[list[dict] | None] = mapped_column(JSON, default=list, server_default="[]")
     size_exclusion_globs: Mapped[list[str] | None] = mapped_column(JSON, default=list, server_default="[]")
+    # An issue that also has one of these is not started (#3543).
+    other_ready_labels: Mapped[list[str] | None] = mapped_column(JSON, default=list, server_default="[]")
     delivery_policy_revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     max_approval_rounds: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     max_concurrent_dispatched: Mapped[int] = mapped_column(Integer, default=3, nullable=False)

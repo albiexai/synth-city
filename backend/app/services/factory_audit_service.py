@@ -38,7 +38,7 @@ SAFE_VALUE_FIELDS = {
     "approval_round_count", "retry_count", "diagnostic_retry_count",
     "delivery_outcome", "completion_kind", "action_outcome", "provider",
     "display_name", "name", "repo_owner", "repo_name", "issue_type",
-    "merge_policy", "dispatch_label", "design_label", "base_ref",
+    "merge_policy", "dispatch_label", "design_label", "other_ready_labels", "base_ref",
     "wake_enabled", "mailbox_status", "kind", "request_kind", "decision",
     "status_note", "phase", "execution_target", "failed_head_count",
     "max_failed_heads", "workspace_enabled", "dispatchable",
@@ -221,8 +221,8 @@ def allowlist_values(values: dict[str, Any] | None) -> dict[str, Any] | None:
     for key, value in values.items():
         if key not in SAFE_VALUE_FIELDS or _SECRET_KEY.search(str(key)):
             continue
-        if key in {"continuation_allowed_reasons", "verifier_roles"} and isinstance(value, list):
-            if len(value) <= 32 and all(isinstance(entry, str) and len(entry) <= 64 for entry in value):
+        if key in {"continuation_allowed_reasons", "verifier_roles", "other_ready_labels"} and isinstance(value, list):
+            if len(value) <= 32 and all(isinstance(entry, str) and len(entry) <= 100 for entry in value):
                 safe[key] = [sanitize_text(entry) for entry in value]
             continue
         keep, projected = _safe_primitive(value)

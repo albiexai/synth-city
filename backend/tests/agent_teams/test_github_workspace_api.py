@@ -294,9 +294,9 @@ async def test_scope_settings_read_definitions_and_audit_history(client, nobody,
     assert event.after_values["max_item_effort_minutes"] == 45
 
     other_update = await client.patch(
-        other_path, json={"max_item_effort_minutes": 60},
+        other_path, json={"max_item_effort_minutes": 60, "other_ready_labels": [" other-ready "]},
     )
-    assert other_update.status_code == 200
+    assert (other_update.status_code, other_update.json()["other_ready_labels"]) == (200, ["other-ready"])
 
     before = {"max_item_effort_minutes": 45}
     after = {"max_item_effort_minutes": 90}
@@ -328,6 +328,7 @@ async def test_scope_settings_read_definitions_and_audit_history(client, nobody,
     other_entry, = other_history.json()["history"]
     assert other_entry["changes"] == {
         "max_item_effort_minutes": {"before": 120, "after": 60},
+        "other_ready_labels": {"before": [], "after": ["other-ready"]},
     }
 
 
