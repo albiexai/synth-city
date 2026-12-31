@@ -119,7 +119,7 @@ func convert(e *events.Message) incoming {
 	}
 	m := incoming{ID: info.ID, Chat: info.Chat.ToNonAD().String(), Alt: alt.ToNonAD().String(),
 		Sent: info.Timestamp, FromMe: info.IsFromMe, Group: info.IsGroup, Kind: "other"}
-	var about *waE2E.ContextInfo
+	m.Shape, m.QuotedID, m.Forwarded, _ = shapeOf(e)
 	switch {
 	case msg.GetProtocolMessage() != nil:
 		switch msg.GetProtocolMessage().GetType() {
@@ -135,19 +135,18 @@ func convert(e *events.Message) incoming {
 	case e.IsEdit:
 		m.Kind = "edit"
 	case msg.GetConversation() != "" || msg.GetExtendedTextMessage() != nil:
-		m.Kind, about = "text", msg.GetExtendedTextMessage().GetContextInfo()
+		m.Kind = "text"
 		m.Text = msg.GetConversation() + msg.GetExtendedTextMessage().GetText()
 	case msg.GetImageMessage() != nil:
-		m.Kind, about = "image", msg.GetImageMessage().GetContextInfo()
+		m.Kind = "image"
 	case msg.GetAudioMessage() != nil:
-		m.Kind, about = "audio", msg.GetAudioMessage().GetContextInfo()
+		m.Kind = "audio"
 		if msg.GetAudioMessage().GetPTT() {
 			m.Kind = "voice"
 		}
 	case msg.GetReactionMessage() != nil || msg.GetEncReactionMessage() != nil:
 		m.Kind = "reaction"
 	}
-	m.Forwarded = about.GetIsForwarded()
 	return m
 }
 
