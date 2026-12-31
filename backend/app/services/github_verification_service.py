@@ -26,6 +26,7 @@ from app.models.database import (
     GithubAttemptScopeRevision,
     GithubHeadReview,
     GithubOwnerObservationPause,
+    GithubRevisionReview,
     GithubWorkItem,
     GithubWorkspace,
     MailMessage,
@@ -41,6 +42,7 @@ from app.services.github_approval_service import (
     IMPLEMENTATION_COMPLETION_ACTIONS,
     continuation_reasons,
     github_approval_service,
+    reviewer_role_matches,
 )
 from app.services.github_client import (
     GithubClient,
@@ -3589,11 +3591,13 @@ class GithubVerificationService:
             item.updated_at = datetime.utcnow()
             await db.commit()
             return
-        restored_ack = None
+        restored_ack = restored_fence = None
         if item.ack_approval_round != item.approval_round_count:
             # An older round is valid only with the live proof of a restored acknowledgement (#3115, #3649).
             restored_ack, _reason = await github_approval_service.earlier_ack_conditions(db, item, scope)
-            if restored_ack is None:
+            if restored_ack is not None:
+                restored_fence = await self._restored_merge_fence(db, scope, item, current_head, restored_ack)
+            if restored_fence is None:
                 return
         initial_context = None
         initial_fence = None
@@ -3694,9 +3698,9 @@ class GithubVerificationService:
             if hold_code():
                 await self._refuse_attempt(db, attempt_id, "hold")
                 return
-        elif restored_ack is not None:
-            # A later revision whose older approval was restored: its proof is the last read before the merge call.
-            if not await db.scalar(select(GithubWorkItem.id).where(*restored_ack)):
+        if restored_fence is not None:
+            # A restored approval: its proof, the acceptance and the policy are one last read before the merge call.
+            if not await db.scalar(restored_fence):
                 await self._refuse_attempt(db, attempt_id, "authority_changed")
                 return
             from app.services.github_coordination_service import hold_code
@@ -3873,6 +3877,52 @@ class GithubVerificationService:
                 "leader_slot_id": leader_slot_id, "review": dict(review)}
 
     @staticmethod
+    def _review_holds(scope: TeamGithubScope, review, owner_slot_id, leader_slot_id, *conditions):
+        """The acceptance fits, and its author still occupies an enabled slot apart from the owner and the Leader."""
+        return exists(
+            select(review.id)
+            .join(MailTeamMember, MailTeamMember.id == review.reviewer_member_id)
+            .join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
+            .where(*conditions, AgentTeamSlot.enabled.is_(True),
+                   MailTeamMember.team_preset_id == scope.preset_id, AgentTeamSlot.preset_id == scope.preset_id,
+                   AgentTeamSlot.id != owner_slot_id, AgentTeamSlot.id != leader_slot_id,
+                   # the accepting member is still the current occupant of its slot
+                   MailTeamMember.id == _latest_member(MailTeamMember.team_slot_id)))
+
+    async def _restored_merge_fence(self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, head: str, proof):
+        """The one statement that a merge on a restored approval rests on, or ``None`` without an acceptance (#3649).
+
+        ``proof`` binds the item, owner, Leader, lease and approvals. This adds the auto policy and the acceptance of
+        the exact head: the latest active review, or the consumed review of the item's completed revision.
+        """
+        team = (await db.execute(select(TeamGithubScope.verifier_roles, AgentTeamPreset.leader_slot_id).join(
+            AgentTeamPreset, AgentTeamPreset.id == TeamGithubScope.preset_id).where(TeamGithubScope.id == scope.id))).one()
+        on_head = (GithubHeadReview.work_item_id == item.id, GithubHeadReview.dispatch_nonce == item.dispatch_nonce,
+                   GithubHeadReview.pr_number == item.pr_number, GithubHeadReview.head_sha == head,
+                   GithubHeadReview.status == "active")
+        table, row = GithubHeadReview, GithubAttemptScopeRevision
+        accepted = await db.scalar(select(table.id).where(*on_head).order_by(table.id.desc()).limit(1))
+        latest, conditions = accepted or 0, on_head
+        if accepted is None:
+            table = GithubRevisionReview
+            conditions = (table.work_item_id == item.id, table.head_sha == head, table.status == "consumed",
+                table.settled_by_member_id.is_not(None), exists(select(row.id).where(
+                    row.id == table.revision_id, row.work_item_id == item.id, row.dispatch_nonce == item.dispatch_nonce,
+                    row.revision == item.active_scope_revision, row.status == "completed",
+                    row.submitted_head_sha == head, row.expected_lease_token_hash == table.expected_lease_token_hash)))
+            accepted = await db.scalar(select(table.id).where(*conditions).order_by(table.id.desc()).limit(1))
+        if accepted is None:
+            return None
+        return select(GithubWorkItem.id).where(
+            *proof,
+            exists(select(TeamGithubScope.id).where(TeamGithubScope.id == scope.id, TeamGithubScope.merge_policy == "auto",
+                _same_value(TeamGithubScope.verifier_roles, team.verifier_roles))),
+            ~exists(select(GithubHeadReview.id).where(*on_head, GithubHeadReview.id > latest)),
+            self._review_holds(scope, table, item.owner_slot_id, team.leader_slot_id, table.id == accepted, *conditions,
+                table.verdict == "accepted", reviewer_role_matches(
+                    ("verifier",) if team.verifier_roles is None else team.verifier_roles)))
+
+    @staticmethod
     def _superseded_fence_holds(scope: TeamGithubScope, item: GithubWorkItem, fence: dict):
         """One statement that is true only while everything captured is unchanged and no pause or approval is open.
 
@@ -3904,18 +3954,10 @@ class GithubVerificationService:
             GithubWorkspace.id == lease["id"], GithubWorkspace.leased_item_id == item.id,
             GithubWorkspace.scope_id == scope.id, GithubWorkspace.enabled.is_(True),
             GithubWorkspace.lease_token == lease["lease_token"], _same_value(GithubWorkspace.leased_at, lease["leased_at"])))
-        review_ok = exists(
-            select(GithubHeadReview.id)
-            .join(MailTeamMember, MailTeamMember.id == GithubHeadReview.reviewer_member_id)
-            .join(AgentTeamSlot, AgentTeamSlot.id == MailTeamMember.team_slot_id)
-            .where(GithubHeadReview.id == fence["review"]["id"], GithubHeadReview.status == "active",
-                   GithubHeadReview.verdict == "accepted", AgentTeamSlot.enabled.is_(True),
-                   MailTeamMember.team_preset_id == scope.preset_id, AgentTeamSlot.preset_id == scope.preset_id,
-                   func.lower(func.trim(AgentTeamSlot.role)) == "verifier",
-                   AgentTeamSlot.id != began["owner_slot_id"],
-                   AgentTeamSlot.id != fence["leader_slot_id"],
-                   # the accepting member is still the current occupant of its slot
-                   MailTeamMember.id == _latest_member(MailTeamMember.team_slot_id)))
+        review_ok = GithubVerificationService._review_holds(
+            scope, GithubHeadReview, began["owner_slot_id"], fence["leader_slot_id"],
+            GithubHeadReview.id == fence["review"]["id"], GithubHeadReview.status == "active",
+            GithubHeadReview.verdict == "accepted", func.lower(func.trim(AgentTeamSlot.role)) == "verifier")
         # the approver is the current Leader-slot member, the owner slot is enabled with a current member, and the
         # two are distinct people
         occupants_ok = exists(select(GithubWorkItem.id).where(

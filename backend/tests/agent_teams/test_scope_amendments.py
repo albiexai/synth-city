@@ -16,7 +16,7 @@ from app.api.v1 import agent_mail
 from app.config import settings
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubWorkItem, MailAgentSession, TeamGithubScope,
-    GithubWorkspace, MailMessage,
+    GithubHeadReview, GithubWorkspace, MailMessage,
 )
 from app.models.schemas import MailApprovalRequestCreate, MailDecisionRequest, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
@@ -2395,6 +2395,7 @@ async def _first_plan_amendment(db, a):
 async def test_rejection_restores_the_original_first_plan_merge_scope(db, healthy_attempt, monkeypatch, extra_file):
     a = healthy_attempt
     client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=extra_file)
+    await _accept_head(db, a)
     revision, request = await _first_plan_amendment(db, a)
     assert a.item.ack_received_at is None
     await github_approval_service.decide_continuation(
@@ -2468,6 +2469,7 @@ async def test_the_merge_gate_rechecks_a_restored_acknowledgements_lease(
 ):
     a = healthy_attempt
     client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    await _accept_head(db, a)
     _, request = await _first_plan_amendment(db, a)
     await github_approval_service.decide_continuation(
         db, a.item, authenticated_leader_member_id=a.leader.id,
@@ -2823,33 +2825,74 @@ async def test_the_merge_gate_reads_the_proof_of_a_later_revision_again(db, heal
     assert a.item.dispatch_status != "merged" and client.merge_calls == 0
 
 
+async def _accept_head(db, a, reviewed=0, verdict="accepted"):
+    """A recorded verdict on the exact head, from a current verifier."""
+    if not hasattr(a, "reviewer"):
+        await bind_submitted_review(db, a, SimpleNamespace(revision=reviewed))
+        (await db.get(AgentTeamSlot, a.reviewer.team_slot_id)).role = "verifier"
+    review = GithubHeadReview(work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, pr_number=5,
+        head_sha=a.head, scope_revision=reviewed, reviewer_member_id=a.reviewer.id, verdict=verdict, summary="Read",
+        evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-9")
+    db.add(review)
+    await db.commit()
+    return review
+
+
+LATE_CHANGES = {  # what a second session commits after the last ordinary checks: (row, values)
+    "lease": ("workspace", {"lease_token": "another-lease"}), "policy": ("scope", {"merge_policy": "human"}),
+    "review": ("review", {"status": "withdrawn"}), "reviewer": ("reviewer_slot", {"enabled": False}),
+    "approval": ("proved", {"status": "superseded"}), "approval_link": ("proved", {"request_message_id": None}),
+    "approval_round": ("proved", {"approval_round": 9}), "decision": ("decision", {"decision": "rejected"}),
+    "amendment_round": ("ended", {"approval_round": 9}), "newer_verdict": None, "hold": None,
+}
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["lease", "base_approval", "hold"])
-async def test_the_proof_of_a_later_revision_is_the_last_check_before_the_merge(db, healthy_attempt, monkeypatch, change):
-    from app.models.database import GithubMergeAttempt
-    from app.services import github_coordination_service
+@pytest.mark.parametrize("db", ["concurrent_wal"], indirect=True)
+@pytest.mark.parametrize("change", LATE_CHANGES)
+@pytest.mark.parametrize("base", ["plan", "completed"])
+async def test_the_restored_authority_is_the_last_check_before_the_merge(db, healthy_attempt, monkeypatch, base, change):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.models.database import GithubMergeAttempt, GithubRevisionReview
+    from app.services import github_coordination_service, github_head_acceptance_service
 
-    a = healthy_attempt
-    client = await _on_a_later_revision(db, a, monkeypatch)
-    await _end_unacknowledged(db, a, *await _request_another(db, a))
-    checks, calls = github_verification_service._ordinary_final_checks_stop, []
+    a, gate_note = healthy_attempt, github_head_acceptance_service.gate_note
+    if base == "plan":
+        client, _ = await initial_path_merge_case(db, a, monkeypatch)
+        monkeypatch.setattr(github_head_acceptance_service, "gate_note", gate_note)
+        a.review, a.proved = await _accept_head(db, a), a.approval
+        revision, a.ended = await _first_plan_amendment(db, a)
+    else:
+        client = await _on_a_later_revision(db, a, monkeypatch)
+        a.review, a.proved = await db.scalar(select(GithubRevisionReview)), a.base_approval
+        revision, a.ended = await _request_another(db, a)
+    await _end_unacknowledged(db, a, revision, a.ended)
+    a.decision = await db.get(MailMessage, a.proved.decision_message_id)
+    a.reviewer_slot = await db.get(AgentTeamSlot, a.reviewer.team_slot_id)
+    last_check = "_initial_merge_paths" if base == "plan" else "_ordinary_final_checks_stop"
+    checks, calls = getattr(github_verification_service, last_check), []
 
     async def change_after_the_final_checks(*args, **kwargs):
-        stop = await checks(*args, **kwargs)
-        calls.append(stop)
-        if len(calls) == 2:
-            if change == "hold":
-                monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold")
-            else:
-                await _change_binding(db, a, change)
-        return stop
+        calls.append(await checks(*args, **kwargs))
+        if len(calls) == 2 and change == "hold":
+            monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold")
+        elif len(calls) == 2:
+            async with AsyncSession(db.bind) as other:
+                if change == "newer_verdict":
+                    await _accept_head(other, a, verdict="changes_required")
+                else:
+                    name, values = LATE_CHANGES[change]
+                    row = getattr(a, name)
+                    await other.execute(update(type(row)).where(type(row).id == row.id).values(**values))
+                    await other.commit()
+        return calls[-1]
 
-    monkeypatch.setattr(github_verification_service, "_ordinary_final_checks_stop", change_after_the_final_checks)
+    monkeypatch.setattr(github_verification_service, last_check, change_after_the_final_checks)
     await _poll(db, a, client)
-    assert calls == [False, False] and client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
+    assert len(calls) == 2 and client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
     attempt = (await db.execute(select(GithubMergeAttempt))).scalar_one()
-    assert attempt.reason == ("hold" if change == "hold" else "authority_changed")
+    assert (attempt.status, attempt.reason) == ("refused", "hold" if change == "hold" else "authority_changed")
 
 
 @pytest.mark.invariant
@@ -2890,15 +2933,10 @@ async def test_a_stopped_revision_merged_by_hand_at_another_head_is_not_recorded
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_a_stopped_active_revision_merged_by_hand_at_an_accepted_head_is_settled(db, healthy_attempt, monkeypatch):
-    from app.models.database import GithubHeadReview
-
     a = healthy_attempt
     client = await _on_a_later_revision(db, a, monkeypatch, state="active")
     await _request_another(db, a)
-    db.add(GithubHeadReview(work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, pr_number=5, head_sha=a.head,
-        scope_revision=1, reviewer_member_id=a.leader.id, verdict="accepted", summary="Accepted",
-        evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-9"))
-    await db.commit()
+    await _accept_head(db, a, reviewed=1)
     client.pull.update(state="closed", merged=True, merged_at="2026-12-31T05:50:00Z")
     await _poll(db, a, client)
     await db.refresh(a.base)

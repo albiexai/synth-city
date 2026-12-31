@@ -962,7 +962,7 @@ class GithubApprovalService:
             "status", "expires_at")]
 
     async def _linked_approval(self, db, request, item, owner, leader):
-        """The approving answer that is linked to an approved request of this attempt, or ``None``."""
+        """The approved request of this attempt with its two linked Mails and its scope revision, or ``None``."""
         if (request is None or request.status != "approved" or request.work_item_id != item.id
                 or request.dispatch_nonce != item.dispatch_nonce or request.owner_member_id != owner.id
                 or request.leader_member_id != leader.id or request.request_message_id is None
@@ -973,6 +973,7 @@ class GithubApprovalService:
         if root is None or answer is None:
             return None
         root_key, answer_key = (f"github-approval:{request.id}:{part}" for part in ("request", "decision"))
+        revision = None
         if request.request_kind == "initial_plan":
             linked = (self.matches_linked_request_message(request, root, delivery_key=root_key)
                       and isinstance(answer.payload, dict) and answer.payload.get("approval_request_id") == request.id)
@@ -988,7 +989,13 @@ class GithubApprovalService:
                 or answer.sender_member_id != leader.id or answer.approval_round != request.approval_round
                 or answer.thread_root_id != root.id or answer.delivery_key != answer_key):
             return None
-        return answer
+        return [row for row in (request, root, answer, revision) if row is not None]
+
+    @staticmethod
+    def _unchanged(row):
+        """The stored row still has every value that was read and checked."""
+        columns = type(row).__table__.c
+        return exists(select(columns.id).where(*(same_value(column, getattr(row, column.key)) for column in columns)))
 
     async def earlier_ack_conditions(
         self, db, item, scope, *, restoring_request_id=None,
@@ -1058,29 +1065,15 @@ class GithubApprovalService:
                 GithubApprovalRequest.dispatch_nonce == item.dispatch_nonce,
                 GithubApprovalRequest.decision_message_id == item.ack_evidence_message_id,
             ).order_by(GithubApprovalRequest.id.desc()).limit(1).execution_options(populate_existing=True))
-        answer = await self._linked_approval(db, acknowledged, item, owner, leader)
-        if (answer is None or answer.id != item.ack_evidence_message_id
+        proved = await self._linked_approval(db, acknowledged, item, owner, leader)
+        if (proved is None or acknowledged.decision_message_id != item.ack_evidence_message_id
                 or acknowledged.approval_round != item.ack_approval_round or earlier_ack < acknowledged.decided_at):
             return None, "the earlier approval could not be verified"
         return [
             *self.healthy_scope_conditions(context),
-            exists(select(GithubAttemptScopeRevision.id).where(
-                *self.amendment_revision_conditions(revision), GithubAttemptScopeRevision.acknowledged_at.is_(None))),
-            exists(select(GithubApprovalRequest.id).where(
-                GithubApprovalRequest.id == approval.id, GithubApprovalRequest.status == approval.status,
-                GithubApprovalRequest.scope_revision_id == revision.id)),
-            self._approved_request_condition(acknowledged),
+            *(self._unchanged(row) for row in (revision, approval, *proved)),
             *base_conditions,
         ], None
-
-    @staticmethod
-    def _approved_request_condition(request):
-        return exists(select(GithubApprovalRequest.id).where(
-            GithubApprovalRequest.id == request.id, GithubApprovalRequest.status == "approved",
-            GithubApprovalRequest.owner_member_id == request.owner_member_id,
-            GithubApprovalRequest.leader_member_id == request.leader_member_id,
-            GithubApprovalRequest.decision_message_id == request.decision_message_id,
-            GithubApprovalRequest.request_fingerprint == request.request_fingerprint))
 
     async def _earlier_revision(self, db, item, owner, leader, workspace):
         """The later revision the item is still on, with the conditions that keep it, or ``(None, [])`` (#3649)."""
@@ -1096,15 +1089,10 @@ class GithubApprovalService:
                 or not self.lease_token_matches(workspace.lease_token, base.expected_lease_token_hash)):
             return None, []
         approval = await db.get(GithubApprovalRequest, base.approval_request_id, populate_existing=True)
-        if (approval is None or approval.request_kind != "continuation" or approval.scope_revision_id != base.id
-                or await self._linked_approval(db, approval, item, owner, leader) is None):
+        if approval is None or approval.request_kind != "continuation" or approval.scope_revision_id != base.id:
             return None, []
-        return base, [
-            exists(select(GithubAttemptScopeRevision.id).where(
-                *self.amendment_revision_conditions(base),
-                GithubAttemptScopeRevision.acknowledged_at == base.acknowledged_at)),
-            self._approved_request_condition(approval),
-        ]
+        proved = await self._linked_approval(db, approval, item, owner, leader)
+        return (base, [self._unchanged(row) for row in proved]) if proved else (None, [])
 
     @staticmethod
     async def _temporary_stop(db, item, scope) -> str | None:
