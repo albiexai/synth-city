@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,13 +45,16 @@ func TestReceiverRefusesARepeat(t *testing.T) {
 func TestLostAnswerHoldsTheReceipt(t *testing.T) {
 	s, _ := start(t, t.TempDir(), true)
 	s.receiver.lose = 1
-	m := incoming{ID: "A", Chat: fakeSelf, Kind: "text", FromMe: true}
+	fetched := 0
+	m := incoming{ID: "A", Chat: fakeSelf, Kind: "other", FromMe: true,
+		fetch: func(context.Context, *os.File) error { fetched++; return nil }}
 	if s.message(m) || !s.message(m) {
 		t.Error("the receipt must wait for the second delivery")
 	}
+	s.downloads.Wait()
 	got := results(t, s)
-	if !strings.Contains(got, `"receiver":"answer_lost"`) || !strings.Contains(got, `"receiver":"refused_repeat"`) {
-		t.Errorf("results:\n%s", got)
+	if fetched != 1 || !strings.Contains(got, `"receiver":"answer_lost"`) || !strings.Contains(got, `"receiver":"refused_repeat"`) {
+		t.Errorf("fetched %d times:\n%s", fetched, got)
 	}
 	s.receiver.file.Close()
 	if s.message(incoming{ID: "B", Chat: fakeSelf, Kind: "text", FromMe: true}) {

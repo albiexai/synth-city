@@ -9,6 +9,7 @@
 //	go run . -dry -state DIR -send 3 -own         # the "message yourself" chat
 //	go run . -dry -state DIR -send 3 -twice       # one more, sent twice with one id
 //	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, in-handler
+//	go run . -dry -state DIR -files               # a picture, a PDF and the text files
 //	go run . -dry -state DIR -send 3 -lose-answer 1
 //
 // Run it again with the same -state folder after a kill. It sends each
@@ -35,6 +36,10 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 const (
@@ -57,7 +62,8 @@ type incoming struct {
 	Sent                      time.Time
 	FromMe, Group, Forwarded  bool
 	Shape                     shape
-	QuotedID                  string // for the filter only, never recorded
+	QuotedID                  string                                // for the filter only, never recorded
+	fetch                     func(context.Context, *os.File) error // nil: no file to download
 }
 
 // record is one line of the result file. Do not add a field for text or accounts.
@@ -73,7 +79,11 @@ type record struct {
 	Forwarded bool       `json:"forwarded,omitempty"`
 	Repeat    bool       `json:"repeat,omitempty"`
 	Shape     *shape     `json:"shape,omitempty"`
+	File      string     `json:"file,omitempty"`     // the kind of a file that we made
 	Receiver  string     `json:"receiver,omitempty"` // stored, refused_repeat or answer_lost
+	Result    string     `json:"result,omitempty"`   // of a download
+	Size      int64      `json:"size,omitempty"`
+	Millis    int64      `json:"ms,omitempty"`
 }
 
 type library interface {
@@ -81,6 +91,7 @@ type library interface {
 	Own() []string // our chat, in each id form
 	NewID() string
 	Send(ctx context.Context, to, id, text string) (time.Time, error)
+	SendFile(ctx context.Context, to, id string, file trial) (time.Time, error)
 	Linked() bool                 // false: Connect would start a new link
 	Unlink(context.Context) error // log out and delete the session
 }
@@ -102,7 +113,14 @@ type spike struct {
 	done, seen map[string]bool
 	last       int
 	torn       bool // the result file does not end with a line end
-	receiver   *receiver
+
+	receiver      *receiver
+	files         map[string]string // ids of ours that are files, with their kind
+	ctx           context.Context   // ends the downloads
+	downloads     sync.WaitGroup
+	closing       bool // no new download: the program waits for those that run
+	maxDownload   int64
+	downloadAfter time.Duration
 }
 
 // resolve follows links in the part of a path that exists.
@@ -144,7 +162,8 @@ func open(dir string, own bool) (*spike, error) {
 		return nil, err
 	}
 	s := &spike{dir: dir, own: own, found: make(chan struct{}),
-		ours: map[string]int{}, done: map[string]bool{}, seen: map[string]bool{}}
+		ours: map[string]int{}, done: map[string]bool{}, seen: map[string]bool{},
+		files: map[string]string{}, ctx: context.Background(), maxDownload: 16 << 20}
 	s.die = func() {
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 		select {}
@@ -165,7 +184,7 @@ func open(dir string, own bool) (*spike, error) {
 		}
 		switch r.Event {
 		case "sending":
-			s.ours[r.ID], s.last = r.N, max(s.last, r.N)
+			s.ours[r.ID], s.files[r.ID], s.last = r.N, r.File, max(s.last, r.N)
 		case "sent":
 			s.done[r.ID] = true
 		case "input":
@@ -303,20 +322,57 @@ func (s *spike) message(m incoming) bool {
 	}
 	s.seen[m.ID] = true
 	s.reach("in-handler")
+	if m.fetch != nil && !repeat && !s.closing {
+		s.downloads.Add(1)
+		go s.download(m.ID, m.fetch)
+	}
 	return r.Receiver != "answer_lost" // without an answer, WhatsApp gets no receipt
 }
 
-func (s *spike) send(ctx context.Context, to, id string, n int) {
+// finishDownloads waits for the downloads. The library may still hand over a message while it
+// closes, and a wait must not start beside a new download.
+func (s *spike) finishDownloads() {
 	s.mu.Lock()
-	s.ours[id] = n
-	err := s.write(record{Event: "sending", ID: id, N: n})
+	s.closing = true
+	s.mu.Unlock()
+	s.downloads.Wait()
+}
+
+// download waits for -download-after, then records the result, the size and the time.
+func (s *spike) download(id string, fetch func(context.Context, *os.File) error) {
+	defer s.downloads.Done()
+	r := record{Event: "download", ID: id, Result: "cancelled"}
+	select {
+	case <-s.ctx.Done():
+	case <-time.After(s.downloadAfter):
+		begin := time.Now()
+		r.Result, r.Size = download(s.ctx, s.dir, fetch)
+		r.Millis = time.Since(begin).Milliseconds()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.write(r); err != nil {
+		log.Print("record failed: ", scrub(err.Error()))
+	}
+}
+
+// send sends a numbered text, or with a kind the file of that kind.
+func (s *spike) send(ctx context.Context, to, id string, n int, kind string) {
+	s.mu.Lock()
+	s.ours[id], s.files[id] = n, kind
+	err := s.write(record{Event: "sending", ID: id, N: n, File: kind})
 	s.mu.Unlock()
 	if err != nil {
 		log.Print("not sent, record failed: ", scrub(err.Error()))
 		return
 	}
 	s.reach("before-send")
-	at, err := s.lib.Send(ctx, to, id, fmt.Sprintf("spike-%d", n))
+	var at time.Time
+	if kind == "" {
+		at, err = s.lib.Send(ctx, to, id, fmt.Sprintf("spike-%d", n))
+	} else {
+		at, err = s.lib.SendFile(ctx, to, id, trialFile(kind))
+	}
 	if err != nil {
 		log.Print("send failed: ", scrub(err.Error()))
 		s.note("send_failed", id, "")
@@ -326,13 +382,13 @@ func (s *spike) send(ctx context.Context, to, id string, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.done[id] = true
-	if err := s.write(record{Event: "sent", ID: id, N: n, Sent: &at}); err != nil {
+	if err := s.write(record{Event: "sent", ID: id, N: n, Sent: &at, File: kind}); err != nil {
 		log.Print("record failed: ", scrub(err.Error()))
 	}
 }
 
 // run connects, sends unfinished messages again, then sends count new ones.
-func (s *spike) run(ctx context.Context, count int, twice bool, every time.Duration) error {
+func (s *spike) run(ctx context.Context, count int, twice, files bool, every time.Duration) error {
 	if err := s.lib.Connect(ctx); err != nil {
 		return err
 	}
@@ -345,7 +401,7 @@ func (s *spike) run(ctx context.Context, count int, twice bool, every time.Durat
 	}
 	sort.Slice(pending, func(i, j int) bool { return s.ours[pending[i]] < s.ours[pending[j]] })
 	s.mu.Unlock()
-	if count == 0 && !twice && len(pending) == 0 {
+	if count == 0 && !twice && !files && len(pending) == 0 {
 		return nil
 	}
 	var to string
@@ -365,25 +421,38 @@ func (s *spike) run(ctx context.Context, count int, twice bool, every time.Durat
 		}
 	}
 	for i := 0; i < len(pending) && ctx.Err() == nil; i++ {
-		s.send(ctx, to, pending[i], s.ours[pending[i]])
+		s.send(ctx, to, pending[i], s.ours[pending[i]], s.files[pending[i]])
 	}
 	for i := 0; i < count && ctx.Err() == nil; i++ {
 		s.last++
-		s.send(ctx, to, s.lib.NewID(), s.last)
-		select {
-		case <-ctx.Done():
-		case <-time.After(every):
+		s.send(ctx, to, s.lib.NewID(), s.last, "")
+		pause(ctx, every)
+	}
+	for i := 0; files && i < len(fileKinds) && ctx.Err() == nil; i++ {
+		s.last++
+		id, kind := s.lib.NewID(), fileKinds[i]
+		s.send(ctx, to, id, s.last, kind)
+		if kind == "pdf" && ctx.Err() == nil {
+			s.send(ctx, to, id, s.last, kind) // one file twice with one id
 		}
+		pause(ctx, every)
 	}
 	if twice && ctx.Err() == nil {
 		s.last++
 		id := s.lib.NewID()
-		s.send(ctx, to, id, s.last)
+		s.send(ctx, to, id, s.last, "")
 		if ctx.Err() == nil {
-			s.send(ctx, to, id, s.last)
+			s.send(ctx, to, id, s.last, "")
 		}
 	}
 	return nil
+}
+
+func pause(ctx context.Context, wait time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(wait):
+	}
 }
 
 // unlink connects, logs out, then forgets the chosen chat. When the logout
@@ -449,6 +518,36 @@ func (f *fake) deliver(m incoming) {
 	}
 }
 
+// SendFile answers with a file that quotes ours. It goes through the real conversion, with a
+// marker in every place that may hold a name, a key or text.
+func (f *fake) SendFile(_ context.Context, to, id string, file trial) (time.Time, error) {
+	f.sent = append(f.sent, id)
+	now := time.Now().UTC()
+	if f.spike.own {
+		f.spike.message(incoming{ID: id, Chat: to, Kind: "other", FromMe: true})
+	}
+	jid, err := types.ParseJID(to)
+	if err != nil {
+		return time.Time{}, err
+	}
+	quote := &waE2E.ContextInfo{StanzaID: new(id), Participant: new(marker), QuotedMessage: &waE2E.Message{Conversation: new(marker)}}
+	msg := &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{Mimetype: new(file.Type), FileName: new(marker + ".txt"),
+		Caption: new(marker), MediaKey: []byte(marker + "-key"), FileLength: new(uint64(len(file.Data))), ContextInfo: quote}}
+	if file.Type == "image/jpeg" {
+		msg = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Mimetype: new(file.Type), Caption: new(marker),
+			MediaKey: []byte(marker + "-key"), FileLength: new(uint64(len(file.Data))), ContextInfo: quote}}
+	}
+	event := &events.Message{Info: types.MessageInfo{ID: "re-" + id, Timestamp: now,
+		MessageSource: types.MessageSource{Chat: jid, IsFromMe: f.spike.own}}, RawMessage: msg}
+	reply := convert(event.UnwrapRaw())
+	reply.fetch = func(_ context.Context, out *os.File) error {
+		_, err := out.Write(file.Data)
+		return err
+	}
+	f.deliver(reply)
+	return now, nil
+}
+
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("whatsapp-spike", flag.ContinueOnError)
 	home, err := os.UserHomeDir()
@@ -465,6 +564,9 @@ func run(ctx context.Context, args []string) error {
 	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send or in-handler")
 	buffer := flags.Bool("event-buffer", false, "EXPERIMENT, test accounts and numbered messages only: the session file holds message text until the handler succeeds")
 	unlink := flags.Bool("unlink", false, "log out and delete the session")
+	files := flags.Bool("files", false, "send a picture, a PDF and each kind of text file; the PDF twice with one id")
+	maxDownload := flags.Int64("max-download", 16<<20, "the size limit of a download, in bytes")
+	after := flags.Duration("download-after", 0, "wait before the download of a received file")
 	lose := flags.Int("lose-answer", 0, "the receiver loses its answer for this many new messages")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -512,7 +614,8 @@ func run(ctx context.Context, args []string) error {
 		// Without -own, the owner's own number would run as a test number.
 		return errors.New("this state folder was used with the other -own setting")
 	}
-	s.killAt, s.receiver.lose = *kill, *lose
+	s.killAt = *kill
+	s.ctx, s.maxDownload, s.downloadAfter, s.receiver.lose = ctx, *maxDownload, *after, *lose
 	// This record marks the folder as dry or real. It is saved before the real
 	// library opens. Without it, nothing connects.
 	mark := fmt.Sprintf("%s own=%v kill=%s event_buffer=%v", kind, *own, *kill, *buffer)
@@ -524,6 +627,7 @@ func run(ctx context.Context, args []string) error {
 	} else if s.lib, err = openReal(ctx, s, *buffer); err != nil {
 		return err
 	}
+	defer s.finishDownloads() // after the library is closed, before the files are
 	if c, ok := s.lib.(io.Closer); ok {
 		defer c.Close()
 	}
@@ -531,7 +635,7 @@ func run(ctx context.Context, args []string) error {
 		return s.unlink(ctx)
 	}
 	log.Print("results: ", filepath.Join(s.dir, resultFile))
-	if err := s.run(ctx, *count, *twice, *every); err != nil {
+	if err := s.run(ctx, *count, *twice, *files, *every); err != nil {
 		return err
 	}
 	if !*dry {
