@@ -59,7 +59,7 @@ def judged(issue, *blockers, done=(), name=APP, status="read", at=JANUARY):
     links = [each if isinstance(each, Blocker) else Blocker(
         name, 1, each, "Fixture", "closed" if each in done else "open", "COMPLETED" if each in done else None)
         for each in (*blockers, *done)]
-    facts = {(each.repository, each.number): BlockerFacts(False, "none", None, frozenset(), None, False)
+    facts = {(each.repository, each.number): BlockerFacts(False, "none", None, frozenset(), None, False, closing=())
              for each in links}
     return evaluate((name, issue), BaseTarget(name, 1 if name == APP else 2, "main", "e" * 40),
                     IssueLinks((name, issue), status, status == "read", len(links), tuple(links), at), None, facts,

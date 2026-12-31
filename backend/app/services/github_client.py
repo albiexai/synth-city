@@ -34,6 +34,20 @@ _BLOCKED_BY_FIELDS = (
     "blockedBy(first: 50) { totalCount pageInfo { hasNextPage } "
     "nodes { number title state stateReason repository { databaseId nameWithOwner } } }"
 )
+# What closed an issue, and which pull requests name it (#3220). ``$c`` is the page of the events of one issue.
+MAX_CLOSING_ISSUES = 20
+_CLOSING_FRAGMENTS = (
+    "fragment merged on PullRequest "
+    "{ __typename number merged mergedAt body mergeCommit { oid } repository { databaseId } } "
+    "fragment closing on Issue { number "
+    "closedByPullRequestsReferences(first: 100, includeClosedPrs: true) { pageInfo { hasNextPage } "
+    "nodes { ...merged } } "
+    "timelineItems(first: 100, after: $c, itemTypes: [CROSS_REFERENCED_EVENT, CLOSED_EVENT, REOPENED_EVENT]) { "
+    "pageInfo { hasNextPage endCursor } nodes { __typename "
+    "... on CrossReferencedEvent { source { __typename ...merged } } "
+    "... on ClosedEvent { closer { __typename ...merged } } "
+    "... on ReopenedEvent { createdAt } } } }"
+)
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}")
 _REPOSITORY_BY_NUMBER_RE = re.compile(r"https://api\.github\.com(/repositories/([1-9][0-9]{0,17}))")
@@ -1346,6 +1360,25 @@ class GithubClient:
             raise GithubClientResponseError("GitHub issue links had no repository")
         answers = {number: repository.get(f"i{number}") for number in numbers}
         return {number: answer if isinstance(answer, dict) else None for number, answer in answers.items()}
+
+    async def read_closing(
+        self, owner: str, repo: str, numbers: Sequence[int], *, cursor: str | None = None, token: str | None = None,
+    ) -> dict:
+        """Read what closed or names at most 20 issues. The answer is raw. ``cursor``: a further page of one issue."""
+        if not 1 <= len(numbers) <= MAX_CLOSING_ISSUES or not all(map(is_positive_int, numbers)):
+            raise ValueError("Between 1 and 20 positive issue numbers are required")
+        # As in ``read_blocked_by``, only checked integers become part of the query text.
+        issues = " ".join(f"i{number}: issue(number: {number}) {{ ...closing }}" for number in numbers)
+        body = await self._graphql(
+            "query($o: String!, $n: String!, $c: String) { repository(owner: $o, name: $n) "
+            f"{{ databaseId nameWithOwner {issues} }} }} {_CLOSING_FRAGMENTS}",
+            {"o": owner, "n": repo, "c": cursor}, token=token,
+        )
+        data = body.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        if not isinstance(repository, dict):
+            raise GithubClientResponseError("GitHub closing evidence had no repository")
+        return repository
 
     async def get_commit_status_requirements(
         self, owner: str, repo: str, ref: str, pr_number: int, contexts: dict[str, str],

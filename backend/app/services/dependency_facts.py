@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import GithubWorkItem, TeamGithubScope
 from app.services.campaign_progress_service import IssueKey
+from app.services.closing_evidence import BATCH, read_closing
 from app.services.delivery_records import PullFacts, PullOutcome, pull_facts, read_pull_outcome, store_pull_outcome
 from app.services.dependency_rules import BaseTarget, BlockerFacts, HoldReason, Unproven, judge
 from app.services.factory_audit_service import AuditWriteError, commit_sha
@@ -93,6 +94,8 @@ class ProofRound:
     outcomes: Mapping[tuple[str, int], PullOutcome] = field(default_factory=dict)
     repository_ids: Mapping[str, int] = field(default_factory=dict)
     unproven: Mapping[IssueKey, Unproven] = field(default_factory=dict)
+    # The merge commits of an issue that this factory did not deliver. An issue is here only when it was read to its end.
+    closing: Mapping[IssueKey, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -150,6 +153,7 @@ async def _look_up(
         newest = facts.records[0] if facts.records and not facts.undecided else None
         merge_sha = newest.merge_commit_sha if newest else None
         unresolved = _unresolved(issue, facts, proofs)
+        closing = proofs.closing.get(issue)
         result[issue] = _Known(BlockerFacts(
             unfinished=any((name, issue[1]) in unfinished for name in each.names),
             delivery="none" if newest is None else "superseded" if newest.superseded else "merged",
@@ -157,9 +161,11 @@ async def _look_up(
             unresolved_pulls=unresolved,
             contained=_COMPARED.get(_pair(target, merge_sha)) if merge_sha and target.head_sha else None,
             repository_unresolved=await has_unresolved_record(db, each, issue[1]),
-            link_unverified=newest is None and unresolved <= facts.unlinked,
+            link_unverified=newest is None and bool(unresolved) and unresolved <= facts.unlinked,
             repository_id=next(iter(numbers[issue]), None),
-            unproven=proofs.unproven.get(issue)), facts)
+            unproven=proofs.unproven.get(issue),
+            closing=None if closing is None else tuple(
+                (sha, _COMPARED.get(_pair(target, sha)) if target.head_sha else None) for sha in closing)), facts)
     return result
 
 
@@ -228,6 +234,48 @@ def _pulls_to_read(issue: IssueKey, known: _Known, reasons: set[HoldReason | Non
     return sorted(pull for pull in unread if (issue[0], pull) not in proofs.outcomes)
 
 
+def _asks_closing(blockers: Collection[Blocker], known: _Known, target: BaseTarget) -> bool:
+    """Whether only the pull requests of others are missing: they are read, or they are compared."""
+    return known.pulls is not None and any(
+        judge(blocker, known.facts, target)[:2] == ("4", "merge_unproven") for blocker in blockers)
+
+
+async def _is_contained(
+    github: _CountedClient, token: str | None, target: BaseTarget, merge_sha: str,
+) -> bool | None:
+    """Whether the merge is in the head of the target. ``None``: that could not be read."""
+    try:
+        if target.head_sha is None:
+            raise GithubClientResponseError("The head of the branch is not known")
+        key = _pair(target, merge_sha)
+        if key not in _COMPARED:
+            _COMPARED[key] = await github.is_commit_ancestor(
+                *target.repository.split("/"), merge_sha, target.head_sha, token=token)
+        contained = _COMPARED[key]
+    except _UNREADABLE:
+        return None
+    while len(_COMPARED) > _MOST_COMPARED:
+        del _COMPARED[next(iter(_COMPARED))]
+    return contained
+
+
+async def _read_batch(
+    github: _CountedClient, token: str | None, issues: list[IssueKey], target: BaseTarget, proofs: ProofRound,
+) -> None:
+    """Read the pull requests of at most ``BATCH`` issues of the repository of the target."""
+    results: dict[int, tuple[str, ...] | None] = {}
+    numbers = list(dict.fromkeys(number for _, number in issues))  # two names can give one issue twice
+    try:
+        await read_closing(github, target.repository, target.repository_id, numbers, results, token=token)
+    finally:  # also when the room ends: what was read counts
+        for issue in issues:
+            if issue[1] in results:
+                if results[issue[1]] is None:
+                    proofs.unproven[issue] = "unreadable"
+                else:
+                    proofs.closing[issue] = results[issue[1]]
+
+
 async def _store(db: AsyncSession, issue: IssueKey, pull: int, outcome: PullOutcome) -> None:
     """Store a final outcome in a session of its own, so that a failure does not expire the caller's objects.
 
@@ -243,7 +291,7 @@ async def _store(db: AsyncSession, issue: IssueKey, pull: int, outcome: PullOutc
 
 async def _prove_one(  # noqa: PLR0913
     db: AsyncSession, github: _CountedClient, token: str | None, issue: IssueKey, blockers: list[Blocker],
-    known: _Known, target: BaseTarget, proofs: ProofRound, *, store: bool,
+    known: _Known, target: BaseTarget, proofs: ProofRound, batch: Callable[[IssueKey], list[IssueKey]], *, store: bool,
 ) -> None:
     """Ask what is missing for one issue: its pull requests, its repository, and then the comparison."""
     while reasons := _reasons(blockers, known, target):
@@ -267,18 +315,21 @@ async def _prove_one(  # noqa: PLR0913
             proofs.repository_ids[issue[0]] = number
         known = (await _look_up(db, blockers, target, proofs))[issue]
         await db.commit()
+    if _asks_closing(blockers, known, target):
+        if issue not in proofs.closing and issue not in proofs.unproven:
+            await _read_batch(github, token, batch(issue), target, proofs)
+        for merge_sha in proofs.closing.get(issue, ()):
+            contained = await _is_contained(github, token, target, merge_sha)
+            if contained is None:
+                proofs.unproven[issue] = "unreadable"
+            if contained:
+                break
+        return
     merge_sha = known.facts.merge_commit_sha
     if "merge_unproven" not in reasons or known.facts.delivery == "none" or merge_sha is None:
         return
-    try:
-        if target.head_sha is None:
-            raise GithubClientResponseError("The head of the branch is not known")
-        _COMPARED[_pair(target, merge_sha)] = await github.is_commit_ancestor(
-            *target.repository.split("/"), merge_sha, target.head_sha, token=token)
-    except _UNREADABLE:
+    if await _is_contained(github, token, target, merge_sha) is None:
         proofs.unproven[issue] = "unreadable"
-    while len(_COMPARED) > _MOST_COMPARED:
-        del _COMPARED[next(iter(_COMPARED))]
 
 
 async def prove(  # noqa: PLR0913
@@ -292,7 +343,7 @@ async def prove(  # noqa: PLR0913
     ``store=False`` writes nothing to the database. ``turns``: whose turn is next, for a caller that is not the poll.
     """
     turns = _NEXT if turns is None else turns
-    proofs = ProofRound({}, {}, {})
+    proofs = ProofRound({}, {}, {}, {})
     github, scope_id = _CountedClient(client, room), scope.id
     links: dict[IssueKey, list[Blocker]] = defaultdict(list)
     for blocker in blockers:
@@ -310,10 +361,18 @@ async def prove(  # noqa: PLR0913
         return proofs
     start = bisect_left(turn, turns[scope_id]) if scope_id in turns else 0
     turn = turn[start:] + turn[:start]
+
+    def batch(first: IssueKey) -> list[IssueKey]:
+        """The issue that has its turn, and those after it that need the same reading."""
+        after = turn[turn.index(first) + 1:]
+        # ``found`` is from before the round: it does not know yet that ``first`` needs the reading now.
+        return [first, *(each for each in after if each not in proofs.closing and each not in proofs.unproven
+                         and _asks_closing(links[each], found[each], target))][:BATCH]
+
     for issue, following in zip(turn, turn[1:] + turn[:1], strict=True):
         left = room.left
         try:
-            await _prove_one(db, github, token, issue, links[issue], found[issue], target, proofs, store=store)
+            await _prove_one(db, github, token, issue, links[issue], found[issue], target, proofs, batch, store=store)
         except RoundOver:
             pass
         too_large = room.ended == "limit" and not room.asked and room.left < left

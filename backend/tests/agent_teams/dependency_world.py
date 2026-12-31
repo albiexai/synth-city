@@ -107,6 +107,11 @@ class FakeGithub:
                 "issue_dependencies_summary": {"total_blocked_by": len(issue.blockers)}}
 
     def _graphql(self, query, variables):
+        if "fragment closing" in query:  # nobody but the factory delivers here
+            none = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}
+            return {"databaseId": 1, "nameWithOwner": REPOSITORY} | {
+                f"i{number}": {"number": number, "closedByPullRequestsReferences": none, "timelineItems": none}
+                for number in map(int, re.findall(r"i(\d+): issue\(", query))}
         if "REOPENED_EVENT" in query:
             number = variables["number"]
             events = [{"createdAt": at}] if (at := self.issues[number].reopened_at) else []

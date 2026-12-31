@@ -16,7 +16,8 @@ NOW = datetime(2026, 12, 24, 4, 30, 0, 123456)
 ISSUE = ("o/r", 1)
 MERGE, HEAD = "a" * 40, "b" * 40
 TARGET = BaseTarget("o/r", 7, "release/v4.7", HEAD)
-NO_RECORDS = BlockerFacts(False, "none", None, frozenset(), None, False)
+# No record of the factory, and GitHub says that no pull request closed the issue.
+NO_RECORDS = BlockerFacts(False, "none", None, frozenset(), None, False, closing=())
 
 OPEN, REOPENED, COMPLETED = ("open", None), ("open", "REOPENED"), ("closed", "COMPLETED")
 NOT_PLANNED, DUPLICATE = ("closed", "NOT_PLANNED"), ("closed", "DUPLICATE")
@@ -67,6 +68,10 @@ def decide(state, *records, target=TARGET, **where):
     pytest.param(OPEN, [UNREAD_PULL], ("3", "merge_unproven"), id="unresolved-pull"),
     pytest.param(COMPLETED, [UNRESOLVED], ("3", "repository_unresolved"), id="unresolved-name"),
     pytest.param(COMPLETED, [], ("4", None), id="completed"),
+    pytest.param(COMPLETED, [{"closing": None}], ("4", "merge_unproven"), id="closing-not-read"),
+    pytest.param(COMPLETED, [{"closing": ((MERGE, None),)}], ("4", "merge_unproven"), id="closing-not-compared"),
+    pytest.param(COMPLETED, [{"closing": ((MERGE, False),)}], ("4", "merge_not_in_base"), id="closing-elsewhere"),
+    pytest.param(COMPLETED, [{"closing": ((HEAD, False), (MERGE, True))}], ("4", None), id="one-closing-in-base"),
     pytest.param(OPEN, [], ("5", "blocked"), id="open"),
     pytest.param(REOPENED, [], ("5", "blocked"), id="reopened-without-a-delivery"),
     pytest.param(("closed", None), [], ("5", "blocked"), id="closed-without-a-reason"),

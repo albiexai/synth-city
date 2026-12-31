@@ -35,7 +35,9 @@ def blocker(state=COMPLETED, repository="acme/app", repository_id=APP):
 async def judge(store, *blockers, **read):  # noqa: F811
     """Judge the blockers as links of acme/app#1. ``read``: what this round read, for example ``pull_7=CLOSED``."""
     names = {"pull": blockers[0].repository, "elsewhere": "acme/elsewhere"}
-    proofs = ProofRound({(names[name[:-2]], int(name[-1])): outcome for name, outcome in read.items()})
+    proofs = ProofRound({(names[name[:-2]], int(name[-1])): outcome for name, outcome in read.items()},
+                        # GitHub says that no other pull request closed an issue.
+                        closing={(each.repository, each.number): () for each in blockers})
     async with store() as db:
         facts = await load_facts(db, blockers, TARGET, proofs)
         assert not db.new and not db.dirty
