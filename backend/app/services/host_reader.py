@@ -1,0 +1,121 @@
+"""The controller's side of the process that reads the disks (#3441). It uses none of the shared threads.
+
+The values are in memory only. They are unknown (None) while no process gives them.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+from collections.abc import Sequence
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from time import monotonic
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.database import AsyncSessionLocal
+from app.models.database import GithubWorkspace
+from app.services import host_reader_process
+from app.services.host_disks import Disk, FolderDisk
+from app.services.host_reader_process import DiskReading, Space
+
+logger = logging.getLogger(__name__)
+
+FIRST_SECONDS = 5.0  # a start that stops at once must not leave a cancelled query
+INTERVAL_SECONDS = 60.0
+ANSWER_SECONDS = 45.0  # more than all time limits of one round together
+STALE_SECONDS = 150.0
+RETRY_SECONDS = 10.0
+END_SECONDS = 2.0
+_COMMAND = (sys.executable, "-I", str(Path(host_reader_process.__file__).resolve()))
+
+
+def _decode(line: bytes) -> tuple[DiskReading, ...]:
+    def folder(role, path, *rest) -> FolderDisk:
+        return FolderDisk(role, Path(path) if path else None, *rest)
+
+    return tuple(
+        DiskReading(Disk(device, filesystem, tuple(folder(*entry) for entry in folders), main), space and Space(*space))
+        for (device, filesystem, folders, main), space in json.loads(line))
+
+
+class HostReader:
+    def __init__(self, sessions, command: Sequence[str] = _COMMAND) -> None:
+        self._sessions, self._command = sessions, command
+        self._process: asyncio.subprocess.Process | None = None
+        self._latest: tuple[DiskReading, ...] | None = None
+        self._read_at = 0.0
+        self._workspaces: list[str] = []
+
+    def readings(self) -> tuple[DiskReading, ...] | None:
+        """One entry for each disk and for each unknown folder, or None when nothing is known."""
+        return self._latest if monotonic() - self._read_at < STALE_SECONDS else None
+
+    async def _read(self) -> None:
+        try:
+            async with self._sessions() as db:
+                self._workspaces = list(await db.scalars(select(GithubWorkspace.path).distinct()))
+        except SQLAlchemyError as error:  # a full disk can stop the database: read the last known folders
+            logger.warning("Host reader: workspaces unavailable: %s", type(error).__name__)
+        asked_at = monotonic()
+        async with asyncio.timeout(ANSWER_SECONDS):
+            self._process.stdin.write(json.dumps(self._workspaces).encode() + b"\n")
+            await self._process.stdin.drain()
+            line = await self._process.stdout.readline()
+        # Some folders are always watched, so no rows means that the new process could not find them yet.
+        self._latest, self._read_at = _decode(line) or None, asked_at
+        if self._latest is None:
+            logger.warning("Host reader process: no watched folder found. The disks are unknown.")
+
+    async def _run(self) -> None:
+        await asyncio.sleep(FIRST_SECONDS)
+        while True:
+            began = monotonic()
+            try:
+                if self._process is None:
+                    self._process = await asyncio.create_subprocess_exec(
+                        *self._command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=2**20)
+                await self._read()
+                try:
+                    # The rest of the interval. A round that took longer leaves out the starts that it missed.
+                    await asyncio.wait_for(
+                        self._process.wait(), INTERVAL_SECONDS - (monotonic() - began) % INTERVAL_SECONDS)
+                except TimeoutError:
+                    continue
+                problem = "ended"
+            except Exception as error:  # noqa: BLE001  (the next process must still start)
+                problem = type(error).__name__
+            self._latest = None
+            logger.warning("Host reader process: %s. The disks are unknown until a new one answers.", problem)
+            if self._process is not None:
+                # Without a time limit: a second process beside one that cannot end would be the start of a pile.
+                with suppress(ProcessLookupError):
+                    self._process.kill()
+                await self._process.wait()
+                self._process = None
+            await asyncio.sleep(RETRY_SECONDS)
+
+    @asynccontextmanager
+    async def running(self):
+        task = asyncio.create_task(self._run(), name="host-reader")
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            self._latest = None
+            if self._process is not None:
+                self._process.stdin.close()  # this ends it
+                try:
+                    await asyncio.wait_for(self._process.wait(), END_SECONDS)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        self._process.kill()  # not awaited: the kernel ends it when the disk answers
+
+
+host_reader = HostReader(AsyncSessionLocal)
