@@ -112,7 +112,7 @@ The mark does not prove that the account is a test account. The person who runs 
 This applies to every `-own` run, with and without a buffer.
 
 - Only a message that WhatsApp marks as sent by the own account to itself is accepted.
-- Every other message is only counted. Nothing else is recorded about it.
+- Every other message is only counted. Nothing else is recorded about it. This includes each message in a group or a broadcast list, also one that names you as destination.
 - The file `counts` has the deliveries by buffer mode and protocol version: `accepted`, `not_accepted`, and `no_destination`, which is the part without a destination.
 - A message of protocol 3 is not accepted, also with our own store: the program cannot prove its destination to the filter. The trial must show if protocol 3 occurs for notes to yourself at all (`v3`).
 - Contact names and chat settings are not stored. Message keys are stored for the own chat only.

@@ -6,12 +6,14 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -20,7 +22,7 @@ import (
 // holds the account in each id form.
 func ownMessage(m incoming, own []string) bool {
 	in := func(id string) bool { return id != "" && slices.Contains(own, id) }
-	return m.FromMe && in(m.Sender) && in(m.SentTo) && m.Kind != "history" && m.Kind != "protocol"
+	return !m.Group && m.FromMe && in(m.Sender) && in(m.SentTo) && m.Kind != "history" && m.Kind != "protocol"
 }
 
 // bare is an id without the device.
@@ -66,7 +68,7 @@ func (s *spike) stores(device *store.Device) {
 		}}
 		if s.ownStore {
 			device.Sessions = senderNote{device.Sessions}
-			device.EventBuffer = ownBuffer{device.EventBuffer, device}
+			device.EventBuffer = ownBuffer{device.EventBuffer, device, &s.direct}
 		}
 	}
 	if device.Initialized {
@@ -108,6 +110,22 @@ func (o ownSecrets) PutMessageSecrets(ctx context.Context, all []store.MessageSe
 	return o.MsgSecretStore.PutMessageSecrets(ctx, kept)
 }
 
+// sourceLog writes nothing. Before each decryption the library names the source in a debug
+// line, and only there can the own store learn that a message came in a group.
+type sourceLog struct{ direct *atomic.Bool }
+
+func (l sourceLog) Debugf(format string, args ...any) {
+	if format == "Decrypting message from %s" && len(args) == 1 {
+		source, _ := args[0].(string) // "chat", or "sender in chat"
+		chat := source[strings.LastIndex(source, " ")+1:]
+		l.direct.Store(strings.HasSuffix(chat, "@"+types.DefaultUserServer) || strings.HasSuffix(chat, "@"+types.HiddenUserServer))
+	}
+}
+func (sourceLog) Infof(string, ...any)      {}
+func (sourceLog) Warnf(string, ...any)      {}
+func (sourceLog) Errorf(string, ...any)     {}
+func (l sourceLog) Sub(string) waLog.Logger { return waLog.Noop }
+
 type sendersKey struct{}
 
 // senderNote notes whose session a decryption loads. The library hands its buffer no sender,
@@ -125,6 +143,7 @@ func (n senderNote) GetSession(ctx context.Context, address string) ([]byte, err
 type ownBuffer struct {
 	store.EventBuffer
 	device *store.Device
+	direct *atomic.Bool // the message is in a one-to-one chat
 }
 
 func (b ownBuffer) DoDecryptionTxn(ctx context.Context, fn func(context.Context) error) error {
@@ -151,7 +170,7 @@ func (b ownBuffer) fromOwn(ctx context.Context) bool {
 
 func (b ownBuffer) PutBufferedEvent(ctx context.Context, hash [32]byte, plaintext []byte, at time.Time) error {
 	m, own := buffered(plaintext), ownIDs(b.device)
-	if !b.fromOwn(ctx) || len(own) == 0 {
+	if !b.direct.Load() || !b.fromOwn(ctx) || len(own) == 0 {
 		return nil
 	}
 	m.FromMe, m.Sender = true, own[0]

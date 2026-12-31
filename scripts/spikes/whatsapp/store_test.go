@@ -198,6 +198,8 @@ func TestOwnStoreAndFilterAgree(t *testing.T) {
 	setting := &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum()}}
 	inGroup := encrypted(t, p, "group", them, deviceSent(ownPhone, text("x")))
 	inGroup.Attrs["from"], inGroup.Attrs["participant"] = group, them
+	ownInGroup := encrypted(t, p, "own-group", ownPhone, deviceSent(ownPhone, text("x")))
+	ownInGroup.Attrs["from"], ownInGroup.Attrs["participant"] = group, ownPhone
 	rejected, transports := 0, []bool{}
 	p.client.AddEventHandler(func(evt any) {
 		if fb, ok := evt.(*events.FBMessage); ok {
@@ -217,6 +219,7 @@ func TestOwnStoreAndFilterAgree(t *testing.T) {
 		"another person":       {encrypted(t, p, "them", them, deviceSent(ownPhone, text("x"))), false},
 		"a linked person":      {encrypted(t, p, "them-lid", themByLID, deviceSent(ownByLID, text("x"))), false},
 		"a group":              {inGroup, false},
+		"own, but in a group":  {ownInGroup, false}, // a form that no phone sends
 		"not device-sent":      {encrypted(t, p, "plain", ownPhone, text("x")), false},
 		"protocol message":     {encrypted(t, p, "setting", ownPhone, deviceSent(ownPhone, setting)), false},
 		"protocol 3":           {encrypted3(t, p, "three", ownPhone, ownPhone.String()), false}, // no destination reaches the filter

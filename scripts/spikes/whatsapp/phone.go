@@ -76,7 +76,7 @@ func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) 
 		return nil, err
 	}
 	s.stores(device)
-	client := whatsmeow.NewClient(device, nil)
+	client := whatsmeow.NewClient(device, sourceLog{&s.direct})
 	client.SynchronousAck = true            // the receipt waits for the handler
 	client.ManualHistorySyncDownload = true // no history download
 	client.EnableDecryptedEventBuffer = eventBuffer || s.ownStore

@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -110,7 +111,8 @@ type library interface {
 type spike struct {
 	dir      string
 	own      bool
-	ownStore bool // the buffer with our own store
+	ownStore bool        // the buffer with our own store
+	direct   atomic.Bool // the message in decryption is in a one-to-one chat, see sourceLog
 	killAt   string
 	die      func()
 	lib      library
