@@ -151,9 +151,9 @@ describe('Host problem on Overview', () => {
     expect(requests.some(({ path }) => path === 'health/host')).toBe(false)
   })
 
-  it('does not claim work waits for a member warning', async () => {
+  it.each(['warning', 'critical'] as const)('does not claim work waits for a member %s without an effective hold', async (level) => {
     hostRole.role = 'member'
-    const { requests } = serveHost({ health: 'degraded', host_problem: { level: 'warning', holding: false } })
+    const { requests } = serveHost({ health: 'degraded', host_problem: { level, holding: false } })
     await open()
     expect(card()).toHaveTextContent(/computer.*problem/i)
     expect(card()).not.toHaveTextContent(/new work is on hold|work waits/i)
