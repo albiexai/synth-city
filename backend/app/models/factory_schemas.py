@@ -367,6 +367,8 @@ class CampaignCounts(FactoryModel):
     held_or_queued: int = Field(ge=0)
     not_started: int = Field(ge=0)
     total: int = Field(ge=0)
+    # Open and closed issues that another factory has (#2901). Beside the total.
+    with_another_factory: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
 
 
 class CampaignBacklogRepository(FactoryModel):

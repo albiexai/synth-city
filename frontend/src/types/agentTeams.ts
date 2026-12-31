@@ -173,6 +173,8 @@ export interface CampaignCounts {
   held_or_queued: number
   not_started: number
   total: number
+  /** Issues that another factory has, beside the total (#2901). Absent: none. */
+  with_another_factory?: number
 }
 export type CampaignNote = 'reading' | 'no_scope' | 'partial' | 'not_found' | 'too_large' | 'failed'
 export interface CampaignBacklogRepository {

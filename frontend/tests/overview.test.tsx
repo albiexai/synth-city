@@ -842,6 +842,8 @@ async function openTeam(campaign: TeamCampaignSummary) {
 describe('the campaign count', () => { // invariant
   it.each<[string, Exact, () => string]>([
     ['all read', {}, () => '12 of 40 done'],
+    ['another factory on the milestone', { counts: { ...five, with_another_factory: 24 } },
+      () => '12 of 40 done · 24 with another factory, not counted'],
     ['old, read today', { backlog_stale: true }, () => `12 of 40 done, as of ${clock(12, false)}`],
     ['old, read on another day', { backlog_stale: true, backlog_observed_at: at(10) },
       () => `12 of 40 done, as of ${clock(10, true)}`],

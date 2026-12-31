@@ -15,7 +15,8 @@ from app.services.dependency_rules import Evaluation, HoldReason
 from app.services.issue_links_service import Blocker, IssueLinks
 
 # The order matters: the shown state is the last one of this list that applies.
-ChainState = Literal["delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention"]
+ChainState = Literal[
+    "with_another_factory", "delivered", "under_way", "ready", "blocked", "label_missing", "needs_attention"]
 ProblemReason = Literal["cycle", "links_unread", "blocker_unknown", "blocker_cancelled"]
 OTHER_LANE = "Other"
 

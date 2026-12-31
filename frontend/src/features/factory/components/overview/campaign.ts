@@ -70,6 +70,8 @@ export function campaignCount(c: TeamCampaignSummary | WorkCampaign): string | n
   // A finished campaign can miss a repository that left the team since: there is no name to give.
   else if (note === "partial") text += ", not all repositories are counted";
   if (gone) text += ` · ${gone}`;
+  const theirs = c.counts.with_another_factory ?? 0;
+  if (theirs > 0) text += ` · ${theirs} with another factory, not counted`;
   if (uncertain > 0) text += ` · ${uncertain} closed ${uncertain === 1 ? "issue" : "issues"} could not be matched`;
   return text;
 }

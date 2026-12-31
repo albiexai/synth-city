@@ -19,7 +19,7 @@ import (
 
 // CampaignProgress is one team's visible campaign. ToDo is the queued and the not
 // started issues. BacklogKnown is false when the backlog or the total is unknown.
-// InScope and Closed are zero when the answer has no such count. When Err is set,
+// InScope, Closed and Elsewhere are zero when the answer has no such count. When Err is set,
 // the team's progress is unavailable.
 type CampaignProgress struct {
 	Team                            Team
@@ -28,6 +28,7 @@ type CampaignProgress struct {
 	Selector                        string // "milestone:v2"; empty without a campaign record
 	Done, UnderWay, ToDo, Attention int
 	Queued, InScope, Closed         int // Closed counts the issues closed without delivery
+	Elsewhere                       int // issues that another factory has, beside InScope
 	BacklogKnown, BacklogStale      bool
 	StartedAt, AsOf                 time.Time // UTC; from the same live campaign list snapshot
 	ID                              int64     // zero when the answer names no open campaign
@@ -196,10 +197,13 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		Description    string
 		ParentIssueURL string `json:"parent_issue_url"`
 		Campaign       *struct {
-			ID            int64   `json:"campaign_id"`
-			Status        *string `json:"campaign_status"`
-			Selector      string
-			Closed        *int           `json:"closed_without_delivery_count"`
+			ID       int64   `json:"campaign_id"`
+			Status   *string `json:"campaign_status"`
+			Selector string
+			Closed   *int `json:"closed_without_delivery_count"`
+			Counts   *struct {
+				Elsewhere *int `json:"with_another_factory"`
+			} `json:"counts"`
 			Done          *int           `json:"done_count"`
 			UnderWay      *int           `json:"under_way_count"`
 			Attention     *int           `json:"attention_count"`
@@ -323,6 +327,10 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 			perHour, atLeast = h.Counts, h.Incomplete
 		}
 	}
+	var elsewhere *int
+	if c.Counts != nil {
+		elsewhere = c.Counts.Elsewhere
+	}
 	name := strings.TrimSpace(Plain(summary.Description))
 	if name == "" {
 		name = team.Name
@@ -332,7 +340,7 @@ func decodeCampaign(raw json.RawMessage, team Team) CampaignProgress {
 		ParentIssue: campaignParentRef(summary.ParentIssueURL),
 		Selector:    strings.TrimSpace(Plain(c.Selector)),
 		Done:        *c.Done, UnderWay: *c.UnderWay, Attention: *c.Attention, ToDo: todo,
-		Queued: *c.Queued, InScope: optional(inScope), Closed: optional(c.Closed),
+		Queued: *c.Queued, InScope: optional(inScope), Closed: optional(c.Closed), Elsewhere: optional(elsewhere),
 		BacklogKnown: c.BacklogState == "available" && !uncertain, BacklogStale: c.BacklogStale,
 		ID: max(0, c.ID), Next: c.DispatchOrder, Delivered: delivered, NotStarted: areas,
 

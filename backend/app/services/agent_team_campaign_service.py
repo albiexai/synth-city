@@ -24,6 +24,7 @@ from app.services.campaign_reading_service import load_readings, targets_of
 from app.services import factory_audit_service as audit
 from app.services.github_dispatch_priority import dispatch_order_key, effective_priority
 from app.services.github_work_item_disposition_service import load_display_states, pending_dispatch_allowed
+from app.services.other_factory_label_service import issues_elsewhere
 from app.services.work_item_states import disposition_kind, is_done
 
 _STALE_AFTER_INTERVALS = 3
@@ -252,9 +253,11 @@ class AgentTeamCampaignService:
             recorded, done_work, unplaced_delivery = await progress.delivery_evidence(
                 db, team_key, issues, repositories, known=known)
             known_done = set(done_work)
+        elsewhere = await issues_elsewhere(
+            db, preset_id, {key: issue.labels for key, issue in issues.items()})
         grouped = campaign_partition.partition(
             issues, [(key, row) for key, held in work.items() for row in held],
-            recorded.keys() | known_done, unplaced_delivery=unplaced_delivery)
+            recorded.keys() | known_done, unplaced_delivery=unplaced_delivery, elsewhere=elsewhere)
         members = Counter(grouped.groups.values())
         done: list[tuple[datetime | None, int, str]] = []
         delivered: list[tuple[datetime | None, progress.IssueKey, int | None, str]] = []
@@ -310,6 +313,7 @@ class AgentTeamCampaignService:
         if read_repositories:
             known = Counter(group for key, group in grouped.groups.items() if key[0] in read_repositories)
             counts = CampaignCounts(total=known.total(),
+                                    with_another_factory=sum(key[0] in read_repositories for key in grouped.elsewhere),
                                     **{group: known[group] for group in get_args(campaign_partition.Group)})
 
         def stale(at):

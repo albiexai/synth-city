@@ -367,6 +367,15 @@ describe("the five headline tiles", () => {
     expect(merged.getByText(/65%/)).toBeInTheDocument()
     expect(merged.getByText(/3 deferred/)).toBeInTheDocument()
     expect(merged.getByText(/1 closed without delivery/)).toBeInTheDocument()
+    expect(merged.queryByText(/another factory/)).not.toBeInTheDocument()
+  })
+
+  it("shows the issues of another factory beside the scope", async () => { // invariant
+    open(page({ snapshot: snapshot({ metrics: [metric("issues_in_scope", 39), metric("merged", 12),
+      metric("with_another_factory", 24)] }) }))
+    mount()
+    await screen.findByRole("group", { name: "Headline" })
+    expect(tile("Merged against scope")).toHaveTextContent("24 with another factory, not counted")
   })
 
   it("shows an unknown merged count with its reason and never a zero", async () => { // invariant
@@ -1256,6 +1265,25 @@ describe("finishing the campaign", () => {
     await waitFor(() => expect(sent).not.toBeNull())
     expect(sent).toEqual({ key: "synthetic-finish-key", body: { confirm: "FINISH", expected_open_issues: [["o/a1", 7], ["o/b2", 3]] } })
     expect(await screen.findByRole("status", { name: "Finish" })).toHaveTextContent("Finishing")
+  })
+
+  it("says how many open issues belong to another factory and stay open", async () => { // invariant
+    setOperatorToken("synthetic-finish-key")
+    let sent: unknown = null
+    finishing((method, options) => {
+      if (method === "GET") return preview([OPEN_ISSUES[0], { ...OPEN_ISSUES[1], other_factory: true }])
+      sent = JSON.parse(String(options?.body))
+      return jsonResponse({ campaign_id: 41, status: "finishing", open_issues: OPEN_ISSUES, staged_snapshot_id: 5 })
+    })
+    mount()
+    fireEvent.click(await screen.findByRole("button", { name: "Finish campaign…" }))
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Finish the campaign?" }))
+    expect(dialog.getByText("1 open issue belongs to another factory and stays open.")).toBeInTheDocument()
+    expect(dialog.getByText("1 issue is still open. They are frozen as open, not as deferred.")).toBeInTheDocument()
+    const listed = dialog.getByRole("list", { name: "Open issues" })
+    expect(within(listed).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["o/a1#7 Open thing"])
+    fireEvent.click(dialog.getByRole("button", { name: "Finish campaign" }))
+    await waitFor(() => expect(sent).toEqual({ confirm: "FINISH", expected_open_issues: [["o/a1", 7], ["o/b2", 3]] }))
   })
 
   it("confirms a finish with nothing open without listing issues", async () => { // invariant

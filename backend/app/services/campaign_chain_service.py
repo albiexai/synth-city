@@ -5,7 +5,7 @@ only ``chain_response`` shows them, through ``dependency_projection``. The calle
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Literal, get_args
@@ -79,7 +79,7 @@ def _pull(facts: PullFacts, item) -> Pull | None:
 
 
 def _with_states(
-    issues: dict, groups: Mapping, scope: TeamGithubScope, items: Mapping,
+    issues: dict, groups: Mapping, scope: TeamGithubScope, items: Mapping, elsewhere: Collection = (),
 ) -> list[ChainIssue]:
     """``ready`` needs proof: the label, no start, a decision without a hold, and all links read."""
     judged = {key: _judged(issue, issues) for key, issue in issues.items()}
@@ -90,6 +90,9 @@ def _with_states(
         if issue.done:
             states = {"delivered"} | ({"needs_attention"} if key in reopened else set())
             result.append(replace(issue, states=frozenset(states)))
+            continue
+        if key in elsewhere:  # this factory does not start it, so it is not ready here and misses no label
+            result.append(replace(issue, states=frozenset({"with_another_factory"})))
             continue
         item = items.get(key[1])
         held = any(reason for _, reason in judged[key].values()) or bool(
@@ -144,7 +147,9 @@ async def read_chain(db: AsyncSession, campaign_id: int, scope_id: int | None) -
     delivered = {key for key, group in view.groups.items() if group == "done"}
     closed = {key for key, issue in view.issues.items()
               if issue.state == "closed" and issue.state_reason == "completed"} - delivered
-    keys = sorted(view.groups.keys() | closed)
+    # An open issue of another factory stays in the chain (#2901), so that a blocker is not hidden.
+    theirs = {key for key in view.elsewhere if view.issues[key].state != "closed"}
+    keys = sorted(view.groups.keys() | closed | theirs)
     repository = f"{scope.repo_owner}/{scope.repo_name}".lower()
     numbers = [number for _, number in keys]
     links = {number: stored.links for number, stored in (await load_links(db, repository, numbers)).items()}
@@ -156,11 +161,11 @@ async def read_chain(db: AsyncSession, campaign_id: int, scope_id: int | None) -
         hold = item and item.dispatch_status == "pending" and item.dependency_hold
         found[key] = ChainIssue(
             key, view.issues[key].title, view.issues[key].labels, frozenset(), key in delivered or key in closed,
-            "closed_without_delivery" if key in closed else None,
+            "closed_without_delivery" if key in closed - view.elsewhere else None,
             item.display_name.split()[0] if item and (item.display_name or "").split() else None,
             item and item.id, links.get(number) or IssueLinks(key, "unread", False, None, (), None),
             from_json(hold) if hold else dependencies.decisions.get((scope.id, number)))
-    issues = _with_states(found, view.groups, scope, items)
+    issues = _with_states(found, view.groups, scope, items, view.elsewhere)
 
     slot_labels = await db.scalars(select(AgentTeamSlot.area_labels).where(
         AgentTeamSlot.preset_id == campaign.preset_id).order_by(AgentTeamSlot.position, AgentTeamSlot.id))

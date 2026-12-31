@@ -23,6 +23,7 @@ from app.services import factory_audit_service as audit
 from app.services.agent_activity_service import observe_team
 from app.services.agent_mail_service import agent_mail_service
 from app.services.operations_health_service import operations_health_service
+from app.services.other_factory_label_service import issues_elsewhere
 
 STAGED = "finishing"
 DEFAULT_DURATION_SECONDS = 7200
@@ -99,7 +100,12 @@ async def preview(db: AsyncSession, campaign_id: int, client) -> dict:
     if campaign.status != "active":
         return await _recorded_state(db, campaign_id, campaign.status)
     membership, open_issues = await _observe(db, campaign, client)
-    state = _state(campaign_id, "active", [asdict(issue) for issue in open_issues])
+    theirs = await issues_elsewhere(
+        db, campaign.preset_id, {key: details.labels for key, details in membership.issue_details.items()})
+    # #2901: the confirmation says how many stay open with another factory. It still names every open issue.
+    state = _state(campaign_id, "active", [
+        asdict(issue) | ({"other_factory": True} if (issue.repo.lower(), issue.issue_number) in theirs else {})
+        for issue in open_issues])
     design = await design_reviews.finish_design_state(db, campaign, membership)
     blockers = await design_reviews.finish_design_blockers(design, membership, client)
     if blockers:

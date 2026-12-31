@@ -76,11 +76,12 @@ async def change(store, model, row_id, **values):
         await db.commit()
 
 
-async def read(store, at=START + timedelta(days=1), **repos):
+async def read(store, at=START + timedelta(days=1), labels=None, **repos):
     """One round of the reading job. A repository that is not named stays unread; a negative number is closed."""
     async def issues(owner, repo, number):
         return [{"number": abs(n), "title": f"Issue {abs(n)}", "state": "closed" if n < 0 else "open",
-                 "state_reason": "completed" if n < 0 else None, "labels": []} for n in repos[repo]]
+                 "state_reason": "completed" if n < 0 else None,
+                 "labels": [{"name": name} for name in (labels or {}).get(abs(n), ())]} for n in repos[repo]]
 
     client = SimpleNamespace(list_milestones=AsyncMock(return_value=[{"number": 7, "title": "current"}]),
                              list_milestone_issues=issues)
@@ -130,6 +131,34 @@ async def test_work_overview_and_team_row_show_the_same_total(client, factory_st
             summary["in_scope_count"], summary["done_count"], summary["counts"])
         totals.append(shown["in_scope"])
     assert totals == [3, 2]
+
+
+async def test_two_factories_share_one_milestone(client, factory_store):
+    ids = await campaign_team(factory_store, "one")
+    scope, started = ids.scopes["one"], START + timedelta(hours=2)
+    await change(factory_store, TeamGithubScope, scope, dispatch_label="own-ready", other_ready_labels=["their-ready"])
+    await add(factory_store, work(scope, 1, "merged", auto_merged_at=started),  # its labels changed later
+              work(scope, 2, "dispatched", first_brief_at=started), work(scope, 3, "cancelled", first_brief_at=started),
+              work(scope, 4))  # queued, never begun
+    theirs = {number: ["their-ready"] for number in range(1, 7)}
+    await read(factory_store, labels=theirs | {7: ["their-ready", "own-ready"]}, one=[1, 2, 3, 4, 5, -6, 7, 8])
+
+    async def both():
+        summary = (await client.get(f"/api/v1/agent-teams/presets/{ids.team}/summary")).json()["campaign"]
+        return summary, await page(client, ids)
+
+    summary, body = await both()
+
+    counts = {"done": 1, "under_way": 1, "attention": 0, "held_or_queued": 0, "not_started": 3, "total": 5,
+              "with_another_factory": 3}
+    assert summary["counts"] == body["campaign"]["counts"] == counts
+    assert (summary["in_scope_count"], summary["not_started_count"], summary["closed_without_delivery_count"]) == (
+        5, 3, 0)
+    assert numbers(body["campaign"]["not_started"]) == [3, 7, 8]
+    assert numbers(body["items"]) == [1, 2, 3, 4]  # the queued row of the other factory stays visible
+
+    await change(factory_store, Campaign, ids.campaign, status="finished", finished_at=END)
+    assert (await page(client, ids))["campaign"]["counts"] == counts
 
 
 async def test_replaced_rows_are_not_counted_twice(client, factory_store):

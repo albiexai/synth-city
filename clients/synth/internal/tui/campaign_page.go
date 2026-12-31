@@ -143,16 +143,24 @@ func deliveredLines(row factory.CampaignProgress, p ink, width int) []string {
 		}
 		lines = flow([]string{name + p.apply(ready, chart), average}, width)
 	}
-	if row.Closed <= 0 {
-		return lines
-	}
-	closed := strconv.Itoa(row.Closed) + " closed without delivery, not counted"
-	if len(lines) == 1 {
-		if gap := width - ansi.StringWidth(lines[0]) - ansi.StringWidth(closed); gap >= 3 {
-			return []string{lines[0] + strings.Repeat(" ", gap) + p.apply(quiet, closed)}
+	// The issues that the finish day leaves out: each on the line of the chart when it fits there.
+	for _, outside := range []struct {
+		n    int
+		what string
+	}{{row.Closed, "closed without delivery"}, {row.Elsewhere, "with another factory"}} {
+		if outside.n <= 0 {
+			continue
 		}
+		text := strconv.Itoa(outside.n) + " " + outside.what + ", not counted"
+		if len(lines) == 1 {
+			if gap := width - ansi.StringWidth(lines[0]) - ansi.StringWidth(text); gap >= 3 {
+				lines[0] += strings.Repeat(" ", gap) + p.apply(quiet, text)
+				continue
+			}
+		}
+		lines = append(lines, p.apply(quiet, text))
 	}
-	return append(lines, p.apply(quiet, closed))
+	return lines
 }
 
 // chainRows is the most issues that the chain pane shows, as in the approved picture.

@@ -1,5 +1,6 @@
 """#1261 part 1: confirm, persist and atomically freeze a campaign."""
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -7,7 +8,7 @@ from sqlalchemy import select
 
 from app.api.v1 import campaigns as routes
 from app.main import app
-from app.models.database import Campaign, CampaignSnapshot, FactoryAuditEvent
+from app.models.database import Campaign, CampaignSnapshot, FactoryAuditEvent, TeamGithubScope
 from app.services import campaign_finish_service as finish
 from app.services import campaign_record_service as records
 from app.services import campaign_snapshot_service as snapshots
@@ -74,6 +75,36 @@ async def test_finish_requires_direct_operator_and_confirmation(client, nobody, 
     await db.refresh(campaign)
     assert campaign.status == "active"
     assert await db.scalar(select(CampaignSnapshot.id)) is None
+
+
+@pytest.mark.invariant
+async def test_another_factorys_open_issues_do_not_hold_the_finish(client, db, world, campaign, github):
+    github.close_issue = AsyncMock()
+    theirs = _issue("a1", 3, labels=("v4.4", "their-ready"))
+    github.labelled["a1"] = [_issue("a1", 2, state="closed"), theirs]
+
+    async def measured():
+        snapshot = await snapshots.build_snapshot(db, campaign, github, cached=False)
+        values = {sample.name: sample.value for sample in snapshot.metrics}
+        return snapshot.ready_to_finish, values["issues_in_scope"], values.get("with_another_factory")
+
+    assert await measured() == (False, 1, None)  # the closed issue was never in the scope
+    scope = await db.get(TeamGithubScope, world.scopes["a1"])
+    scope.other_ready_labels = ["their-ready"]
+    await db.commit()
+    assert await measured() == (True, 0, 1)
+
+    github.labelled["a1"].append(_issue("a1", 4))  # an own issue still holds it
+    assert await measured() == (False, 1, 1)
+    preview = await client.get(path(campaign))
+    assert [(issue["issue_number"], issue.get("other_factory", False)) for issue in preview.json()["open_issues"]] == [
+        (3, True), (4, False)]
+    refusal = await start(client, campaign, expected=[["o/a1", 4]])  # the Director still confirms every open issue
+    assert refusal.status_code == 409 and "campaign_finish_preview_changed" in refusal.text
+
+    finished = await start(client, campaign, expected=[["o/a1", 3], ["o/a1", 4]])
+    assert finished.status_code == 200, finished.text
+    github.close_issue.assert_not_awaited()
 
 
 @pytest.mark.invariant

@@ -49,6 +49,7 @@ function Merged({ snapshot, className }: { snapshot: CampaignSnapshot; className
   const scope = named(snapshot, "issues_in_scope");
   const deferred = named(snapshot, "deferred");
   const closed = named(snapshot, "closed_without_delivery");
+  const theirs = named(snapshot, "with_another_factory");
   const known = merged?.value != null && scope?.value != null;
   const percent = known && merged.coverage === "full" && scope.coverage === "full" && scope.value! > 0
     ? `${Math.round((merged.value! * 100) / scope.value!)}%` : null;
@@ -57,6 +58,7 @@ function Merged({ snapshot, className }: { snapshot: CampaignSnapshot; className
     percent,
     deferred?.value != null ? `${deferred.value} deferred${caveat(deferred)}` : "deferred: unknown",
     closed?.value != null ? `${closed.value} closed without delivery${caveat(closed)}` : "closed without delivery: unknown",
+    theirs?.value != null && `${theirs.value} with another factory, not counted${caveat(theirs)}`,
   ].filter(Boolean);
   return (
     <Tile className={className} name="Merged against scope" figure={spoken(merged?.value == null ? null

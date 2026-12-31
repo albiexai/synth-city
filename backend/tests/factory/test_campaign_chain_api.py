@@ -233,6 +233,19 @@ async def test_queued_work_is_ready_only_with_its_label_and_before_its_start(fac
         6: {"ready"}}
 
 
+async def test_another_factorys_blocker_stays_in_the_chain(factory_store):
+    ids = await campaign_team(factory_store, "one")
+    await change(factory_store, TeamGithubScope, ids.scopes["one"], other_ready_labels=["their-ready"])
+    await reading(factory_store, one=[
+        listed(1, "their-ready"), listed(2, LABEL), listed(3, "their-ready", closed="completed")])
+    await linked(factory_store, {1: [], 2: [blocker(1)]})
+
+    result = await chain_of(factory_store, ids.campaign)
+
+    assert states(result) == {1: {"with_another_factory"}, 2: {"blocked"}, 3: {"delivered"}}
+    assert [station.issue.delivery_note for station in result.chain.stations] == [None, None, None]
+
+
 async def test_reopened_delivered_blocker_needs_attention(factory_store):
     ids = await campaign_team(factory_store, "one")
     await add(factory_store, work(ids.scopes["one"], 1, "merged", auto_merged_at=START + timedelta(hours=2)))
