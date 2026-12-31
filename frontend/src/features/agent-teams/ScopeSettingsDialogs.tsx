@@ -135,6 +135,7 @@ function scopeToInput(scope: TeamGithubScope): TeamGithubScopeInput {
     test_suites: scope.test_suites,
     review_causes: scope.review_causes,
     size_exclusion_globs: scope.size_exclusion_globs,
+    other_ready_labels: scope.other_ready_labels,
     repo_name: scope.repo_name,
     repo_path: scope.repo_path,
     dispatch_label: scope.dispatch_label,
@@ -224,6 +225,7 @@ export function ScopeDialog({
             : [],
         },
         size_exclusion_globs: form.size_exclusion_globs?.map((glob) => glob.trim()).filter(Boolean),
+        other_ready_labels: form.other_ready_labels?.map((label) => label.trim()).filter(Boolean),
         max_approval_rounds: parsedLimit(numberInputs.max_approval_rounds, 'max approval rounds', 1),
         max_concurrent_dispatched: parsedLimit(numberInputs.max_concurrent_dispatched, 'max concurrent dispatched', 1),
         max_verification_retries: parsedLimit(numberInputs.max_verification_retries, 'max verification retries', 0),
@@ -247,8 +249,8 @@ export function ScopeDialog({
         const changes = Object.fromEntries(
           Object.entries(input).filter(([key, value]) => key === 'test_suites'
             ? !sameTestSuites(input.test_suites, original.test_suites)
-            : key === 'size_exclusion_globs'
-              ? JSON.stringify(input.size_exclusion_globs ?? []) !== JSON.stringify(original.size_exclusion_globs ?? [])
+            : key === 'size_exclusion_globs' || key === 'other_ready_labels'
+              ? JSON.stringify(input[key] ?? []) !== JSON.stringify(original[key] ?? [])
               : key === 'design_review' || key === 'review_causes'
                 ? JSON.stringify(value ?? null) !== JSON.stringify(original[key] ?? null)
                 : value !== original[key as keyof TeamGithubScopeInput])
@@ -339,6 +341,16 @@ export function ScopeDialog({
               onChange={(event) => update({ design_label: event.target.value })}
             />
             <p className="text-xs text-muted-foreground">Add this alongside the dispatch label for design or documentation work. The Leader acknowledges the plan, and the PR always needs human review.</p>
+          </div>
+          <div className="grid gap-2 md:col-span-2">
+            <Label htmlFor="other-ready-labels">Ready labels of other factories</Label>
+            <Textarea id="other-ready-labels" aria-describedby="other-ready-labels-hint"
+              value={form.other_ready_labels?.join('\n') ?? ''}
+              onChange={(event) => update({ other_ready_labels: event.target.value.split('\n') })}
+              disabled={saving} />
+            <p id="other-ready-labels-hint" className="text-xs text-muted-foreground">
+              One label per line, up to five. An issue that also has one of them is not started. Set it in both factories. Two factories with the same label still both start.
+            </p>
           </div>
           <fieldset className="grid gap-3 md:col-span-2 md:grid-cols-2">
             <legend className="mb-2 text-sm font-medium">Design reference and preview</legend>

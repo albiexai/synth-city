@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import grp
 import os
+import re
 import shlex
 import stat
 import threading
@@ -24,6 +25,9 @@ from .git_github import Scope, github_read, per_scope
 FIRST_CAMPAIGN_DAILY_CAP = 10
 # #2434: entries examined per dispatch worktree before the group-write count stops.
 GROUP_WRITE_ENTRY_LIMIT = 100_000
+# #3545: the word "ready" on its own, as in "lane-b-ready" or "Ready for B", not as in "already".
+READY_WORD = re.compile(r"(?<![a-z])ready(?![a-z])", re.IGNORECASE)
+READY_HINT_LIMIT = 10
 
 
 async def _labels(ctx: CheckContext, item: Scope) -> tuple[set[str] | None, Reading | None]:
@@ -32,6 +36,18 @@ async def _labels(ctx: CheckContext, item: Scope) -> tuple[set[str] | None, Read
         operation="github.labels",
     )
     return (set(labels) if labels is not None else None), problem
+
+
+def _other_ready_labels_hint(labels: set[str], own: str) -> dict[str, str]:
+    """#3545: the labels that another factory could use. A hint for a person: it never changes the state."""
+    others = sorted((name for name in labels if READY_WORD.search(name) and not has_ready_label([name], own)),
+                    key=str.casefold)
+    if not others:
+        return {}
+    hint = {"other_ready_looking_labels": ", ".join(others[:READY_HINT_LIMIT])}
+    if len(others) > READY_HINT_LIMIT:
+        hint["omitted_labels"] = str(len(others) - READY_HINT_LIMIT)
+    return hint | {"note": "The factory cannot know whose these labels are."}
 
 
 async def _ready_label(ctx: CheckContext) -> list[Reading]:
@@ -44,7 +60,8 @@ async def _ready_label(ctx: CheckContext) -> list[Reading]:
             command = f"gh label create {shlex.quote(label)} -R {shlex.quote(item.repository)}"
             return Reading("fail", "The ready label does not exist on GitHub", {"label": label},
                            Fix(kind="command", text=command), item.subject)
-        return Reading("pass", "The ready label exists", {"label": label}, subject=item.subject)
+        return Reading("pass", "The ready label exists", {"label": label} | _other_ready_labels_hint(labels, label),
+                       subject=item.subject)
     return await per_scope(ctx, judge)
 
 

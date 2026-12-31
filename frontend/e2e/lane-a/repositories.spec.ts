@@ -102,6 +102,31 @@ test('@active Teams links to scoped workspace states and wait reasons at desktop
   }
 })
 
+test('@active the ready labels of other factories are set with their limits, at desktop and 390 px', async ({ page, guard }) => {
+  guard.expectStatus('PATCH', /\/agent-teams\/github-scopes\/1$/, 422)
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/repositories/1')
+    const settings = page.locator('main')
+    await expect(settings.getByText('Two factories with the same label still both start.')).toBeVisible()
+    await settings.getByRole('button', { name: /^Edit labels and routing for/ }).click()
+
+    const dialog = page.getByRole('dialog')
+    const field = dialog.getByLabel('Ready labels of other factories')
+    await field.scrollIntoViewIfNeeded()
+    await expect(field).toBeVisible()
+    await expect(field).toHaveAccessibleDescription(/Set it in both factories\. Two factories with the same label still both start\./)
+    expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth), `dialog fits at ${width} px`).toBe(true)
+
+    if (width === 390) {  // once: the server refuses the own ready label in any letters, so this writes nothing
+      await field.fill((await dialog.getByLabel('Dispatch label').inputValue()).toUpperCase())
+      await dialog.getByRole('button', { name: 'Save repo' }).click()
+      await expect(dialog.getByText('Your own ready label is not a label of another factory.')).toBeVisible()
+    }
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+  }
+})
+
 for (const theme of ['light', 'dark'] as Theme[]) {
   test(`@active Repositories meets AA contrast and is keyboard reachable in the ${theme} theme`, async ({ page }) => {
     await useTheme(page, theme)
