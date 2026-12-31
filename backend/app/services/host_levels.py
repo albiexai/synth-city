@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -21,6 +21,7 @@ from sqlalchemy import delete, select
 from app.database import AsyncSessionLocal
 from app.models.database import HostHold, HostLevel, HostReading
 from app.services import host_settings
+from app.services.host_growth import GrowthHistory, GrowthLimits
 from app.services.host_monitoring_storage import prepare_host_monitoring_start, prune_host_readings
 from app.services.conversation.tasks import stop_if_cancelled
 from app.services.host_reader import STALE_SECONDS
@@ -99,6 +100,7 @@ class HostLevels:
         self._sessions = sessions
         self._record = record or operations_health_service.record_host_levels
         self._levels: dict[tuple[str, str], Level] = {}  # (disk, condition)
+        self._growth = GrowthHistory()
         # The time, readings and levels of each round that is not yet stored, and the levels not yet told.
         self._rounds: deque[tuple[float, list[dict], dict]] = deque()
         self._untold: deque[dict] = deque()
@@ -131,11 +133,20 @@ class HostLevels:
         if not readings or (self._round is not None and clock - self._round > STALE_SECONDS):
             for level in self._levels.values():
                 level.better_since = None
+            self._growth.clear()
         self._round = clock
         if not readings:
             self._wake(clock)
             return
         found = {row.disk.device: levels_of(row.space) for row in readings if row.space}
+        policy = host_settings.current()
+        growth = self._growth.observe(readings, now, clock, {
+            disk for (disk, reason), level in self._levels.items()
+            if reason == "growth" and level.level == "critical" and level.read_at
+        }, GrowthLimits(policy.growth_gib_per_day, policy.growth_warning_hours, policy.growth_critical_hours))
+        for disk, level in growth.items():
+            if level is not None:
+                found[disk]["growth"] = level
         folders = {row.disk.device: frozenset((folder.role, folder.path) for folder in row.disk.folders)
                    for row in readings if row.space}
         unknown = frozenset((folder.role, folder.path)
@@ -145,6 +156,10 @@ class HostLevels:
             disk, reason = key
             seen, here = found.get(disk, {}).get(reason), folders.get(disk)
             before = self._levels.get(key)
+            if reason == "growth" and disk not in growth:
+                if before is not None:
+                    before.better_since = None
+                continue  # no trend: an unknown reading starts and ends no hold
             # A Windows drive that does not answer (#3447) says nothing about a Linux disk.
             silent = unknown if disk.startswith("windows:") else frozenset(
                 folder for folder in unknown if folder[0] != "windows_drive")
@@ -211,9 +226,16 @@ class HostLevels:
         async with self._sessions() as db:
             factory_id = await read_factory_instance_id(db)
             rows = list(await db.scalars(select(HostLevel).where(HostLevel.factory_id == factory_id)))
+            start = started or _now()
+            if start.utcoffset() is not None:
+                start = start.astimezone(timezone.utc).replace(tzinfo=None)
+            samples = (await db.execute(select(HostReading.observed_at, HostReading.source_key, HostReading.values)
+                .where(HostReading.factory_id == factory_id, HostReading.kind == "disk",
+                       HostReading.observed_at >= start - timedelta(hours=24))
+                .order_by(HostReading.id))).all()  # stored order detects a backwards wall-clock change
         async with self._sessions() as db:  # one short write: nothing else runs while it holds the lock
             holds = {(hold.disk_key, hold.reason): hold.last_read_at
-                     for hold in await prepare_host_monitoring_start(db, now=started or _now())}
+                     for hold in await prepare_host_monitoring_start(db, now=start)}
             if self._given_up:
                 return
             await db.commit()
@@ -222,6 +244,8 @@ class HostLevels:
         # The stored levels, then the rounds that came in the meantime: as if the restore had come first.
         self._levels = {(row.source_key, row.reason): Level(
             row.level, row.started_at, row.start_id, holds.get((row.source_key, row.reason))) for row in rows}
+        self._growth = GrowthHistory()
+        self._growth.restore(samples, start)
         self._round = None
         self._rounds.clear()
         self._untold.clear()
@@ -305,6 +329,7 @@ class HostLevels:
         """Restore and read the host once, before new work can start. Both together wait 20 seconds at most."""
         self._first, self._new, self._settled, ended = (asyncio.Event() for _ in range(4))
         self._restoring, self._given_up, self._stopping, self._early = True, False, False, []
+        self._growth.clear()
         reader.on_readings = self.observe
         restore = asyncio.create_task(self._restore_at_start(_now()))
         limit = asyncio.get_running_loop().call_later(RESTORE_LIMIT_SECONDS, self._give_up, restore)
