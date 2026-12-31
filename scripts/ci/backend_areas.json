@@ -191,6 +191,7 @@
     "tests/agent_teams/test_unstarted_release.py": "imports tests.agent_teams.test_dispatch_started, which leaves backend/",
     "tests/conversation/slack/test_end_to_end.py": "imports tests.supervisor_sessions.test_chat_delivery, which leaves backend/",
     "tests/conversation/slack/test_manifest.py": "resolves a path in docs, the repository root",
+    "tests/conversation/slack/test_missed.py": "imports tests.supervisor_sessions.test_chat_delivery, which leaves backend/",
     "tests/conversation/test_confirmation_delivery.py": "imports tests.supervisor_sessions.test_chat_delivery, which leaves backend/",
     "tests/conversation/test_worker.py": "imports tests.supervisor_sessions.test_chat_delivery, which leaves backend/",
     "tests/conversation/test_worker_images.py": "imports tests.supervisor_sessions.test_chat_delivery, which leaves backend/",
