@@ -904,6 +904,7 @@ void _typingTests() {
     (Size(844, 390), 200.0, 1.0),
     (Size(844, 390), 0.0, 2.0),
     (Size(844, 390), 200.0, 2.0),
+    (Size(411, 731), 331.0, 2.0),
   ]) {
     testWidgets('says in view that input was not delivered, '
         '${window.width} wide, $keyboard keyboard, ${scale}x text', (
@@ -916,17 +917,32 @@ void _typingTests() {
       await screen.grant(tester);
       tester.view.physicalSize = window;
       tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+      final low = window.width > window.height;
+      // A small phone with its keyboard: the note can scroll away, and the
+      // field stays in view.
+      final tight = !low && keyboard > 0;
+      if (tight) tester.view.padding = const FakeViewPadding(top: 24);
       await _send(tester, screen.type, _pane(80, 24));
       await tester.pumpAndSettle();
 
-      // The whole note is above the keyboard, and so is the input line.
+      // Inside the viewport that clips it, above the keyboard.
+      void inView(Finder part) {
+        final view = tester.getRect(
+          find
+              .ancestor(of: part, matching: find.byType(SingleChildScrollView))
+              .first,
+        );
+        final rect = tester.getRect(part);
+        expect(rect.top, greaterThanOrEqualTo(view.top));
+        expect(rect.bottom, lessThanOrEqualTo(view.bottom));
+        expect(view.bottom, lessThanOrEqualTo(window.height - keyboard));
+      }
+
+      // The note and the pane's input line are above the keyboard.
       Future<void> says(String note) async {
         await tester.pumpAndSettle();
-        final controls = tester.getRect(find.byType(SupervisorControls));
-        final text = tester.getRect(find.text(note));
-        expect(text.top, greaterThanOrEqualTo(controls.top));
-        expect(text.bottom, lessThanOrEqualTo(controls.bottom));
-        expect(controls.bottom, lessThanOrEqualTo(window.height - keyboard));
+        expect(find.text(note), findsOneWidget);
+        inView(tight ? find.byType(EditableText) : find.text(note));
         _expectCursorInView(tester);
       }
 
@@ -935,15 +951,9 @@ void _typingTests() {
         final text = '${tester.widget<TextField>(_field).controller!.text}n';
         await tester.enterText(_field, text);
         await tester.pumpAndSettle();
-        final low = window.width > window.height;
         expect(find.text(note), low ? findsNothing : findsOneWidget);
         expect(tester.widget<TextField>(_field).controller!.text, text);
-        if (low) {
-          final controls = tester.getRect(find.byType(SupervisorControls));
-          final line = tester.getRect(find.byType(EditableText));
-          expect(line.top, greaterThanOrEqualTo(controls.top));
-          expect(line.bottom, lessThanOrEqualTo(controls.bottom));
-        }
+        if (low || tight) inView(find.byType(EditableText));
       }
 
       await tester.enterText(_field, 'unsent');

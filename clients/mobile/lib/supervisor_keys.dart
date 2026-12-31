@@ -81,29 +81,37 @@ class _SupervisorControlsState extends State<SupervisorControls> {
   @override
   Widget build(BuildContext context) {
     final message = widget.message == _editedPast ? null : widget.message;
-    // The message stands above the part that scrolls, so that it is in sight
-    // also where the controls are higher than their space (landscape).
+    final note = message == null
+        ? null
+        : Semantics(liveRegion: true, child: Text(message));
+    // In landscape the message stands above the part that scrolls, so that it
+    // is in sight where the controls are higher than their space. In portrait
+    // it scrolls with them: it must not take the room of the field.
+    final above =
+        MediaQuery.orientationOf(context) == Orientation.landscape &&
+        note != null;
     return LayoutBuilder(
       builder: (context, box) => Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (message != null)
+          if (above)
             // One that is higher than the whole space scrolls by itself.
             ConstrainedBox(
               constraints: BoxConstraints(maxHeight: box.maxHeight),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: Semantics(liveRegion: true, child: Text(message)),
+                child: note,
               ),
             ),
           Flexible(
             child: SingleChildScrollView(
               reverse: true,
-              padding: EdgeInsets.fromLTRB(16, message == null ? 8 : 0, 16, 8),
+              padding: EdgeInsets.fromLTRB(16, above ? 0 : 8, 16, 8),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (!above && note != null) note,
                   if (widget.onType case final type?)
                     TextButton.icon(
                       onPressed: type,
