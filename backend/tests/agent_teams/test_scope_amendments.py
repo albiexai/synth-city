@@ -73,6 +73,10 @@ async def _amendment_case(tmp_path_factory):
             yield db, tmp_path, monkeypatch
 
 
+# The setting is on in both cases. Work from before it keeps the old name (#3544).
+BRANCHES = {"old_name": "deck/slot-2/issue-1-g1", "factory_name": "deck/3f9a1c/slot-2/issue-1-g1"}
+
+
 async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
@@ -82,6 +86,8 @@ async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     preset.autonomy_enabled = scope.enabled = True
     scope.continuation_enabled = True
     scope.github_auth_mode = "ambient"
+    if variant in BRANCHES:
+        item.dispatch_head_ref, scope.other_ready_labels = BRANCHES[variant], ["their-ready"]
     repo = tmp_path / "leased"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -298,9 +304,9 @@ async def register_initial_pull(db, a, client, monkeypatch, route):
 
 @pytest.mark.asyncio
 async def test_pr_registration_shows_initial_paths_next_to_ci(tmp_path_factory):
-    for route in ('pr_opened', 'pr_ready'):
+    for route, branch in (('pr_opened', None), ('pr_ready', None), ('pr_ready', 'factory_name')):
         async with _amendment_case(tmp_path_factory) as (db, tmp_path, monkeypatch):
-            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+            healthy_attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path, branch)
             await _assert_pr_registration_shows_initial_paths_next_to_ci(
                 db, healthy_attempt, monkeypatch, route,
             )
@@ -1189,10 +1195,12 @@ async def submit_revision(db, a, revision, **overrides):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("healthy_attempt", [None, *BRANCHES], indirect=True)
 async def test_first_pr_opened_under_an_amendment_can_be_submitted(db, healthy_attempt, monkeypatch):
     from app.services.github_verification_service import ContinuationCompletionError
 
     a = healthy_attempt
+    branch = a.item.dispatch_head_ref
     a.item.dispatch_base_ref = "origin/release/v4.1"
     await db.commit()
     monkeypatch.setattr(github_client, "get_recursive_tree", AsyncMock(return_value={}))
@@ -1216,6 +1224,8 @@ async def test_first_pr_opened_under_an_amendment_can_be_submitted(db, healthy_a
     assert (a.item.pr_number, a.item.dispatch_status, revision.status) == (5, "verifying", "submitted")
     await bind_submitted_review(db, a, revision)
     assert (await record_accepted(db, a)).head_sha == a.head
+    await db.refresh(a.item)
+    assert a.item.dispatch_head_ref == branch
 
 
 async def bind_submitted_review(db, a, revision):

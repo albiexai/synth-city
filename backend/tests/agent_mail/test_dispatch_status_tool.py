@@ -1539,6 +1539,9 @@ async def test_handoff_accepted_belongs_to_the_target(client_and_db, monkeypatch
         item = await db.get(GithubWorkItem, item_id)
         item.handoff_target_slot_id = other_id
         item.handoff_state = "pending"
+        # The setting of #3544 arrived after this attempt had its name.
+        branch = item.dispatch_head_ref = f"deck/slot-{owner_id}/issue-{item.issue_number}-g1"
+        (await db.get(TeamGithubScope, item.scope_id)).other_ready_labels = ["their-ready"]
         await db.commit()
 
     owner_token = await _token_for_slot(maker, owner_id, key="mcp:ha-owner")
@@ -1565,6 +1568,7 @@ async def test_handoff_accepted_belongs_to_the_target(client_and_db, monkeypatch
         item = await db.get(GithubWorkItem, item_id)
         assert item.owner_slot_id == other_id
         assert item.handoff_state == "accepted"
+        assert item.dispatch_head_ref == branch
 
 
 @pytest.mark.asyncio
