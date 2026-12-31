@@ -183,12 +183,35 @@ def test_incomplete_literal_submit_emits_neither_text_nor_enter(frame):
     (b"[yes\r", []),
     (b"Oyes\r", []),
     (b"[A\r", [("key", "Up")]),
+    (b"[\r", []),
+    (b"[1\r", []),
+    (b"O\r", []),
+    (b" \r", []),
 ])
-def test_ambiguous_escape_text_suppresses_the_same_frame_submit(frame, known_keys):
+@pytest.mark.parametrize("split_escape", [False, True], ids=["joined-escape", "split-escape"])
+@pytest.mark.parametrize(("following", "items"), [
+    (b"yes\r", [("text", "yes"), ("key", "Enter")]),
+    (b"\r", [("key", "Enter")]),
+], ids=["next-submission", "independent-enter"])
+def test_ambiguous_escape_text_suppresses_the_same_frame_submit(
+    frame, known_keys, split_escape, following, items,
+):
+    batch = InputBatch()
+    if split_escape:
+        assert batch.feed(b"\x1b", now=0) == ([], None)
+    else:
+        frame = b"\x1b" + frame
+    assert batch.feed(frame, now=0.010) == ([], None)
+    assert batch.feed(following, now=0.020) == (known_keys, None)
+    assert batch.flush(now=0.030) == items
+
+
+@pytest.mark.parametrize(("introducer", "terminator"), [(b"]", b"\x07"), (b"P", b"\x1b\\")])
+def test_carriage_return_in_split_control_string_remains_discarded(introducer, terminator):
     decoder = InputDecoder()
-    assert decoder.feed(b"\x1b") == []
-    assert decoder.feed(frame) == known_keys
-    assert decoder.feed(b"\r") == [("key", "Enter")]
+    assert decoder.feed(b"\x1b" + introducer) == []
+    assert decoder.feed(b"hidden\r") == []
+    assert decoder.feed(terminator + b"visible\r") == [("text", "visible"), ("key", "Enter")]
 
 
 def test_split_arrow_and_independent_enter_remain_separate_keys():

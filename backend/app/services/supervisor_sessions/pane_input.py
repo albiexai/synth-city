@@ -24,7 +24,9 @@ INPUT_IDLE_SECONDS = 0.050
 
 _ASCII_TEXT = re.compile(rb"[ -~]+")
 _RAW_KEY = re.compile(rb"[\x00-\x1f\x7f]")
-_ESC_INTRODUCERS = frozenset(b"[O]PX^_") | frozenset(range(0x20, 0x30))
+_ESC_STRING_INTRODUCERS = frozenset(b"]PX^_")
+_ESC_INTRODUCERS = frozenset(b"[O") | _ESC_STRING_INTRODUCERS | frozenset(range(0x20, 0x30))
+_LEGACY_MOUSE_PREFIX = b"\x1b[M"
 _CSI_FINAL = re.compile(rb"[@-~]")
 _ESC_FINAL = re.compile(rb"[0-~]")
 _STRING_END = re.compile(rb"\x1b\\")
@@ -62,7 +64,7 @@ class InputDecoder:
 
         introducer = data[after_escape]
         body = after_escape + 1
-        if data.startswith(b"\x1b[M", start):
+        if data.startswith(_LEGACY_MOUSE_PREFIX, start):
             # The legacy mouse report has three opaque bytes after its introducer.
             if start + 6 <= len(data):
                 return start + 6
@@ -72,7 +74,7 @@ class InputDecoder:
             terminator = _CSI_FINAL
         elif introducer == ord("]"):
             terminator = _OSC_END
-        elif introducer in b"PX^_":
+        elif introducer in _ESC_STRING_INTRODUCERS:
             terminator = _STRING_END
         elif 0x20 <= introducer <= 0x2F:
             terminator = _ESC_FINAL
@@ -93,6 +95,7 @@ class InputDecoder:
         independent_enter = data == b"\r"
         separate_escape = self._pending == b"\x1b"
         data = self._pending + data
+        submit = data.endswith(b"\r") and not independent_enter
         self._pending = b""
         position = 0
         items: list[InputItem] = []
@@ -108,7 +111,6 @@ class InputDecoder:
             if separate_escape and independent_enter:
                 return [("key", "Escape"), ("key", "Enter")]
             escaped = data.startswith(b"\x1b")
-            submit = data.endswith(b"\r") and not independent_enter
             start = 1 if escaped else 0
             end = -1 if submit else len(data)
             literal = data[start:end]
@@ -167,6 +169,11 @@ class InputDecoder:
                         items.append(("text", character))
                 position += length or 1
         if ambiguous:
+            if submit and data[1] not in _ESC_STRING_INTRODUCERS and not data.startswith(_LEGACY_MOUSE_PREFIX):
+                # Enter ends the rejected submission. Opaque control strings and mouse reports
+                # can contain carriage returns and must still consume their payloads.
+                self._pending = b""
+                self._discard = None
             # A control introducer is also a possible start of typed text. Keep recognized
             # keys, but never send a shortened text or its same-frame Enter.
             return [item for item in items if item[0] == "key" and item[1] != "Enter"]
