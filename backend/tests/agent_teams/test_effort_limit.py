@@ -23,7 +23,8 @@ from app.config import settings
 from app.database import Base
 from app.models.database import (
     AgentTeamLaunch, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubApprovalRequest,
-    GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace, MailAgentSession, MailMessage, TeamGithubScope,
+    GithubAttemptScopeRevision, GithubOwnerObservationPause, GithubWorkItem, GithubWorkspace, MailAgentSession,
+    MailMessage, TeamGithubScope,
 )
 from app.models.schemas import DispatchStatusReport, MailApprovalRequestCreate
 from app.services import agent_activity_service as activity
@@ -1487,6 +1488,49 @@ async def test_an_extension_is_refused_without_an_acknowledged_attempt(fx):
     await _refused_with(fx, "effort_extension_not_acknowledged")
 
 
+async def _continued(fx, *newer_amendment, **changes):
+    """#3005: an item without its own acknowledgement that works on continuation revision 4."""
+    await _limited(fx, ack_received_at=None, active_scope_revision=4, attempt_phase="implementation")
+    async with fx.maker() as db:
+        workspace_id = await db.scalar(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == fx.item_id))
+        rows = [{"revision": 4, "status": "active", "approved_at": T0, "acknowledged_at": T0, **changes},
+                *({"revision": 5, "origin_kind": "scope_amendment", "status": status} for status in newer_amendment)]
+        db.add_all([GithubAttemptScopeRevision(**{
+            "work_item_id": fx.item_id, "dispatch_nonce": fx.nonce, "owner_slot_id": fx.owner_slot,
+            "owner_member_id": fx.owner, "phase": "implementation", "execution_target": "workspace",
+            "summary": "Bounded correction", "allowed_paths": [], "allowed_actions": [], "allowed_commands": [],
+            "prohibited_actions": [], "tool_fallbacks": {}, "baseline_head_sha": "a" * 40, "baseline_tree_sha": "b" * 40,
+            "originating_escalation_reason": "", "expected_workspace_id": workspace_id,
+            "expected_lease_token_hash": "x", "max_failed_heads": 1, **row}) for row in rows])
+        await db.commit()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_an_acknowledged_active_continuation_allows_an_extension(fx):
+    """The item's own acknowledgement stays empty: only the merge reads it as an approval."""
+    await _continued(fx)
+    assert (await _extend(fx, 10))["extension_minutes"] == 10
+    async with fx.maker() as db:
+        assert (await _item(fx, db)).ack_received_at is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("newer_amendment", "changes"), [
+    ((), {"acknowledged_at": None}), ((), {"approved_at": None}),
+    ((), {"status": "submitted"}), ((), {"status": "completed"}), ((), {"status": "superseded"}),
+    ((), {"revision": 3}), ((), {"dispatch_nonce": "an-older-attempt"}), ((), {"phase": "diagnostic"}),
+    ((), {"owner_slot_id": "leader"}), (("proposed",), {}), (("approved",), {}), (("rejected",), {}),
+], ids=["not acknowledged", "not approved", "submitted", "completed", "superseded", "not the current revision",
+        "older attempt", "other phase", "other owner", "newer amendment", "approved amendment", "rejected amendment"])
+async def test_no_other_revision_counts_as_an_acknowledgement(fx, newer_amendment, changes):
+    if "owner_slot_id" in changes:
+        changes = {"owner_slot_id": fx.leader_slot}
+    await _continued(fx, *newer_amendment, **changes)
+    await _refused_with(fx, "effort_extension_not_acknowledged")
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_an_extension_is_refused_during_an_observation_pause(tmp_path_factory):
@@ -1598,9 +1642,9 @@ def _after_activity_read(monkeypatch, change):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["contact", "pause", "ack", "total"])
+@pytest.mark.parametrize("change", ["contact", "pause", "ack", "total", "revision"])
 async def test_the_guarded_update_refuses_a_change_made_after_the_activity_read(fx, monkeypatch, change):
-    await _limited(fx)
+    await (_continued if change == "revision" else _limited)(fx)
 
     async def make_the_change(db):
         if change == "contact":
@@ -1613,6 +1657,8 @@ async def test_the_guarded_update_refuses_a_change_made_after_the_activity_read(
         elif change == "total":  # the guarded update keys on the expected total (#1100)
             await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id)
                              .values(effort_extension_minutes=7))
+        elif change == "revision":
+            await db.execute(update(GithubAttemptScopeRevision).values(status="superseded"))
         else:
             await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id).values(ack_received_at=None))
 
