@@ -1,6 +1,6 @@
 """Fixed texts of the factory that tell the owner what happens to their message. They never quote it."""
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,6 +61,7 @@ _TEXTS = {
     "not_text": (
         "Only typed text, images (PNG, JPEG, GIF or WebP), PDF and plain text files work in this version. "
         "A text file with colours or control characters does not count as plain text. Nothing was delivered."),
+    "forwarded": "Forwarded messages are not delivered. Send the message as new text instead.",
     "files_unavailable": (
         "This factory cannot take files, because its database has no fixed place. Nothing was delivered. "
         "Text works as before."),
@@ -105,11 +106,17 @@ _DETAILS = {
 }
 
 
-def _text(reason: str, expires_at: datetime | None, detail: str | None) -> str:
+def _text(reason: str, expires_at: datetime | None, detail: str | None, *, channel: str) -> str:
     form, words = _DETAILS.get(reason, (None, ""))
     if form and detail and form.fullmatch(detail):
         words = detail
-    return "Synth City: " + _TEXTS[reason].format(time=f"{expires_at:%H:%M} UTC" if expires_at else "", detail=words)
+    deadline = ""
+    if expires_at is not None:
+        utc = expires_at.replace(tzinfo=UTC) if expires_at.tzinfo is None else expires_at.astimezone(UTC)
+        deadline = f"{utc:%H:%M} UTC"
+        if channel == "slack":
+            deadline = f"<!date^{int(utc.timestamp())}^{{time}}|{deadline}>"
+    return "Synth City: " + _TEXTS[reason].format(time=deadline, detail=words)
 
 
 async def notify(
@@ -139,7 +146,7 @@ async def notify(
                         or now < stored.created_at + limits.WAITING_NOTICE_DELAY):
             return
         link = link or await db.get_one(ConversationLink, message.link_id)
-        await enqueue(db, link, kind="notice", body=_text(reason, stored.expires_at, detail), in_reply_to=message,
-                      now=now)
+        await enqueue(db, link, kind="notice", body=_text(reason, stored.expires_at, detail, channel=link.channel),
+                      in_reply_to=message, now=now)
         await db.execute(update(table).where(table.id == message.id).values(
             notified_reasons=[*stored.notified_reasons, reason], waiting_notices=stored.waiting_notices + waiting))

@@ -134,6 +134,7 @@ export function LinkChatDialog({ channels, initialChannel, userId, freshStartAct
           </div>}
           <div className="space-y-2 text-sm">
             <p>Admins, and Directors of every team this Supervisor serves, can watch its terminal. Your conversation is visible there.</p>
+            <p>Every agent on this factory’s shared system account, including other people’s Supervisors, can open this chat’s files.</p>
             <p>This link does not expire. Signing out everywhere does not remove it.</p>
           </div>
           {needsFreshStart && <FreshStart busy={busy} onStart={() => { setRefusal(null); void onStartFresh().then(setRefusal) }} />}
