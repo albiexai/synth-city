@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react'
-import { Eye, Play } from 'lucide-react'
+import { Eye, Play, Square } from 'lucide-react'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { usePermissions } from '@/features/auth/usePermissions'
@@ -45,16 +45,18 @@ export function SupervisorPage() {
   const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session && !permissions.rolePending)
   const [watchId, setWatchId] = useState<number | null>(null)
   const [personalTerminal, setPersonalTerminal] = useState(false)
-  const visible = isAdmin ? rows.filter((row) => row.state === 'running') : watchable
+  const visible = isAdmin ? rows.filter((row) => row.state === 'running' || row.state === 'stopping') : watchable
   const watched = visible.find((row) => row.id === watchId && row.state === 'running')
   const watchedDetail = useObservation<SupervisorSessionDetail>(session && watched ? `supervisor-sessions/${watched.id}` : null)
   const presets = useObservation<AgentTeamPresetListResponse>(session ? 'agent-teams/presets' : null)
-  const users = useObservation<FactoryUser[]>(isAdmin ? 'users' : null, false)
+  // An owner reads the names only to see which admin stopped their Supervisor.
+  const users = useObservation<FactoryUser[]>(isAdmin || own?.stopped_by_admin_id != null ? 'users' : null, false)
   // The chats need the person's own id: an admin's list also has the chats of others.
   const { me } = useAuthState()
   const chats = useObservation<ChatLink[]>(session && me ? CHAT_LINKS : null)
   const [dialog, setDialog] = useState<{ initial?: SupervisorLaunchRequest } | null>(null)
   const [external, setExternal] = useState<SupervisorLaunchRequest | null>(null)
+  const [stopping, setStopping] = useState<SupervisorSession | null>(null)
   const [notice, setNotice] = useState<ErrorText | null>(null)
   // A refused resume offers a fresh conversation or a launch with other settings.
   const [resumeRefused, setResumeRefused] = useState(false)
@@ -136,13 +138,14 @@ export function SupervisorPage() {
     )
   }
 
+  const ownerOf = (row: SupervisorSession) => ownerNames.get(row.owner_user_id) ?? 'its owner'
   const nameOf = (row: SupervisorSession) => `${teamNames.get(row.preset_id) ?? 'Team'} Supervisor`
   return (
     <section className="space-y-4">
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold">Supervisor</h1>
         <p className="max-w-prose text-muted-foreground">{isAdmin
-          ? 'As an admin you can watch every Supervisor on this factory. Only each owner can type.'
+          ? 'As an admin you can watch and stop every Supervisor on this factory. Only each owner can start it and type.'
           : LEDE}</p>
       </header>
       {notice && <Refusal text={notice} action={resumeRefused && own?.my_role === 'type' && (
@@ -163,6 +166,7 @@ export function SupervisorPage() {
         </section>
       ) : (
         <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle}
+          stoppedBy={ownerNames.get(own.stopped_by_admin_id ?? 0) ?? undefined}
           notice={needsFreshStart && <FreshStart busy={busy} onStart={() => void startFresh()} />} />
       )}
       {isAdmin && !personalTerminal && own?.state === 'running' && (
@@ -181,7 +185,7 @@ export function SupervisorPage() {
         <section aria-label={isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'} className="rounded-lg border bg-card">
           <div className="flex flex-wrap items-baseline justify-between gap-2 px-4 pb-2 pt-3.5">
             <h2 className="text-base font-semibold">{isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'}</h2>
-            <span className="text-sm text-muted-foreground">{isAdmin ? 'Watch only' : 'You direct every team they serve.'}</span>
+            <span className="text-sm text-muted-foreground">{isAdmin ? 'Watch or stop' : 'You direct every team they serve.'}</span>
           </div>
           {isAdmin && loaded && visible.length === 0 && <p className="px-4 pb-3 text-sm text-muted-foreground">No Supervisors are running.</p>}
           <ul>
@@ -205,6 +209,10 @@ export function SupervisorPage() {
                       setWatchId(watched?.id === row.id ? null : row.id)
                     }}><Eye />Watch</Button>
                 )}
+                {isAdmin && row.state === 'running' && row.my_role !== 'type' && (
+                  <Button type="button" variant="outline" size="sm" disabled={busy}
+                    aria-label={`Stop ${nameOf(row)} of ${ownerOf(row)}`} onClick={() => setStopping(row)}><Square />Stop</Button>
+                )}
               </li>
             ))}
           </ul>
@@ -220,6 +228,23 @@ export function SupervisorPage() {
       </>}
       {isAdmin && <UnownedSupervisors users={users.data ?? []} onAssigned={refresh} />}
       {dialog && <LaunchDialog initial={dialog.initial} teams={directed} loading={presets.data === null && !presets.stopped} busy={busy} onSubmit={launch} onClose={() => setDialog(null)} />}
+      {stopping && <AlertDialog open>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle className="break-words">Stop the Supervisor of {ownerOf(stopping)}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              It ends now, also in the middle of its work. Only {ownerOf(stopping)} can start it again. They see that you stopped it.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy} onClick={() => setStopping(null)}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={busy} onClick={(event) => {
+              event.preventDefault()
+              void act(() => stopSupervisor(stopping.id)).then(() => setStopping(null))
+            }}>Stop Supervisor</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>}
       <AlertDialog open={external !== null}>
         <AlertDialogContent>
           <AlertDialogHeader>

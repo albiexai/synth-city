@@ -11,6 +11,7 @@ from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.supervisor_sessions.chat_screen import MIN_WIDTH
 
 _WAITS = " Your message waits until {time}."
+_ADMIN_STOP = "An admin stopped your Supervisor. The Supervisor page shows who."
 _CANCELLED = "You {did} the message before it was delivered, so it was cancelled."
 
 
@@ -135,6 +136,19 @@ def missed_notice(count: int, first: datetime, last: datetime, *, at_least: bool
                f"{moment(first)} to {moment(last)}"
         it = "them"
     return f"Synth City: {told}. The factory does not deliver {it} later. Send {it} again if you still need {it}."
+
+
+async def tell_admin_stop(db: AsyncSession, actor_id: int, *, now: datetime) -> None:
+    """Tell the owner in the chat that they chose for messages without a question. The caller commits.
+
+    The Supervisor may serve no team any more, so the link's delivery rules do not count here.
+    """
+    await lock_transaction(db)
+    link = await db.scalar(select(ConversationLink).where(
+        ConversationLink.actor_id == actor_id, ConversationLink.receives_unprompted,
+        ConversationLink.removed_at.is_(None)))
+    if link is not None:
+        await enqueue(db, link, kind="notice", body="Synth City: " + _ADMIN_STOP, now=now)
 
 
 async def notify(

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { useLocation } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { usePermissions } from '@/features/auth/usePermissions'
 import { useAuthState } from '@/features/auth/useSession'
+import { listSupervisorSessions, stopSupervisor } from '@/features/supervisor/api'
+import type { SupervisorSession } from '@/features/supervisor/types'
 import { UserAvatar } from '@/features/users/AccountPreview'
 import { failureMessage, refusalCode } from '@/features/users/api'
 import type { DirectorCredential } from '@/lib/authHeaders'
@@ -22,6 +24,45 @@ interface TeamDirectorsPanelProps {
 }
 
 const listId = 'team-directors-list'
+const SUPERVISOR_READ_MS = 5000
+
+/** Their Supervisor that serves only this team, null when there is none, or what is not known. */
+type LastTeam = SupervisorSession | null | 'reading' | 'unknown'
+
+async function supervisorOnlyHere(userId: number, presetId: number): Promise<LastTeam> {
+  let timer: number | undefined
+  try {
+    const rows = await Promise.race([listSupervisorSessions(), new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new Error('timeout')), SUPERVISOR_READ_MS)
+    })])
+    const active = rows.filter((row) => row.owner_user_id === userId && ['running', 'starting'].includes(row.state))
+    if (active.some((row) => !row.serves)) return 'unknown'
+    return active.find((row) => row.serves?.length === 1 && row.serves[0] === presetId) ?? null
+  } catch {
+    return 'unknown'
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+const STOP_RESULTS = {
+  stopped: 'The Supervisor is stopped.',
+  stopping: 'The Supervisor is still stopping. Its page shows when it has stopped.',
+  serves: 'The Supervisor now serves another team, so it was not stopped.',
+  unproven: 'The Supervisor still runs, or its state is unknown.',
+}
+
+/** After the removal, on fresh facts: its owner can have restarted it, or it can serve another team by now. */
+async function stopAfterRemoval(actorId: number): Promise<keyof typeof STOP_RESULTS> {
+  try {
+    const [latest] = (await listSupervisorSessions()).filter((row) => row.actor_id === actorId).sort((a, b) => b.id - a.id)
+    if (latest?.state === 'running' && latest.serves?.length) return 'serves'
+    const { state } = latest?.state === 'running' ? await stopSupervisor(latest.id) : latest
+    return state === 'stopped' || state === 'stopping' ? state : 'unproven'
+  } catch {
+    return 'unproven'
+  }
+}
 
 export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDirectorsPanelProps) {
   const { mode, role } = usePermissions()
@@ -36,6 +77,9 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [lastDirector, setLastDirector] = useState(false)
+  const [lastTeam, setLastTeam] = useState<LastTeam>(null)
+  const lastTeamRead = useRef(0)
+  const [removed, setRemoved] = useState<{ name: string; result: keyof typeof STOP_RESULTS } | null>(null)
 
   useEffect(() => {
     if (hash === '#directors') section.current?.scrollIntoView?.({ block: 'start' })
@@ -54,6 +98,9 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
   const collapsed = collapsible && !expanded
   const signedInUserId = mode === 'session' ? me?.user_id : undefined
   const selfRemoval = removing != null && removing.user_id === signedInUserId
+  const lonely = typeof lastTeam === 'object' ? lastTeam : null
+  // The factory checks it again: only the owner and an admin with a personal sign-in may stop a Supervisor.
+  const canStop = selfRemoval || (mode === 'session' && role === 'admin')
 
   function directorName(director: TeamDirector) {
     const user = read.users?.find(({ id }) => id === director.user_id)
@@ -91,13 +138,17 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
     setError(null)
     setLastDirector(false)
     setRemoving(director)
+    setLastTeam('reading')
+    const read = ++lastTeamRead.current
+    void supervisorOnlyHere(director.user_id, presetId).then((found) => { if (read === lastTeamRead.current) setLastTeam(found) })
   }
 
-  function confirmRemoval() {
-    if (!removing || !canRemove || pending) return
-    void mutate((credential) => {
+  function confirmRemoval(stopActor?: number) {
+    if (!removing || !canRemove || pending || lastTeam === 'reading') return
+    void mutate(async (credential) => {
       directorPermission.assertAllowed()
-      return removeTeamDirector(presetId, removing.user_id, credential)
+      await removeTeamDirector(presetId, removing.user_id, credential)
+      if (stopActor !== undefined) setRemoved({ name: directorName(removing), result: await stopAfterRemoval(stopActor) })
     }, 'Remove a team Director')
   }
 
@@ -192,17 +243,38 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
                 : 'This user will no longer be able to launch, pause or stop this team as a Director.'}
             </DialogDescription>
           </DialogHeader>
+          {lastTeam === 'reading' ? <p role="status" className="text-sm text-muted-foreground">Reading their Supervisor…</p>
+            : lastTeam === 'unknown' ? <p className="text-sm">Synth City could not check whether a Supervisor keeps running after this removal.</p>
+              : lonely && <p className="text-sm">
+                {selfRemoval ? 'Your' : 'Their'} Supervisor serves only this team. After the removal it serves no team, but it keeps running and its owner can still type to it.
+                {!canStop && ' Its owner or an admin can stop it on the Supervisor page.'}
+              </p>}
           {error && <div role="alert" className="space-y-1 rounded-md bg-destructive/10 p-3 text-sm">
             <p className="font-medium text-destructive">{error}</p>
             {lastDirector && <p>Add another Director before continuing. Nothing was changed.</p>}
           </div>}
-          <DialogFooter>
+          <DialogFooter className="gap-2 sm:flex-wrap sm:space-x-0">
             <Button type="button" variant="outline" disabled={pending} onClick={closeRemoval}>Cancel</Button>
-            <Button type="button" variant="destructive" disabled={pending}
+            {lonely && canStop && <Button type="button" variant="destructive" disabled={pending}
               aria-disabled={!canRemove || undefined} aria-describedby={canRemove ? undefined : noticeId}
-              onClick={confirmRemoval}>
+              onClick={() => confirmRemoval(lonely.actor_id)}>Remove and stop the Supervisor</Button>}
+            <Button type="button" variant="destructive" disabled={pending || lastTeam === 'reading'}
+              aria-disabled={!canRemove || undefined} aria-describedby={canRemove ? undefined : noticeId}
+              onClick={() => confirmRemoval()}>
               {pending ? 'Removing…' : selfRemoval ? 'Remove myself' : 'Remove Director'}
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>}
+      {removed && <Dialog open onOpenChange={(open) => { if (!open) setRemoved(null) }}>
+        <DialogContent className={cn(MODAL_SIZES.SM, 'w-[calc(100%_-_2rem)] max-w-[520px] rounded-lg')}>
+          <DialogHeader>
+            <DialogTitle className="break-words">{removed.name} is removed as a Director</DialogTitle>
+            <DialogDescription>{STOP_RESULTS[removed.result]}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="items-center gap-2 sm:space-x-0">
+            <Link to="/supervisor" className="text-sm underline underline-offset-4">Open the Supervisor page</Link>
+            <Button type="button" onClick={() => setRemoved(null)}>Close</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>}

@@ -16,22 +16,24 @@ from uuid import uuid4
 from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app import database
 from app.config import settings
 from app.database import get_db
 from app.main import app
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, FactoryUser, MailExternalActor, OperationsFinding,
-    SupervisorSession, TeamDirector,
+    AgentTeamPreset, AgentTeamSlot, ConversationMessage, FactoryAuditEvent, FactoryUser, MailExternalActor,
+    OperationsFinding, SupervisorSession, TeamDirector, UserSession,
 )
 from app.services.agent_bridge import spawn
+from app.services.conversation import notices
 from app.services.providers import get_provider
 from app.services.providers.base import SpawnCommandOptions
 from app.services.supervisor_sessions import service
 from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.auth_clients import gated_app
+from tests.conversation.conftest import link
 from tests.supervisor_sessions.test_launch import (
     ASKS, _api, _charter, _launch, _model_slot, _owned_binding, env as env,
 )
@@ -673,41 +675,6 @@ async def test_claude_record_reader_stays_with_exact_project_and_id(tmp_path, mo
     assert reader.claude_session_exists(str(checkout), record_id)
 
 
-async def test_api_stop_is_owner_only_with_emergency_exception(env, monkeypatch, signin_config):
-    row = await _launch(env)
-    probe = _fake_runtime(env, row, monkeypatch)
-    original_stop, original_restart = service.stop, service.restart
-
-    async def stop_with_fake(db, principal, session_id):
-        return await original_stop(db, principal, session_id, probe=probe, spawner=env.spawner)
-
-    async def restart_with_fake(db, principal, session_id, request):
-        return await original_restart(db, principal, session_id, request, probe=probe, spawner=env.spawner)
-
-    async def fixture_db():
-        async with env.sessions() as db:
-            yield db
-
-    monkeypatch.setattr(service, "stop", stop_with_fake)
-    monkeypatch.setattr(service, "restart", restart_with_fake)
-    monkeypatch.setitem(app.dependency_overrides, get_db, fixture_db)
-    async with env.sessions() as db:
-        nonowner = await create_session(db, 2, "browser", None)
-        await db.commit()
-    url = f"/api/v1/supervisor-sessions/{row.id}"
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        refusal = await client.post(f"{url}/stop", headers={"X-Synth-City-User-Session": nonowner})
-        assert refusal.status_code == 403 and refusal.json()["detail"] == "supervisor_session_not_owner"
-        assert not env.spawner.kills
-        emergency = {"X-Synth-City-Operator-Token": signin_config.operator_token}
-        assert (await client.post(f"{url}/restart", headers=emergency, json={"mode": "plain"})).status_code == 403
-        response = await client.post(f"{url}/stop", headers=emergency)
-        assert response.status_code == 200 and response.json()["state"] == "stopped"
-    async with env.sessions() as db:
-        evidence = await db.scalar(select(FactoryAuditEvent).where(FactoryAuditEvent.event_kind == "supervisor_session.stop"))
-        assert evidence.sanitized_reason == "break_glass"
-
-
 @pytest_asyncio.fixture
 async def phones(env, mobile_config, monkeypatch):
     """The real app, the owner's and an admin's consenting phones, and a fake process behind the session service."""
@@ -780,6 +747,117 @@ async def test_control_with_an_operator_key_is_refused(phones, env, monkeypatch,
         assert (await db.get(SupervisorSession, row.id)).state == "running"
     # The key alone keeps its emergency stop.
     assert (await client.post(f"{SESSIONS}/{row.id}/stop", headers=key)).status_code == 200
+
+
+CALLERS = {  # who asks: their user, the client of their sign-in, and the reason in the audit trail or None for a refusal
+    "owner": (1, "browser", "owner_stop"), "owner's phone": (1, "mobile", "owner_stop"),
+    "admin": (2, "browser", "admin_stop"), "admin's terminal client": (2, "device", "admin_stop"),
+    "admin's phone": (2, "mobile", None), "member": (3, "browser", None), "Director of the team": (4, "browser", None),
+    "emergency key": (None, None, "break_glass"),
+}
+
+
+async def _sign_in(env, user_id, client, control=True):
+    async with env.sessions.begin() as db:
+        token = await create_session(db, user_id, client, None, supervisor_control=control and client == "mobile")
+    return {USER_SESSION_HEADER: token}
+
+
+@pytest.mark.parametrize("caller", CALLERS)
+async def test_who_may_stop_a_supervisor(phones, env, monkeypatch, signin_config, caller):
+    """Through the real sign-in and routes. Only an admin's stop names the admin and tells the owner in the chat."""
+    client, _, _, runtime = phones
+    user_id, kind, reason = CALLERS[caller]
+    row = await _run_as(runtime, env, monkeypatch, (await _launch(env)).id)
+    async with env.sessions.begin() as db:
+        db.add_all([FactoryUser(id=4, display_name="Second Director", role="member"),
+                    link(1, actor_id=row.actor_id), link(2, actor_id=row.actor_id, receives_unprompted=True)])
+        await db.flush()
+        db.add(TeamDirector(preset_id=1, user_id=4))
+    key = {"X-Synth-City-Operator-Token": signin_config.operator_token}
+    headers = key if user_id is None else await _sign_in(env, user_id, kind)
+
+    if user_id != 1:  # the start of a new process stays with the owner
+        answer = await client.post(f"{SESSIONS}/{row.id}/restart", headers=headers, json={"mode": "plain"})
+        assert answer.status_code == 403 and not env.spawner.kills
+    answer = await client.post(f"{SESSIONS}/{row.id}/stop", headers=headers)
+
+    by_admin = user_id if reason == "admin_stop" else None
+    if reason is None:
+        assert (answer.status_code, answer.json()["detail"]) == (403, "supervisor_session_not_owner")
+    else:
+        assert (answer.status_code, answer.json()["state"]) == (200, "stopped")
+        assert answer.json()["stopped_by_admin_id"] == by_admin
+    listed = (await client.get(SESSIONS, headers=await _sign_in(env, 1, "browser"))).json()
+    assert [(item["state"], item["stopped_by_admin_id"]) for item in listed] == [
+        ("stopped" if reason else "running", by_admin)]
+    assert env.spawner.kills == ([(row.tmux_session, True)] if reason else [])
+    async with env.sessions() as db:
+        events = (await db.execute(select(
+            FactoryAuditEvent.event_kind, FactoryAuditEvent.sanitized_reason, FactoryAuditEvent.actor_user_id,
+        ).where(FactoryAuditEvent.event_kind.like("supervisor_session.stop%")).order_by(FactoryAuditEvent.id))).all()
+        told = (await db.execute(select(ConversationMessage.link_id, ConversationMessage.body))).all()
+    assert [event[:2] for event in events] == ([
+        ("supervisor_session.stop_requested", reason), ("supervisor_session.stop", reason)] if reason else [])
+    assert user_id is None or {event.actor_user_id for event in events} <= {user_id}
+    assert [(number, "An admin stopped your Supervisor" in body) for number, body in told] == (
+        [(2, True)] if by_admin else [])
+
+
+@pytest.mark.parametrize("lost", ["role", "sign-in", "user"])
+async def test_admin_who_lost_the_right_while_waiting_stops_nothing(phones, env, monkeypatch, lost):
+    """The route guard admitted the admin. The right ends while the request waits for the policy lock."""
+    client, _, _, runtime = phones
+    row = await _run_as(runtime, env, monkeypatch, (await _launch(env)).id)
+    headers, lock = await _sign_in(env, 2, "browser"), service.serialize_policy_write
+
+    async def lose_then_lock(db):
+        async with env.sessions.begin() as other:
+            if lost == "sign-in":
+                await other.execute(update(UserSession).where(UserSession.user_id == 2).values(revoked_at=datetime.utcnow()))
+            else:
+                await other.execute(update(FactoryUser).where(FactoryUser.id == 2).values(
+                    {"role": "member"} if lost == "role" else {"removed_at": datetime.utcnow()}))
+        await lock(db)
+
+    monkeypatch.setattr(service, "serialize_policy_write", lose_then_lock)
+    answer = await client.post(f"{SESSIONS}/{row.id}/stop", headers=headers)
+    assert (answer.status_code, answer.json()["detail"]) == (403, "supervisor_session_not_owner")
+    assert not env.spawner.kills
+
+
+async def test_failed_notice_leaves_the_admins_stop(phones, env, monkeypatch, caplog):
+    client, _, _, runtime = phones
+    row = await _run_as(runtime, env, monkeypatch, (await _launch(env)).id)
+    async with env.sessions.begin() as db:
+        db.add(link(1, actor_id=row.actor_id, receives_unprompted=True))
+    monkeypatch.setattr(notices, "enqueue", AsyncMock(side_effect=OSError("private-path")))
+    answer = await client.post(f"{SESSIONS}/{row.id}/stop", headers=await _sign_in(env, 2, "browser"))
+    assert (answer.status_code, answer.json()["state"], answer.json()["stopped_by_admin_id"]) == (200, "stopped", 2)
+    async with env.sessions() as db:
+        assert (await db.get(SupervisorSession, row.id)).stopped_by_admin_id == 2
+        assert await db.scalar(select(FactoryAuditEvent.actor_user_id).where(
+            FactoryAuditEvent.event_kind == "supervisor_session.stop")) == 2
+        assert await db.scalar(select(ConversationMessage.id)) is None
+    assert "Supervisor stop notice failed (OSError)" in caplog.text and "private-path" not in caplog.text
+
+
+@pytest.mark.parametrize("teams", [[1], [1, 2]])
+async def test_list_names_the_teams_that_a_running_supervisor_serves(phones, env, monkeypatch, teams):
+    """A Director sees the Supervisor of a person only when they direct each of its teams. So the dialog never guesses."""
+    client, owner, admin, _ = phones
+    row = await _launch(env)
+    async with env.sessions.begin() as db:
+        db.add(FactoryUser(id=4, display_name="Second Director", role="member"))
+        await db.flush()
+        db.add(TeamDirector(preset_id=1, user_id=4))
+        if 2 in teams:
+            db.add(TeamDirector(preset_id=2, user_id=1))
+            await db.execute(update(AgentTeamPreset).where(AgentTeamPreset.id == 2).values(supervisor_actor_id=row.actor_id))
+    for headers in (owner, admin):
+        assert [item["serves"] for item in (await client.get(SESSIONS, headers=headers)).json()] == [teams]
+    director = (await client.get(SESSIONS, headers=await _sign_in(env, 4, "browser"))).json()
+    assert [item["serves"] for item in director] == ([[1]] if teams == [1] else [])
 
 
 async def _assert_owner_matching_emergency_restart_denied(env, monkeypatch):

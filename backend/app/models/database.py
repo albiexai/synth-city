@@ -1439,6 +1439,8 @@ class SupervisorSession(Base):
     chat_revision: Mapped[int | None] = mapped_column(Integer)
     # How this session asks for permission (v4.7). None is a session from before v4.7: it asks.
     permission_mode: Mapped[str | None] = mapped_column(String)
+    # The admin who began to stop another person's Supervisor (v4.8). The reconciler can finish that stop.
+    stopped_by_admin_id: Mapped[int | None] = mapped_column(ForeignKey("factory_users.id"))
 
 
 class SupervisorWriterReservation(Base):

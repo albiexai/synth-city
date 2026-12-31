@@ -20,7 +20,10 @@ from sqlalchemy.orm import Session, SessionTransaction
 
 from app import database
 from app.config import listed_permission_modes, settings
-from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope
+from app.models.database import (
+    AgentTeamPreset, AgentTeamSlot, FactoryUser, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope,
+    UserSession,
+)
 from app.services import access_revocation
 from app.services.agent_mail_install_service import (
     MCP_SERVER_NAME, claude_launch_config, codex_mail_launch, ensure_supervisor_mail, shim_path,
@@ -38,9 +41,10 @@ from app.services.principal import Principal
 from app.services.providers.base import SpawnCommandOptions, UnattendedLaunch
 from app.services.providers.launch_contract import PROVIDER_REASONING_EFFORTS
 from app.services.providers.platform_env import build_platform_env
-from app.services.supervisor_ownership import is_active_team_director
+from app.services.supervisor_ownership import is_active_admin, is_active_team_director
 from app.services.supervisor_sessions import writer
 from app.services.team_directors_service import serialize_policy_write
+from app.services.user_sessions import SESSION_END_COLUMNS, session_has_ended
 from app.utils.path_utils import resolve_scope_user
 from app.utils.peer_process import read_proc_stat
 
@@ -649,10 +653,26 @@ async def _proven_ends(db: AsyncSession, user_id: int, probe: PaneProbe) -> set[
     return await asyncio.to_thread(prove)
 
 
+async def _may_stop_as_admin(db: AsyncSession, principal: Principal) -> bool:
+    """An active admin with a live sign-in that is not a phone: a phone's consent covers only its user's own Supervisor.
+
+    The caller holds the policy lock, and may have waited for it. The row locks keep a sign-out and a change of the
+    role out until the commit: the user's row first, then the session, as every other request does.
+    """
+    user_id = principal.user_id
+    await db.execute(select(FactoryUser.id).where(FactoryUser.id == user_id).with_for_update(key_share=True))
+    session = (await db.execute(select(*SESSION_END_COLUMNS).where(
+        UserSession.id == principal.session_id, UserSession.user_id == user_id,
+    ).with_for_update(key_share=True))).one_or_none()
+    return (session is not None and session.client != "mobile" and await is_active_admin(db, user_id)
+            and not session_has_ended(session, datetime.utcnow()))
+
+
 async def _owned_session(
-    db: AsyncSession, principal: Principal, session_id: int, *, allow_emergency: bool = False,
+    db: AsyncSession, principal: Principal, session_id: int, *, to_stop: bool = False,
 ) -> SupervisorSession:
-    emergency = allow_emergency and principal.credential == "emergency_key"
+    """The caller's own session. ``to_stop``: also any session for the emergency key and for an admin."""
+    emergency = to_stop and principal.credential == "emergency_key"
     if not emergency:
         require_user(principal)
     await serialize_policy_write(db)
@@ -660,7 +680,8 @@ async def _owned_session(
     if record is None:
         raise SupervisorSessionError("supervisor_session_missing", 404)
     if not emergency and record.owner_user_id != principal.user_id:
-        raise SupervisorSessionError("supervisor_session_not_owner", 403)
+        if not (to_stop and await _may_stop_as_admin(db, principal)):
+            raise SupervisorSessionError("supervisor_session_not_owner", 403)
     return record
 
 
@@ -677,9 +698,9 @@ async def audit_lifecycle(
 
 async def stop_record(
     db: AsyncSession, record: SupervisorSession, actor: dict, *, probe: PaneProbe, spawner: Spawner,
-    reason: str = "owner_stop",
+    reason: str = "owner_stop", admin_id: int | None = None,
 ) -> SupervisorSession:
-    """Stop a locked record. Persist revocation before signaling the verified pane."""
+    """Stop a locked record. Persist revocation, and the admin who stops it, before signaling the verified pane."""
     if record.state == "stopped":
         return record
     if record.state not in ("running", "stopping"):
@@ -697,6 +718,7 @@ async def stop_record(
     if record.state == "running":
         record.state = "stopping"
         record.end_reason = None
+        record.stopped_by_admin_id = admin_id
         await writer.release_for_session(db, record, now=datetime.utcnow(), actor=actor)
         access_revocation.recheck_after_commit(db)
         await audit_lifecycle(db, record, "stop_requested", actor, reason)
@@ -730,17 +752,36 @@ async def _finish_stop(
     access_revocation.recheck_after_commit(db)
     await audit_lifecycle(db, record, "stop", actor, reason)
     await db.commit()
+    if record.stopped_by_admin_id is not None:
+        await _tell_owner(db, record)
     return record
+
+
+async def _tell_owner(db: AsyncSession, record: SupervisorSession) -> None:
+    """After the commit and in a session of its own, so a failure leaves the stop and the caller's session alone."""
+    from app.services.conversation.notices import tell_admin_stop
+
+    try:
+        async with AsyncSession(db.bind, autoflush=False, expire_on_commit=False) as own, own.begin():
+            await tell_admin_stop(own, record.actor_id, now=datetime.utcnow())
+    except Exception as exc:
+        logger.warning("Supervisor stop notice failed (%s)", type(exc).__name__)
 
 
 async def stop(
     db: AsyncSession, principal: Principal, session_id: int, *,
     probe: PaneProbe = PaneProbe(), spawner: Spawner = spawn,
 ) -> SupervisorSession:
-    record = await _owned_session(db, principal, session_id, allow_emergency=True)
-    reason = "break_glass" if principal.credential == "emergency_key" else "owner_stop"
+    record = await _owned_session(db, principal, session_id, to_stop=True)
+    admin_id = None
+    if principal.credential == "emergency_key":
+        reason = "break_glass"
+    elif record.owner_user_id == principal.user_id:
+        reason = "owner_stop"
+    else:
+        reason, admin_id = "admin_stop", principal.user_id
     actor = audit.derive_actor(actor_kind="operator", via=principal.via)
-    return await stop_record(db, record, actor, probe=probe, spawner=spawner, reason=reason)
+    return await stop_record(db, record, actor, probe=probe, spawner=spawner, reason=reason, admin_id=admin_id)
 
 
 def _verified_resume(record: SupervisorSession, records: HarnessRecords) -> str:

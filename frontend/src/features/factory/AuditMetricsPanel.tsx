@@ -13,7 +13,9 @@ import { fetchAgentTeamPresets } from "@/features/agent-teams/api";
 import { ActivityFeed } from "./ActivityFeed";
 import { AuditSummary } from "./AuditSummary";
 import { metricLabel, tableNotes, tableValue } from "./auditSummary";
-import { buildFeed } from "./auditFeed";
+import { adminStop, buildFeed } from "./auditFeed";
+import { useObservation } from "./reads";
+import type { FactoryUser } from "@/types/users";
 import { OperatorTokenDialog } from "@/features/agent-teams/AutonomyPanel";
 import {
   clearOperatorToken,
@@ -487,7 +489,10 @@ export function AuditMetricsPage() {
   const metrics = metricsResult?.data ?? null;
   const notes = tableNotes(metrics?.metrics ?? []);
   const events = eventsResult?.data.items ?? [];
-  const feed = buildFeed(events, { teams: teamNames, members: memberNames });
+  // Only an admin's stop names a user, so the directory is read only for a page that has one.
+  const users = useObservation<FactoryUser[]>(events.some(adminStop) ? "users" : null, false).data ?? [];
+  const userNames = Object.fromEntries(users.map((user) => [user.id, user.display_name || user.github_login || ""]));
+  const feed = buildFeed(events, { teams: teamNames, members: memberNames, users: userNames });
   const labels = eventsResult?.data.snapshot_labels ?? [];
   const total = eventsResult?.data.total ?? 0;
   const page = eventsResult?.page ?? 1;

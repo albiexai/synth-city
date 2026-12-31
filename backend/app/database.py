@@ -1053,6 +1053,10 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         await conn.execute(text("ALTER TABLE supervisor_sessions ADD COLUMN chat_revision INTEGER"))
     if supervisor_columns and "permission_mode" not in supervisor_columns:
         await conn.execute(text("ALTER TABLE supervisor_sessions ADD COLUMN permission_mode VARCHAR"))
+    if supervisor_columns and "stopped_by_admin_id" not in supervisor_columns:
+        await conn.execute(text(
+            "ALTER TABLE supervisor_sessions ADD COLUMN stopped_by_admin_id INTEGER REFERENCES factory_users (id)"
+        ))
     chat_columns = await _sqlite_columns(conn, "conversation_messages")
     if chat_columns and "thread_id" not in chat_columns:
         await conn.execute(text("ALTER TABLE conversation_messages ADD COLUMN thread_id VARCHAR"))
@@ -1848,6 +1852,10 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(
                     "ALTER TABLE supervisor_sessions ADD COLUMN IF NOT EXISTS permission_mode VARCHAR"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE supervisor_sessions ADD COLUMN IF NOT EXISTS stopped_by_admin_id "
+                    "INTEGER REFERENCES factory_users (id)"
                 ))
                 await conn.execute(text(
                     "ALTER TABLE conversation_messages ADD COLUMN IF NOT EXISTS thread_id VARCHAR"

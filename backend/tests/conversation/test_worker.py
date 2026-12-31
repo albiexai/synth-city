@@ -24,7 +24,9 @@ from app.models.database import (
 )
 from app.services.conversation import channels, outbound, states, store, worker
 from app.services.conversation.authority import cancel_for
-from app.services.supervisor_sessions import chat_delivery, pane_hub, writer
+from app.services.principal import Principal
+from app.services.supervisor_sessions import chat_delivery, pane_hub, service, writer
+from app.services.user_sessions import create_session
 from tests.conversation.conftest import ACTOR, link
 from tests.supervisor_sessions.test_chat_delivery import PERMISSION, Terminal, layout as layout, operation_limit
 from tests.supervisor_sessions.test_chat_screen import TEXTS
@@ -636,6 +638,33 @@ async def test_replaced_pane_gets_nothing(desk, step, changed):
     await desk.tick()
     assert await desk.end() == WAITS
     assert desk.terminal.pasted == [] and desk.terminal.steps == ["read"] * step
+
+
+@pytest.mark.parametrize("by", ["owner", "admin"])
+@pytest.mark.parametrize(("step", "end"), [(2, "waiting"), (3, "may_not_have_arrived")], ids=["before", "after the paste"])
+async def test_a_stop_during_a_delivery_has_the_same_end_for_owner_and_admin(desk, by, step, end):
+    """#3564. Nothing more is typed, the writer is released, and a message that was not pasted waits."""
+    await desk.receive()
+    name, states = service.session_name(running()), []
+    await desk.change(SupervisorSession, tmux_session=name)
+    async with desk.sessions.begin() as db:
+        db.add(FactoryUser(id=2, display_name="Admin", role="admin"))
+        await db.flush()
+        await create_session(db, 2, "browser", None)
+    panes = {name: [("%7", 4242)]}
+    probe = SimpleNamespace(
+        boot_id=lambda: "boot", panes=lambda: panes, process_matches=lambda pid, start: (pid, start) == (4242, "1234"))
+    spawner = SimpleNamespace(kill_session=lambda name, *, supervisor: {"killed": panes.pop(name) is not None})
+    caller = Principal(1, "member", "session", "api") if by == "owner" else Principal(2, "admin", "session", "api", session_id=1)
+
+    async def stop():
+        async with desk.sessions() as db:
+            states.append((await service.stop(db, caller, 1, probe=probe, spawner=spawner)).state)
+
+    desk.terminal.at["read", step] = stop
+    await desk.tick()
+    assert (states, (await desk.end())[0]) == (["stopped"], end)
+    assert "Enter" not in desk.terminal.steps and len(desk.terminal.pasted) == step - 2
 
 
 async def test_no_transaction_is_open_during_tmux_work(desk):

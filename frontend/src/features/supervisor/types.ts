@@ -18,6 +18,10 @@ export interface SupervisorSession {
   started_at: string | null
   ended_at: string | null
   end_reason: string | null
+  /** The admin who stopped another person's Supervisor. */
+  stopped_by_admin_id?: number | null
+  /** The teams that a running Supervisor acts for now. An empty list: it runs, but it serves no team. */
+  serves?: number[] | null
   /** What the caller may do in the terminal: the owner types, a watcher only watches. */
   my_role: 'type' | 'watch'
   /** Hints for the owner. The restart itself checks again and can still refuse. */
