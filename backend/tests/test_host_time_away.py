@@ -11,11 +11,12 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy import event, select, text, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.v1.operations import get_host_report
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, Base, FactoryInstance, GithubAttemptScopeRevision, GithubWorkItem, HostGap,
     HostGapTeam, HostReading, MailAgentSession, MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
@@ -1084,3 +1085,25 @@ async def test_host_deadlines_wait_for_unstored_credit_and_do_not_repeat_it(away
     controller._host_pending.append((previous, host.now))  # retry after the commit succeeded but its result was lost
     await controller.check()
     assert (await end_times_of(session))["approved"] == before["approved"] + timedelta(seconds=30)
+
+
+async def test_the_report_says_which_teams_still_need_a_start(away_db, host):
+    """The rule of the 24-hour reminder: automatic work is on, or there is open work now (#3454)."""
+    session, _ = away_db
+    cases = {  # team: (its setup, its Leader answered, needs_start)
+        "started": ({"autonomy": True}, True, False), "automatic work": ({"autonomy": True}, False, True),
+        "open work": ({"work": "dispatched"}, False, True), "work is done": ({"work": "merged"}, False, False),
+        "not in use": ({}, False, False),
+    }
+    teams = {name: await add_team(session, **setup) for name, (setup, _, _) in cases.items()}
+    await run(session, host)
+    host.restart(HOUR)
+    controller = await run(session, host)
+    for name, (_, answered, _) in cases.items():
+        if answered:
+            await answer(session, teams[name].leader, host.now.wall)
+    await controller.check()
+    async with session() as db:
+        report = await get_host_report(Response(), db)
+    assert {row["preset_id"]: row["needs_start"] for row in report["gap_teams"]} == {
+        teams[name].id: needed for name, (_, _, needed) in cases.items()}

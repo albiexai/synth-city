@@ -4,6 +4,7 @@ import 'attention_preview.dart';
 import 'blue_hour.dart';
 import 'campaign_headline.dart';
 import 'campaign_title.dart';
+import 'factory_client.dart' show hostStaleAfter;
 import 'overview_status_strip.dart';
 import 'overview_controller.dart';
 import 'read_components.dart';
@@ -41,7 +42,10 @@ class OverviewDashboard extends StatelessWidget {
       final wait = controller.retryIn();
       final limited = wait > Duration.zero;
       final canRefresh = controller.canRefresh && !limited;
-      Future<void> refresh() => VisibleRefresh.manual(context);
+      Future<void> refresh() {
+        controller.readHostAgain();
+        return VisibleRefresh.manual(context);
+      }
       final rateMessage = limited
           ? 'Rate limited · retry after ${compactLocalTime(context, controller.now().add(wait))} (local)'
           : null;
@@ -128,6 +132,7 @@ class OverviewDashboard extends StatelessWidget {
                       );
                     },
                   ),
+                  if (controller.hostShown) _HostSection(controller),
                   if (controller.headlines.isNotEmpty ||
                       controller.campaignRefusal != null ||
                       controller.discovery != CampaignDiscovery.current) ...[
@@ -269,6 +274,50 @@ class OverviewDashboard extends StatelessWidget {
         const Text('Campaign work counts unknown'),
     ];
   }
+}
+
+class _HostSection extends StatelessWidget {
+  const _HostSection(this.controller);
+  final OverviewController controller;
+
+  @override
+  Widget build(BuildContext context) => ReadAgeClock(
+    time: controller.hostRead ?? controller.now(),
+    observedAt: controller.hostRead ?? controller.now(),
+    clock: controller.now,
+    builder: (context, now) {
+      final host = controller.host;
+      final read = controller.hostRead;
+      final old = read != null && now.difference(read) >= hostStaleAfter;
+      final current = !controller.hostFailed && !old;
+      final lines = [
+        if (controller.hostFailed) 'The host state could not be read.',
+        if (!controller.hostFailed && old) 'The state of the host is not known',
+        if (host != null && !host.supported)
+          'This controller does not report the host. Update it to v4.8.'
+        else if (host != null) ...[
+          if (!current) 'Read at ${compactLocalTime(context, read!)}:',
+          if (current && host.problems.isEmpty) 'Host healthy',
+          ...host.problems,
+          if (host.away case final away?)
+            'Last away: ${compactLocalTime(context, away.from)} to '
+                '${compactLocalTime(context, away.to)}. ${away.why}',
+          if (host.notStarted.isNotEmpty) 'Not started yet: ${host.notStarted.join(', ')}',
+        ],
+      ];
+      return Semantics(
+        container: true,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const _SectionHeading('Host'),
+            for (final line in lines)
+              Padding(padding: const EdgeInsets.only(bottom: 6), child: Text(line)),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 class _SectionHeading extends StatelessWidget {

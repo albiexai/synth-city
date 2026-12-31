@@ -118,6 +118,20 @@ def _read_note(values, observed_at) -> tuple[dict, Clocks] | None:
     return values, before
 
 
+async def teams_in_use(db, preset_ids) -> dict[int, set]:
+    """Those of these teams that are in use, each with the slots that own its open work.
+
+    In use: automatic work is on, or there is open work now. The reminder and the report use this one rule.
+    """
+    found = {preset: set() for preset in await db.scalars(select(AgentTeamPreset.id).where(
+        AgentTeamPreset.id.in_(preset_ids), AgentTeamPreset.autonomy_enabled.is_(True)))}
+    for preset, owner in await db.execute(select(TeamGithubScope.preset_id, GithubWorkItem.owner_slot_id).join(
+            GithubWorkItem, GithubWorkItem.scope_id == TeamGithubScope.id).where(
+            TeamGithubScope.preset_id.in_(preset_ids), GithubWorkItem.dispatch_status.in_(_LIVE_ATTEMPT_STATUSES))):
+        found.setdefault(preset, set()).add(owner)
+    return found
+
+
 class TimeAway:
     def __init__(self, sessions, clocks=read_clocks) -> None:
         self._sessions, self._clocks = sessions, clocks
@@ -373,10 +387,8 @@ class TimeAway:
         for _, group in groupby(waiting, key=lambda entry: entry[2].id):
             rows = list(group)
             team = rows[0][2]
-            owners = set(await db.scalars(select(GithubWorkItem.owner_slot_id).join(
-                TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
-                TeamGithubScope.preset_id == team.id, GithubWorkItem.dispatch_status.in_(_LIVE_ATTEMPT_STATUSES))))
-            if await self._answers(db, team, owners, rows[-1][0].seen):
+            in_use = await teams_in_use(db, [team.id])
+            if await self._answers(db, team, in_use.get(team.id, set()), rows[-1][0].seen):
                 for row, _, _ in rows:
                     row.started_at, row.seen = now.wall, {}
                 started_ids.add(team.id)
@@ -384,7 +396,7 @@ class TimeAway:
             reminded = any(row.reminder == "sent" for row, _, _ in rows)
             for row, gap, _ in rows:
                 if row.reminder is None and self._earlier + now.boot - row.elapsed >= REMIND_SECONDS:
-                    needed = not reminded and (team.autonomy_enabled or bool(owners))
+                    needed = not reminded and team.id in in_use
                     reminded |= needed
                     sent = needed and self._tell(db, "host_team_not_started", gap, team)
                     row.reminder = "sent" if sent else "not_needed"

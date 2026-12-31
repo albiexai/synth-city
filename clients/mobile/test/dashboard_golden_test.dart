@@ -19,6 +19,22 @@ const _historyScreens = ['finished_campaign', 'retrospective', 'not_recorded'];
 // Use fixed local wall times so timezone differences cannot move card dates.
 final _now = DateTime(2026, 12, 4, 10, 15);
 
+Map<String, Object?> _hostProblems() => hostReport(_now, {
+  'current_levels': [
+    {'source_key': '8:1', 'reason': 'free_space', 'level': 'critical'},
+  ],
+  'current_holds': {'restoring': false, 'held': [['8:1', 'free_space']]},
+  'gaps': [
+    {
+      'id': 1,
+      'kind': 'computer',
+      'started_at': hostTime(DateTime(2026, 12, 3, 22, 5)),
+      'ended_at': hostTime(DateTime(2026, 12, 4, 6, 30)),
+    },
+  ],
+  'gap_teams': [{'gap_id': 1, 'preset_id': 7, 'needs_start': true}],
+});
+
 final class _Seed implements FactoryTransport {
   _Seed(this.screen);
   final String screen;
@@ -65,6 +81,13 @@ final class _Seed implements FactoryTransport {
     if (screen == 'stale' && uri.path.endsWith('/work-items')) {
       if (hasWork) return const FactoryResponse(503, []);
       hasWork = true;
+    }
+    if (screen == 'overview_host') {
+      if (uri.path == '/api/v1/auth/me') return ok({'role': 'admin'});
+      if (uri.path == '/api/v1/agent-teams/presets') {
+        return ok({'presets': [{'id': 7, 'name': 'Release crew'}]});
+      }
+      if (uri.path == '/api/v1/health/host') return hostReply(_hostProblems(), _now);
     }
     final stamp = _now.toUtc().toIso8601String();
     if (_historyScreens.contains(screen) && uri.path == '/api/v1/factory/campaigns') {
@@ -239,6 +262,7 @@ void main() {
     for (final (screen, scale) in [
       for (final screen in [
         'overview',
+        'overview_host',
         'work',
         'item',
         'picker',
@@ -260,6 +284,7 @@ void main() {
         (screen, 1.0),
       for (final screen in [
         'overview',
+        'overview_host',
         'work',
         'item',
         'picker',
@@ -308,15 +333,14 @@ void main() {
           });
 
           const frame = ValueKey('golden-frame');
+          final client = FactoryClient(transport: _Seed(screen), now: () => _now);
+          if (screen == 'overview_host') {
+            await client.authMe(PhoneSession(Uri.parse('http://127.0.0.1:18765'), 'token'));
+          }
           await t.pumpWidget(
             RepaintBoundary(
               key: frame,
-              child: SynthMobile(
-                client: FactoryClient(
-                  transport: _Seed(screen),
-                  now: () => _now,
-                ),
-              ),
+              child: SynthMobile(client: client),
             ),
           );
           await t.pumpAndSettle();
@@ -408,6 +432,13 @@ void main() {
             // Prove the campaign remains reachable, then capture the entry view.
             Scrollable.of(t.element(headline)).position.jumpTo(0);
             await t.pumpAndSettle();
+          }
+          if (screen == 'overview_host') {
+            final last = find.text('Not started yet: Release crew');
+            await t.scrollUntilVisible(last, 200);
+            await Scrollable.ensureVisible(t.element(last), alignment: 1);
+            await t.pumpAndSettle();
+            expect(find.text('Main disk is almost full (holds new work)'), findsOneWidget);
           }
           if (screen == 'overview') {
             final work = find.text('Work · Sample release');
