@@ -13,6 +13,7 @@ from hashlib import sha256
 
 import httpx
 from sqlalchemy import JSON, Select, and_, exists, func, inspect, select, update
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1305,11 +1306,8 @@ class GithubVerificationService:
                 continue
             revision = None
             try:
-                if item.ack_received_at is None and await db.scalar(select(exists(
-                        select(GithubAttemptScopeRevision.id).where(
-                            GithubAttemptScopeRevision.work_item_id == item.id,
-                            GithubAttemptScopeRevision.dispatch_nonce == item.dispatch_nonce,
-                            GithubAttemptScopeRevision.origin_kind == "scope_amendment")))):
+                stopped = await self._stopping_amendment(db, item)
+                if stopped is not None:
                     # A stopped amendment cannot advance old source through CI.
                     # Only an external merge or eligible superseded path is observed.
                     await self._settle_merged_revision(
@@ -1318,6 +1316,7 @@ class GithubVerificationService:
                     if inspect(item).unloaded:
                         await db.refresh(item)
                     await self._observe_superseded_revision(db, scope, item, client)
+                    await self._record_stopped_note(db, item_id, stopped)
                     continue
                 if item.dispatch_status in ("dispatched", "verifying"):
                     revision = await self._active_scope_revision(db, item)
@@ -1440,6 +1439,53 @@ class GithubVerificationService:
         except Exception as exc:
             await recover_session(db, exc, discard=True)
             logger.warning("summary_publication_failed error_type=%s", type(exc).__name__)
+
+    @staticmethod
+    async def _stopping_amendment(db: AsyncSession, item: GithubWorkItem) -> RowMapping | None:
+        """The last scope amendment of the attempt while it stops the item, or ``None`` (#3426).
+
+        An amendment request clears the owner's acknowledgement. The item stays stopped until the owner acknowledges
+        an approved revision. A continuation that came later and is the active revision has replaced the amendment.
+        """
+        if item.ack_received_at is not None:
+            return None
+        row = GithubAttemptScopeRevision
+        attempt = (row.work_item_id == item.id, row.dispatch_nonce == item.dispatch_nonce)
+        amendment = (await db.execute(
+            select(row.id, row.revision, row.status, row.dispatch_nonce)
+            .where(*attempt, row.origin_kind == "scope_amendment").order_by(row.revision.desc()).limit(1)
+        )).mappings().first()
+        if amendment is None or await db.scalar(select(exists(select(row.id).where(
+                *attempt, row.revision == item.active_scope_revision, row.revision > amendment["revision"],
+                row.approved_at.is_not(None), row.acknowledged_at.is_not(None))))):
+            return None
+        return amendment
+
+    @staticmethod
+    async def _record_stopped_note(db: AsyncSession, item_id: int, amendment: RowMapping) -> None:
+        """Say on the item why it waits, once per state. A superseded revision keeps its own, more exact reason."""
+        status = amendment["status"]
+        reason = {
+            "proposed": "waits for the Leader's decision.",
+            "approved": "waits for the owner's acknowledgement.",
+        }.get(status, f"was {status}. A new approved revision and the owner's acknowledgement are required.")
+        note = f"Checks and merge are stopped: scope amendment revision {amendment['revision']} {reason}"
+        row = GithubAttemptScopeRevision
+        stopped = (
+            GithubWorkItem.id == item_id, GithubWorkItem.dispatch_nonce == amendment["dispatch_nonce"],
+            GithubWorkItem.ack_received_at.is_(None),
+            GithubWorkItem.dispatch_status.in_(("dispatched", "verifying", "ready_for_review", "awaiting_human_review")),
+            func.coalesce(GithubWorkItem.status_note, "") != note,
+            exists(select(row.id).where(row.id == amendment["id"], row.status == status)),
+            ~exists(select(row.id).where(
+                row.work_item_id == GithubWorkItem.id, row.dispatch_nonce == GithubWorkItem.dispatch_nonce,
+                row.revision == GithubWorkItem.active_scope_revision, row.status == "superseded")),
+        )
+        if await db.scalar(select(GithubWorkItem.id).where(*stopped)) is None:
+            return
+        await db.execute(update(GithubWorkItem).where(*stopped).values(
+            status_note=note, updated_at=datetime.utcnow()).execution_options(synchronize_session=False))
+        await db.commit()
 
     async def _reconcile_escalated_merges(
         self,
