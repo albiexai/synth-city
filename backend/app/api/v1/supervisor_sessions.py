@@ -53,6 +53,9 @@ def _launch_refusal(exc: service.SupervisorSessionError) -> JSONResponse:
 router = APIRouter()
 logger = logging.getLogger(__name__)
 _terminal_tickets = TerminalTokenStore(digest_keys=True)
+# How long an old client can hold the size of the pane, and how often to look whether it left (#3563).
+OLD_VIEWER_SECONDS = 60
+RESIZE_RETRY_SECONDS = 5
 _terminal_purposes: dict[str, SupervisorTerminalPurpose] = {"watch": "supervisor_watch", "type": "supervisor_type"}
 _terminal_connections: dict[str, "_TerminalConnection"] = {}
 _TERMINAL_CLOSE_SECONDS = 5
@@ -308,7 +311,7 @@ async def _close_terminal(websocket: WebSocket, code: int, reason: str) -> None:
 class _TerminalConnection:
     def __init__(
         self, socket: WebSocket, session: SupervisorSession, principal: TicketPrincipal, purpose: writer.TerminalMode,
-        connection_id: str,
+        connection_id: str, *, knows_sizes: bool = False,
     ) -> None:
         self.socket = socket
         self.session = session
@@ -322,6 +325,11 @@ class _TerminalConnection:
         self.other_terminal_busy = False
         self.batch = InputBatch()
         self.heartbeat_at: float | None = None
+        self.knows_sizes = knows_sizes
+        # The size that the person who types wants, since when, and when to ask for it (#3563).
+        self.wanted_size: tuple[int, int] | None = None
+        self.wanted_since = 0.0
+        self.resize_at: float | None = None
         self.access = access_revocation.LiveConnection(
             self.id, principal, session.pane_id, session.pane_pid, session.pane_proc_start,
             purpose == "type", self.revoke, supervisor_session_id=session.id,
@@ -354,6 +362,7 @@ class _TerminalConnection:
     def clear_writer(self) -> None:
         self.reservation = None
         self.heartbeat_at = None
+        self.wanted_size = self.resize_at = None
         self.batch = InputBatch()
 
     def writer_lost(self) -> None:
@@ -441,12 +450,40 @@ class _TerminalConnection:
         except pane_hub.PaneBusy:
             self.offer({"type": "pane_busy"})
 
+    def want_size(self, *size: object) -> None:
+        if self.reservation is None or not all(type(side) is int and side > 0 for side in size):
+            return
+        now = asyncio.get_running_loop().time()
+        if self.wanted_size is None:
+            self.wanted_since = now
+        self.wanted_size, self.resize_at = size, now
+
+    async def resize(self) -> None:
+        """An old client that is connected holds the size, but not for longer than its time."""
+        clock = asyncio.get_running_loop().time
+        reservation = await self.hold()
+        if reservation is None or self.wanted_size is None:
+            return
+        limit = self.wanted_since + OLD_VIEWER_SECONDS
+        try:
+            done = await self.hub.resize(reservation, *self.wanted_size, end_old_viewers=clock() >= limit)
+        except writer.WriterLost:
+            self.writer_lost()
+            return
+        if self.reservation is not reservation:
+            return  # displaced meanwhile: nothing is wanted any more
+        if done:
+            self.wanted_size = self.resize_at = None
+        else:
+            self.resize_at = min(limit, clock() + RESIZE_RETRY_SECONDS)
+
     async def receive(self) -> None:
         clock = asyncio.get_running_loop().time
         incoming = asyncio.create_task(self.socket.receive())
         try:
             while not self.ended.done():
-                deadlines = [due for due in (self.heartbeat_at, self.batch.next_flush_at) if due is not None]
+                deadlines = [due for due in (self.heartbeat_at, self.batch.next_flush_at, self.resize_at)
+                             if due is not None]
                 timeout = max(0, min(deadlines) - clock()) if deadlines else None
                 done, _ = await asyncio.wait((incoming,), timeout=timeout)
                 if done:
@@ -462,6 +499,8 @@ class _TerminalConnection:
                             self.subscriber.pong()
                         elif control["type"] == "mode" and isinstance(control.get("readOnly"), bool):
                             await self.set_mode(control["readOnly"])
+                        elif control["type"] == "resize":
+                            self.want_size(control.get("cols"), control.get("rows"))
                     elif await self.hold(typing=True):
                         data = message.get("bytes") or text.encode()
                         items, notice = self.batch.feed(data, now=clock())
@@ -471,6 +510,8 @@ class _TerminalConnection:
                 if self.heartbeat_at is not None and clock() >= self.heartbeat_at and await self.hold():
                     self.heartbeat_at = clock() + writer.WRITER_HEARTBEAT_SECONDS
                 await self.write(self.batch.flush(now=clock()))
+                if self.resize_at is not None and clock() >= self.resize_at:
+                    await self.resize()
         finally:
             incoming.cancel()
             await asyncio.gather(incoming, return_exceptions=True)
@@ -503,7 +544,7 @@ class _TerminalConnection:
             attached = True
             logger.info("Supervisor terminal attach session=%s mode=%s reason=attached", self.session.id, self.purpose)
             self.hub = pane_hub.get_pane_hub(self.session)
-            self.subscriber = await self.hub.subscribe(self.id)
+            self.subscriber = await self.hub.subscribe(self.id, knows_sizes=self.knows_sizes)
             subscribed = True
             if await self.check_access():
                 await self.report_writer_status()
@@ -633,7 +674,8 @@ async def paste_attachment(
 
 
 @router.websocket("/{session_id}/terminal")
-async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"):
+async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch", sizes: str = ""):
+    """``sizes=1`` says that the client follows the size of the pane. Clients before v4.8 do not say it (#3563)."""
     token = token_from_protocol_header(websocket.headers.get("sec-websocket-protocol", ""))
     origin = websocket.headers.get("origin", "")
     if origin and not _is_same_origin(origin, websocket):
@@ -653,6 +695,7 @@ async def terminal(websocket: WebSocket, session_id: int, purpose: str = "watch"
         ):
             connection = _TerminalConnection(
                 websocket, session, principal, "type" if purpose == "type" else "watch", _connection_ref(token),
+                knows_sizes=sizes == "1",
             )
         else:
             connection = None

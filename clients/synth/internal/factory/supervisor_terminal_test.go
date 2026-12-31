@@ -56,7 +56,7 @@ func supervisorTerminal(t *testing.T, wantPurpose string, handler func(ws *webso
 			}
 			io.WriteString(w, `{"token":"`+supervisorTicket+`"}`)
 		case "/api/v1/supervisor-sessions/7/terminal":
-			if r.URL.Query().Get("purpose") != wantPurpose || len(r.URL.Query()) != 1 ||
+			if r.URL.Query().Get("purpose") != wantPurpose || r.URL.Query().Get("sizes") != "1" || len(r.URL.Query()) != 2 ||
 				r.Header.Get("Sec-WebSocket-Protocol") != "deck-terminal."+supervisorTicket || r.Header.Get("Origin") != "http://"+r.Host ||
 				r.Header.Get("X-Synth-City-User-Session") != "" || r.Header.Get("X-Synth-City-Operator-Token") != "" {
 				t.Error("incorrect terminal dial")

@@ -40,14 +40,24 @@ for (const width of [1440, 390]) {
     await page.route('**/api/v1/supervisor-sessions/21/terminal-ticket?purpose=type', (route) =>
       route.fulfill({ json: { token: 'synthetic-supervisor-terminal-ticket' } }))
     const controls: string[] = []
+    const asked: { cols: number; rows: number }[] = []
+    let takesSize = false
     let typed = 0
-    await page.routeWebSocket('**/api/v1/supervisor-sessions/21/terminal?purpose=type', (route) => {
+    await page.routeWebSocket('**/api/v1/supervisor-sessions/21/terminal?purpose=type&sizes=1', (route) => {
       route.send(JSON.stringify({ type: 'size', cols: 80, rows: 24 }))
       route.send(snapshot)
       route.onMessage((data) => {
         const text = data.toString()
         if (text.startsWith('{')) {
-          controls.push(JSON.parse(text).type)
+          const message = JSON.parse(text)
+          controls.push(message.type)
+          if (message.type === 'resize' && takesSize) {
+            asked.push(message)
+            // The limits of the controller.
+            const cols = Math.min(Math.max(message.cols, 80), 200), rows = Math.min(Math.max(message.rows, 24), 60)
+            route.send(JSON.stringify({ type: 'size', cols, rows }))
+            route.send(Buffer.from(`\x1b[0m\x1b[H\x1b[2J${Array.from({ length: rows }, () => '='.repeat(cols)).join('\r\n')}`))
+          }
           if (controls.at(-1) === 'mode') route.send(JSON.stringify({ type: 'mode', readOnly: false }))
           return
         }
@@ -93,7 +103,23 @@ for (const width of [1440, 390]) {
     await terminal.locator('.xterm-helper-textarea').pressSequentially(' again')
     await expect.poll(shown).toEqual(paneRows.with(inputRow - 1, '> hello again'))
     await expectAllRowsInTheBox()
-    expect(controls).toEqual(['mode'])
+    // So far the controller kept 80 by 24. The page asked when typing started and after the change of the window.
+    await expect.poll(() => controls).toEqual(['mode', 'resize', 'resize'])
+
+    // #3563: now the pane takes the size of the window. A drag has many sizes and causes one message.
+    takesSize = true
+    for (const step of [60, 40, 20, 0]) await page.setViewportSize({ width: width + step, height: 960 + step })
+    await expect.poll(() => asked.length).toBe(1)
+    await expect.poll(() => rows.count()).toBe(Math.min(asked[0].rows, 60))
+    expect(asked[0].rows).toBeGreaterThan(30)
+    // 390 pixels hold fewer than 80 columns: 80 stay, and the box scrolls sideways.
+    expect(asked[0].cols > 100).toBe(width === 1440)
+    expect(await expectAllRowsInTheBox()).toBe(width === 390)
+    expect(await terminal.evaluate((section) => section.getBoundingClientRect().height <= section.closest('main')!.clientHeight)).toBe(true)
+    await terminal.scrollIntoViewIfNeeded()
+    await page.screenshot({ path: testInfo.outputPath(`supervisor-terminal-window-size-${width}.png`), animations: 'disabled' })
+    await page.waitForTimeout(700)
+    expect(asked).toHaveLength(1)
   })
 
   for (const theme of ['light', 'dark'] as const) {
@@ -116,7 +142,7 @@ for (const width of [1440, 390]) {
       await page.route('**/api/v1/supervisor-sessions/21/attachments', (route) => route.fulfill({ json: { attachments: [] } }))
       await page.route('**/api/v1/supervisor-sessions/21/terminal-ticket?purpose=type', (route) =>
         route.fulfill({ json: { token: 'synthetic-supervisor-terminal-ticket' } }))
-      await page.routeWebSocket('**/api/v1/supervisor-sessions/21/terminal?purpose=type', (route) => {
+      await page.routeWebSocket('**/api/v1/supervisor-sessions/21/terminal?purpose=type&sizes=1', (route) => {
         socket = route
         route.send(transcript)
         route.onMessage((data) => {
@@ -213,7 +239,7 @@ for (const width of [1440, 390]) {
         ticketPurposes.push(purpose)
         return route.fulfill({ json: { token: 'synthetic-s6d-terminal', ...(purpose === 'type' ? { connection_id: connectionId } : {}) } })
       })
-      await page.routeWebSocket('**/supervisor-sessions/*/terminal?purpose=*', (route) => {
+      await page.routeWebSocket('**/supervisor-sessions/*/terminal?purpose=*&sizes=1', (route) => {
         route.send(transcript)
         route.onMessage((data) => {
           if (typeof data !== 'string' || !data.startsWith('{')) return

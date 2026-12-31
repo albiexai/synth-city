@@ -172,3 +172,36 @@ async def test_restarted_hub_replaces_the_stale_pipe_and_receives_output(server,
         await new_hub.close(1001, "fixture_done", release_writer=False)
     await pane_hub.cleanup_startup(layout, [record])
     assert not stream.path.parent.exists()
+
+
+async def test_real_pane_takes_the_size_and_keeps_it_for_a_new_hub(server, layout, monkeypatch):
+    """#3563: tmux keeps the size, so it is still there after a restart of the controller."""
+    monkeypatch.setattr(pane_hub, "REDRAW_SECONDS", 600)
+    record = await server.start("bound")
+    reservation = SimpleNamespace(id=1, supervisor_session_id=record.id, holder_ref="fixture", holder_kind="terminal")
+
+    def real_size():
+        return tuple(map(int, server.run("display-message", "-p", "-t", record.pane_id,
+                                         "#{pane_width} #{pane_height}").split()))
+
+    async def next_size(viewer):
+        async with asyncio.timeout(3):
+            while isinstance(frame := await viewer.receive(), bytes):
+                pass
+        return frame["cols"], frame["rows"]
+
+    hub = pane_hub.PaneHub(record, layout, session_factory=no_database)
+    try:
+        viewer = await hub.subscribe("viewer")
+        assert await next_size(viewer) == real_size()
+        for wanted, size in (((180, 50), (180, 50)), ((40, 10), (80, 24)), ((150, 45), (150, 45))):
+            assert await hub.resize(reservation, *wanted, end_old_viewers=False)
+            assert await next_size(viewer) == real_size() == size
+    finally:
+        await hub.close(1001, "fixture_done", release_writer=False)
+
+    restarted = pane_hub.PaneHub(record, layout, session_factory=no_database)
+    try:
+        assert await next_size(await restarted.subscribe("viewer")) == (150, 45)
+    finally:
+        await restarted.close(1001, "fixture_done", release_writer=False)

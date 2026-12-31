@@ -44,4 +44,6 @@ it('requests the selected purpose and uses the same purpose on the same-origin W
   expect(socket.host).toBe(window.location.host)
   expect(socket.pathname).toBe('/api/v1/supervisor-sessions/5/terminal')
   expect(socket.searchParams.get('purpose')).toBe('type')
+  // Without it the controller takes this page for an old client (#3563).
+  expect(socket.searchParams.get('sizes')).toBe('1')
 })

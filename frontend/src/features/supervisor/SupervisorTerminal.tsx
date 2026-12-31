@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Eye, Image, Keyboard } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { useTerminal } from '@/features/cc-bridge/useTerminal'
 import { fetchSupervisorTicket, supervisorTerminalUrl } from './api'
 import { SupervisorAttachments } from './SupervisorAttachments'
+import { useWindowSizeWhileTyping, type PaneSize } from './terminalSize'
 import type { SupervisorSession } from './types'
 
 const RECONNECT_DELAY = 2000
@@ -45,6 +46,9 @@ const UNAVAILABLE_TEXT: Readonly<Record<string, string>> = {
 export function SupervisorTerminal({ session, waiting }: { session: SupervisorSession; waiting: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const wrapperRef = useRef<HTMLDivElement>(null)
+  const sectionRef = useRef<HTMLElement>(null)
+  const boxRef = useRef<HTMLDivElement>(null)
+  const paneSize = useRef<PaneSize | null>(null)
   const mayType = session.my_role === 'type'
   const { attachTo, connected, readOnly, focusTerminal } = useTerminal(containerRef, wrapperRef, undefined, {
     canInteract: () => mayType,
@@ -61,6 +65,8 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
   const purpose = mayType ? 'type' : 'watch'
   const id = session.id
   const typing = mayType && !readOnly
+  const sendSize = useCallback((size: PaneSize) => { connection.current?.sendControl({ type: 'resize', ...size }) }, [])
+  useWindowSizeWhileTyping(connected && typing, sectionRef, boxRef, paneSize, sendSize)
   const writerId = connected && typing && writer?.sessionId === id ? writer.id : null
 
   useEffect(() => {
@@ -89,6 +95,11 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
         noResize: true,
         onControl(message) {
           switch (message.type) {
+            case 'size':
+              if (Number(message.cols) > 0 && Number(message.rows) > 0) {
+                paneSize.current = { cols: Number(message.cols), rows: Number(message.rows) }
+              }
+              break
             case 'ping': connection.current?.sendControl({ type: 'pong' }); break
             case 'mode':
               setNotice('')
@@ -170,7 +181,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
     setAttempt((n) => n + 1)
   }
   return <>
-    <section aria-label="Supervisor terminal" className="min-w-0 overflow-hidden rounded-lg border bg-card">
+    <section ref={sectionRef} aria-label="Supervisor terminal" className="min-w-0 overflow-hidden rounded-lg border bg-card">
       {waiting && (
         <div role="status" className="border-b border-warning/40 bg-warning/10 px-4 py-2 text-sm">
           <strong>Waiting for input</strong>
@@ -215,7 +226,7 @@ export function SupervisorTerminal({ session, waiting }: { session: SupervisorSe
       )}
       {/* The box is as high as the rows of the pane. A narrow box scrolls sideways, so the page does not (#3385). */}
       <div ref={wrapperRef} className={cn('min-w-0 bg-[#0c1521] p-3', typing && 'outline-2 -outline-offset-2 outline-primary')}>
-        <div className="overflow-x-auto overflow-y-hidden">
+        <div ref={boxRef} className="overflow-x-auto overflow-y-hidden">
           <div ref={containerRef} className="w-max min-w-full" />
         </div>
       </div>

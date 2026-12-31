@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timedelta
 from threading import Event
+import time
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
@@ -35,9 +36,13 @@ class FixtureHub:
         self.watchers = {}
         self.writes = []
         self.subscriptions = 0
+        self.knows_sizes = []
+        self.resizes = []
+        self.old_viewers = False
 
-    async def subscribe(self, connection_id):
+    async def subscribe(self, connection_id, *, knows_sizes):
         self.subscriptions += 1
+        self.knows_sizes.append(knows_sizes)
         subscriber = self.watchers[connection_id] = pane_hub.Subscriber(asyncio.get_running_loop().time)
         subscriber.offer(b"fixture snapshot")
         return subscriber
@@ -48,6 +53,12 @@ class FixtureHub:
     async def write(self, reservation, items):
         self.writes.extend(items)
         self.watchers[reservation.holder_ref].offer({"type": "fixture_written"})
+
+    async def resize(self, reservation, cols, rows, *, end_old_viewers):
+        self.resizes.append((cols, rows, end_old_viewers))
+        self.old_viewers = self.old_viewers and not end_old_viewers
+        self.watchers[reservation.holder_ref].offer({"type": "fixture_resized", "done": not self.old_viewers})
+        return not self.old_viewers
 
     async def paste_text(self, reservation, text, *, submit, authorize):
         assert await authorize()
@@ -79,8 +90,8 @@ def issue(client, identity, purpose="watch"):
     return response.json()["token"]
 
 
-def connect(client, token, purpose="watch", session_id=1, **kwargs):
-    return client.websocket_connect(f"{PATH}/{session_id}/terminal?purpose={purpose}",
+def connect(client, token, purpose="watch", session_id=1, extra="", **kwargs):
+    return client.websocket_connect(f"{PATH}/{session_id}/terminal?purpose={purpose}{extra}",
                                     subprotocols=[f"{TERMINAL_PROTOCOL_PREFIX}{token}"], **kwargs)
 
 
@@ -120,6 +131,8 @@ async def test_owner_types_only_in_writer_mode_and_disconnect_releases(env, term
         assert mode(socket, False) == {"type": "mode", "readOnly": False}
         assert hub.writes == []
         socket.send_json({"type": "resize", "rows": 24, "cols": 80})
+        assert socket.receive_json() == {"type": "fixture_resized", "done": True}
+        assert hub.resizes == [(80, 24, False)]
         socket.send_bytes(b"fixture input")
         assert socket.receive_json() == {"type": "fixture_written"}
         assert hub.writes == [("text", "fixture input")]
@@ -146,7 +159,8 @@ async def test_watch_ticket_cannot_enter_writer_mode(env, terminal_client):
     assert hub.writes == [] and await current_writers(env) == []
 
 
-async def test_input_rechecks_an_expired_writer_before_forwarding(env, terminal_client):
+@pytest.mark.parametrize("message", [{"bytes": b"fixture discarded"}, {"text": '{"type":"resize","cols":120,"rows":40}'}])
+async def test_input_rechecks_an_expired_writer_before_forwarding(env, terminal_client, message):
     client, hub = terminal_client
     with connect(client, issue(client, headers(env), "type"), "type") as socket:
         socket.receive_bytes()
@@ -155,9 +169,9 @@ async def test_input_rechecks_an_expired_writer_before_forwarding(env, terminal_
             row = (await db.scalars(select(SupervisorWriterReservation))).one()
             row.heartbeat_at = datetime.utcnow() - timedelta(seconds=writer.WRITER_TIMEOUT_SECONDS + 1)
             await db.commit()
-        socket.send_bytes(b"fixture discarded")
+        socket.send({"type": "websocket.receive", **message})
         assert socket.receive_json() == {"type": "writer_lost"}
-    assert hub.writes == [] and await current_writers(env) == []
+    assert hub.writes == hub.resizes == [] and await current_writers(env) == []
 
 
 async def test_busy_owner_tab_and_emergency_takeover(env, terminal_client):
@@ -472,3 +486,81 @@ async def test_type_ticket_needs_control(env, terminal_client):
     ):
         response = client.get(f"{PATH}/1/terminal-ticket", params={"purpose": "type"}, headers=identity)
         assert response.status_code == 403 and response.json() == {"detail": detail}
+
+
+@pytest.mark.parametrize(("extra", "known"), [("&sizes=1", True), ("", False), ("&sizes=0", False), ("&sizes=yes", False)])
+async def test_only_a_client_that_says_so_knows_the_size(env, terminal_client, extra, known):
+    client, hub = terminal_client
+    with connect(client, issue(client, headers(env)), extra=extra) as socket:
+        socket.receive_bytes()
+    assert hub.knows_sizes == [known]
+
+
+async def test_only_the_person_who_types_changes_the_size(env, terminal_client):
+    client, hub = terminal_client
+    size = {"type": "resize", "cols": 120, "rows": 40}
+    owner = headers(env)
+    with connect(client, issue(client, owner)) as watcher, connect(client, issue(client, owner, "type"), "type") as first:
+        watcher.receive_bytes()
+        first.receive_bytes()
+        watcher.send_json(size)
+        assert mode(watcher, True) == {"type": "mode", "readOnly": True}
+        first.send_json(size)  # not typing yet
+        assert mode(first, False) == {"type": "mode", "readOnly": False}
+        with connect(client, issue(client, owner, "type"), "type") as second:
+            second.receive_bytes()
+            assert second.receive_json() == {"type": "writer_status", "busy": True}
+            second.send_json(size)
+            assert mode(second, False) == {"type": "writer_busy", "holder": "the owner's terminal"}
+        for wrong in ({"cols": 120}, {"cols": "120", "rows": 40}, {"cols": 120.5, "rows": 40}, {"cols": True, "rows": 40},
+                      {"cols": 0, "rows": 40}, {"cols": 120, "rows": -1}, {"cols": None, "rows": None}):
+            first.send_json({"type": "resize", **wrong})
+        assert mode(first, True) == {"type": "mode", "readOnly": True}
+        first.send_json(size)  # not typing any more
+        assert mode(first, False) == {"type": "mode", "readOnly": False}
+        assert hub.resizes == []
+        first.send_json(size)
+        assert first.receive_json() == {"type": "fixture_resized", "done": True}
+    assert hub.resizes == [(120, 40, False)]
+
+
+async def test_the_size_waits_for_an_old_client_only_for_its_time(env, terminal_client, monkeypatch):
+    """A drag of the window does not start the time again, and nothing is asked once the size is there."""
+    client, hub = terminal_client
+    assert (routes.OLD_VIEWER_SECONDS, routes.RESIZE_RETRY_SECONDS) == (60, 5)
+    monkeypatch.setattr(routes, "OLD_VIEWER_SECONDS", 0.6)
+    monkeypatch.setattr(routes, "RESIZE_RETRY_SECONDS", 0.1)
+    hub.old_viewers = True
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        started = time.monotonic()
+        for cols in (120, 130):
+            socket.send_json({"type": "resize", "cols": cols, "rows": 40})
+            assert socket.receive_json() == {"type": "fixture_resized", "done": False}
+        while not socket.receive_json()["done"]:
+            pass
+        waited = time.monotonic() - started
+        asked = len(hub.resizes)
+        assert mode(socket, True) == {"type": "mode", "readOnly": True}
+    assert waited >= 0.6 and hub.resizes[-1] == (130, 40, True)
+    assert asked == len(hub.resizes) >= 4 and not any(end for *_, end in hub.resizes[:-1])
+
+
+async def test_a_waiting_size_is_forgotten_when_typing_stops(env, terminal_client, monkeypatch):
+    client, hub = terminal_client
+    monkeypatch.setattr(routes, "RESIZE_RETRY_SECONDS", 0.05)
+    hub.old_viewers = True
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        socket.receive_bytes()
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        socket.send_json({"type": "resize", "cols": 120, "rows": 40})
+        assert socket.receive_json() == {"type": "fixture_resized", "done": False}
+        socket.send_json({"type": "mode", "readOnly": True})
+        while socket.receive_json()["type"] != "mode":
+            pass
+        asked = len(hub.resizes)
+        assert mode(socket, False) == {"type": "mode", "readOnly": False}
+        await asyncio.sleep(0.2)
+        assert mode(socket, True) == {"type": "mode", "readOnly": True}
+        assert len(hub.resizes) == asked

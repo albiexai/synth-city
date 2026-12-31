@@ -1,5 +1,5 @@
 import type { Terminal } from '@xterm/xterm'
-import { act, cleanup, render, renderHook, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useTerminal } from '@/features/cc-bridge/useTerminal'
 import { SupervisorTerminal } from './SupervisorTerminal'
@@ -58,6 +58,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -149,4 +151,71 @@ it.each(['an agent pane', 'a ticketed terminal that may resize'])('still fits %s
   expect(socket.send).toHaveBeenLastCalledWith('{"type":"resize","cols":100,"rows":40}')
   act(() => socket.receive({ type: 'size', cols: 80, rows: 24 }))
   expect([box.term?.cols, box.term?.rows]).toEqual([100, 40])
+})
+
+/** A cell of 8 by 16 pixels. 74 pixels of the section are not the screen, and 14 are for the scrollbar. */
+function layOut(width: number, height: number) {
+  const view = { width, height }
+  const rect = (box: { width: number; height: number }) => ({ ...box, x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON() {} })
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    const screen = { width: (box.term?.cols ?? 80) * 8, height: (box.term?.rows ?? 24) * 16 }
+    return rect(this.classList.contains('xterm-screen') ? screen : { width: view.width, height: screen.height + 74 })
+  })
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => view.width)
+  vi.spyOn(window, 'innerHeight', 'get').mockImplementation(() => view.height)
+  return view
+}
+const sizes = (socket: FixtureSocket) => socket.send.mock.calls.map(([message]) => JSON.parse(message)).filter(({ type }) => type === 'resize')
+async function typingIn(width: number, height: number) {
+  const view = layOut(width, height)
+  render(<SupervisorTerminal session={session} waiting={false} />)
+  const socket = await opened()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  act(() => socket.receive({ type: 'size', cols: 80, rows: 24 }))
+  expect(sizes(socket)).toEqual([]) // it only watches
+  act(() => socket.receive({ type: 'mode', readOnly: false }))
+  return { view, socket }
+}
+const pass = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+
+it.each([['wide', 1454, 874, 180, 50], ['narrow', 374, 474, 45, 25]])('sends the size of a %s window when typing starts', async (_, width, height, cols, rows) => {
+  const { socket } = await typingIn(width, height)
+  expect(sizes(socket)).toEqual([{ type: 'resize', cols, rows }])
+})
+
+it('sends one size after a drag of the window, and none for a size message', async () => {
+  const { view, socket } = await typingIn(1454, 874)
+  act(() => socket.receive({ type: 'size', cols: 180, rows: 50 }))
+  await pass(1000)
+  expect(sizes(socket)).toHaveLength(1)
+
+  for (const width of [1400, 1300, 1200, 1054]) {
+    view.width = width
+    fireEvent(window, new Event('resize'))
+    await pass(299)
+  }
+  expect(sizes(socket)).toHaveLength(1)
+  await pass(1)
+  expect(sizes(socket).slice(1)).toEqual([{ type: 'resize', cols: 130, rows: 50 }])
+  // The controller can answer with another size, such as its limit. The page does not ask again.
+  act(() => socket.receive({ type: 'size', cols: 90, rows: 30 }))
+  act(() => box.resized.forEach((callback) => callback())) // the box grew or shrank with its rows
+  await pass(1000)
+  expect(sizes(socket)).toHaveLength(2)
+})
+
+it.each([
+  ['stops typing', { type: 'mode', readOnly: true }], ['loses the typing right to another tab', { type: 'writer_lost' }],
+])('sends no size after this tab %s', async (_, message) => {
+  const { view, socket } = await typingIn(1454, 874)
+  view.width = 1054
+  fireEvent(window, new Event('resize'))
+  act(() => socket.receive(message))
+  await pass(1000)
+  fireEvent(window, new Event('resize'))
+  await pass(1000)
+  expect(sizes(socket)).toHaveLength(1)
+  // The next time it types, it sends the size of its window again.
+  act(() => socket.receive({ type: 'mode', readOnly: false }))
+  expect(sizes(socket).slice(1)).toEqual([{ type: 'resize', cols: 130, rows: 50 }])
 })
