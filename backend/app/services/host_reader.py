@@ -14,7 +14,6 @@ from pathlib import Path
 from time import monotonic
 
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 
 from app.database import AsyncSessionLocal
 from app.models.database import GithubWorkspace
@@ -73,7 +72,8 @@ class HostReader:
         query, self._query = self._query, None
         try:
             self._workspaces = query.result()
-        except (SQLAlchemyError, OSError) as error:  # a full disk can stop the database; a stopped server is an OSError
+        # All errors: a full disk can stop the database, and the errors of its driver come without a wrapper.
+        except Exception as error:  # noqa: BLE001  (the disks must still be read)
             logger.warning("Host reader: workspaces unavailable: %s", type(error).__name__)
 
     async def _read(self) -> None:

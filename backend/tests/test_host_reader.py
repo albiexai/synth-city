@@ -238,8 +238,12 @@ async def next_values(reader):
     return await values(reader)
 
 
+class DriverError(Exception):
+    """As of a server that starts: neither an OSError nor an error of SQLAlchemy."""
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [ConnectionRefusedError, FileNotFoundError])
+@pytest.mark.parametrize("error", [ConnectionRefusedError, FileNotFoundError, DriverError])
 async def test_a_database_server_that_is_down_leaves_the_last_known_folders(controller, error):
     reader, failed = controller(), []
 
