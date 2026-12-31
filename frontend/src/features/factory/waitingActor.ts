@@ -10,10 +10,15 @@ export function waitingActorLabel(actor: string): string {
   return actor;
 }
 
+const SAID_BY_SUMMARY = [
+  "dependency_hold", "other_factory_label",
+  "queued_low_disk", "queued_low_memory", "queued_host_unread", // #3451: the host holds new work
+];
+
 // #2140: the API value `unknown` is never shown as an actor. The owner and the verifier are named when the API names them.
 export function waitingSentence(waiting: WaitingActor): string {
   // Their summary says what the item waits for.
-  if (["dependency_hold", "other_factory_label"].includes(waiting.reason_code)) return waiting.summary;
+  if (SAID_BY_SUMMARY.includes(waiting.reason_code)) return waiting.summary;
   if (waiting.actor === "unknown") return `Not determined: ${waiting.summary}`;
   const name = waiting.name ? ` (${waiting.name})` : "";
   return `Waiting for ${waitingActorLabel(waiting.actor)}${name}: ${waiting.summary}`;

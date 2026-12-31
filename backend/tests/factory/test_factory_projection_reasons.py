@@ -29,11 +29,14 @@ from app.services import factory_projection_service as projection
 from app.services import shared_read_cache, work_dependencies
 from app.services.dependency_projection import HIDDEN_TEXT
 from app.services.dependency_rules import BaseTarget, HoldReason, to_json
-from app.services.github_dispatch_service import ESCALATION_REASONS
+from app.services.github_dispatch_service import (
+    ESCALATION_REASONS, RESTORING_HOST_HOLDS_NOTE, github_dispatch_service,
+)
+from app.services.host_levels import Holds, host_levels
 from app.services.issue_links_service import Blocker
 from app.services.supervisor_caller import SESSION_HEADER, SupervisorCaller
 from tests.agent_teams.test_dependency_rules import NOT_PLANNED, OPEN, issue, judge
-from tests.auth_clients import agent, anonymous, emergency_key, gated_app, member
+from tests.auth_clients import admin, agent, anonymous, emergency_key, gated_app, member
 from tests.factory.test_dependency_projection import REASONS
 from tests.factory.test_work_campaign_count import END, START, add, campaign_team, change, numbers, page, read, work
 
@@ -173,6 +176,38 @@ async def test_each_reason_with_and_without_a_work_item(world, person, reason):
         assert (info["state"], info["reason"], info["text"]) == ("held", reason, text) and "cycle" not in info
     assert (row["category"], row["item"]["dispatch_status"]) == ("queued", "pending")
     assert row["waiting"] == {"actor": "unknown", "reason_code": "dependency_hold", "summary": text, "name": None}
+
+
+DISK_WAIT = ("queued_low_disk", "A disk of the host is low on space, filling fast, or read-only. New work waits.")
+MEMORY_WAIT = ("queued_low_memory", "The host is low on memory. New work waits.")
+UNREAD_WAIT = ("queued_host_unread", "The factory reads the host after a start. New work waits until then.")
+QUEUED_WAIT = ("work_queued", "Waiting for dispatch.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_person", [member, admin])
+async def test_work_that_the_host_holds_says_why(world, monkeypatch, as_person):
+    """#3451. The dispatcher stores one reason for an item: with disk and memory both low it is the disk."""
+    monkeypatch.setattr(host_levels, "holds", lambda: Holds(False, frozenset({("8:1", "free_space")})))
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 1)
+    both_low = github_dispatch_service._host_wait_reason()
+    waits = because(get_args(HoldReason)[0], 5)
+    await add(world.store,
+              work(world.scope, 1, pending_reason=both_low),
+              work(world.scope, 2, pending_reason="queued_low_memory"),
+              work(world.scope, 3, pending_reason="queued_low_disk", status_note=RESTORING_HOST_HOLDS_NOTE),
+              work(world.scope, 4, "dispatched", pending_reason="queued_low_disk"),  # an old reason: not waiting
+              work(world.scope, 6, pending_reason="queued_low_disk", **held(waits)))  # its blocker comes first
+    await world.shown(waits)
+    await read(world.store, r=[1, 2, 3, 4, 6])
+
+    async with world.store.maker() as db, as_person(world.app, db) as caller:
+        rows = {number: (await item_of(caller, world, number))["waiting"] for number in (1, 2, 3, 4, 6)}
+
+    assert {number: (rows[number]["reason_code"], rows[number]["summary"]) for number in (1, 2, 3)} == {
+        1: DISK_WAIT, 2: MEMORY_WAIT, 3: UNREAD_WAIT}
+    assert rows[4]["reason_code"] == "owner_ack_required" and rows[6]["reason_code"] == "dependency_hold"
+    assert {rows[number]["actor"] for number in (1, 2, 3)} == {"unknown"}
 
 
 @pytest.mark.asyncio
