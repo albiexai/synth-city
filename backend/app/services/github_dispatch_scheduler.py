@@ -39,6 +39,7 @@ from app.services.github_watcher_service import github_watcher_service
 from app.services.operations_health_service import operations_health_service
 from app.services.ready_list_service import ReadyList
 from app.services.repository_identity import refresh_names
+from app.services.sqlite_busy_retry import sqlite_error_name
 from app.services.wake_followup_service import wake_followup_service
 
 logger = logging.getLogger(__name__)
@@ -155,10 +156,16 @@ class GithubDispatchScheduler:
             # The shared window is already visible in health. This was not a completed or rolled-back poll.
             return
         except Exception as error:
-            logger.exception("Autonomous GitHub dispatch job failed for %s/%s", owner, repo)
+            stage = _poll_stage.get()
+            error_name = sqlite_error_name(error)
+            if error_name is None:
+                logger.exception("Autonomous GitHub dispatch job failed for %s/%s", owner, repo)
+            else:
+                logger.error("Autonomous GitHub dispatch job failed for %s/%s stage=%s sqlite_errorname=%s",
+                             owner, repo, stage, error_name)
             # #941: the session was discarded with everything it had not committed; say so once.
             async with asyncio.timeout(RECORD_LIMIT_SECONDS):
-                await operations_health_service.record_poll_failure(owner, repo, error, _poll_stage.get())
+                await operations_health_service.record_poll_failure(owner, repo, error, stage)
         finally:
             job_id = self._job_id(owner, repo)
             if job_id in self._rounds:  # the round itself can have ended the polling of its repository

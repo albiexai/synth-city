@@ -41,6 +41,8 @@ _MAIL_ROUTES = frozenset(
         ("PUT", "/work-items/{work_item_id}/difficulty"),
         ("POST", "/requests/{message_id}/ack"),
         ("POST", "/requests/{message_id}/actor-ack"),
+        ("POST", "/maintainer-messages"),
+        ("POST", "/maintainer-messages/{message_id}/read"),
     )
 )
 _CONVERSATION_ROUTES = frozenset(

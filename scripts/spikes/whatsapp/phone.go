@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
@@ -40,9 +42,21 @@ type phone struct {
 
 	// The calls that reach WhatsApp. Tests replace them.
 	dial    func() error
+	hangUp  func()
 	codes   func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	deliver func(context.Context, types.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	logout  func(context.Context) error
+	upload  func(context.Context, []byte, whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
+	fetch   func(context.Context, whatsmeow.DownloadableMessage, whatsmeow.File) error
+
+	// The reconnect of link.go.
+	lost    chan bool // true: dial at once
+	final   atomic.Bool
+	upSince atomic.Int64
+	stop    context.CancelFunc
+	now     func() time.Time
+	after   func(time.Duration) <-chan time.Time // the wait before an attempt
+	expire  func(time.Duration) <-chan time.Time // the sign-in limit
 }
 
 // openReal opens the real library. It does not connect: run does that after the
@@ -57,12 +71,14 @@ var openReal = func(ctx context.Context, s *spike, eventBuffer bool) (library, e
 
 func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) {
 	at := url.URL{Scheme: "file", Path: filepath.Join(s.dir, sessionFile),
-		RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"}
+		// The library cleans old buffer rows beside a decryption. A transaction that takes the
+		// write lock at its start waits for that, instead of failing.
+		RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"}
 	db, err := sql.Open("sqlite", at.String())
 	if err != nil {
 		return nil, err
 	}
-	box := sqlstore.NewWithDB(db, "sqlite3", nil)
+	box := sqlstore.NewWithDB(db, "sqlite3", sourceLog{s})
 	if err := box.Upgrade(ctx); err != nil {
 		return nil, err
 	}
@@ -70,35 +86,58 @@ func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) 
 	if err != nil {
 		return nil, err
 	}
-	client := whatsmeow.NewClient(device, nil)
+	s.stores(device)
+	client := whatsmeow.NewClient(device, sourceLog{s})
+	productSettings(client)
+	// The library is about to repeat a message of ours: the other side asked for it.
+	client.PreRetryCallback = func(_ *events.Receipt, id types.MessageID, _ int, _ *waE2E.Message) bool {
+		s.ofOurs("repeat_started", id, "retry_request")
+		return true
+	}
 	client.SynchronousAck = true            // the receipt waits for the handler
 	client.ManualHistorySyncDownload = true // no history download
-	client.EnableDecryptedEventBuffer = eventBuffer
+	client.EnableDecryptedEventBuffer = eventBuffer || s.ownStore
+	// 32 bytes more than the limit: a file on the server has padding and a check value.
+	client.SetMediaHTTPClient(mediaClient(s.maxDownload+32,
+		halfway{http.DefaultTransport.(*http.Transport).Clone(), func() { s.reach("during-upload") }}))
 	p := &phone{spike: s, client: client, db: db, up: make(chan struct{}), wait: 2 * time.Minute, show: os.Stdout,
-		dial: client.Connect, codes: client.GetQRChannel, deliver: client.SendMessage, logout: client.Logout}
+		dial: client.Connect, codes: client.GetQRChannel, deliver: client.SendMessage, logout: client.Logout,
+		upload: client.Upload, fetch: client.DownloadToFile, hangUp: client.Disconnect,
+		lost: make(chan bool, 1), now: time.Now, after: time.After, expire: time.After}
 	client.AddEventHandlerWithSuccessStatus(p.handle)
 	return p, nil
 }
 
 func (p *phone) handle(evt any) bool {
+	p.link(evt)
 	switch e := evt.(type) {
 	case *events.Message:
-		return p.spike.message(convert(e))
+		m := convert(e)
+		if file, ok := downloadable(e.Message); ok {
+			m.fetch = func(ctx context.Context, out *os.File) error { return p.fetch(ctx, file, out) }
+		}
+		return p.spike.message(m)
 	case *events.UndecryptableMessage:
+		if p.spike.own {
+			return p.spike.message(incoming{Version: "unread"}) // counted only
+		}
 		p.spike.note("undecryptable", e.Info.ID, "")
+	case *events.FBMessage:
+		// Protocol 3. The library hands over no transport part, which names the destination
+		// of a device-sent message. The own store sees it, but its buffer gets no message id,
+		// so no safe link leads to this handler. The mode for an own number accepts none.
+		if p.spike.own {
+			return p.spike.message(incoming{Version: "v3"})
+		}
+		p.spike.note("FBMessage", "", "")
 	case *events.LoggedOut: // the phone removed the link: forget the chat too
 		p.spike.note("LoggedOut", "", "")
 		if err := p.spike.forgetPeer(); err != nil {
 			log.Print("chosen chat not removed: ", scrub(err.Error()))
 		}
 	case *events.Receipt:
-		for _, id := range e.MessageIDs {
-			p.spike.mu.Lock()
-			_, ours := p.spike.ours[id]
-			p.spike.mu.Unlock()
-			if ours {
-				p.spike.note("receipt", id, cmp.Or(string(e.Type), "delivered"))
-			}
+		for _, id := range e.MessageIDs { // "retry": the other side asks for the message again
+			p.spike.ofOurs("receipt", id, cmp.Or(string(e.Type), "delivered"))
 		}
 	default: // every other event: the name of its type only
 		if _, ok := evt.(*events.Connected); ok {
@@ -118,7 +157,11 @@ func convert(e *events.Message) incoming {
 		alt = info.RecipientAlt
 	}
 	m := incoming{ID: info.ID, Chat: info.Chat.ToNonAD().String(), Alt: alt.ToNonAD().String(),
-		Sent: info.Timestamp, FromMe: info.IsFromMe, Group: info.IsGroup, Kind: "other"}
+		Sent: info.Timestamp, FromMe: info.IsFromMe, Group: info.IsGroup, Kind: "other",
+		Sender: info.Sender.ToNonAD().String()}
+	if info.DeviceSentMeta != nil {
+		m.SentTo = bare(info.DeviceSentMeta.DestinationJID)
+	}
 	m.Shape, m.QuotedID, m.Forwarded, _ = shapeOf(e)
 	switch {
 	case msg.GetProtocolMessage() != nil:
@@ -150,6 +193,13 @@ func convert(e *events.Message) incoming {
 	return m
 }
 
+// downloadable is the file of a message, if it has one.
+func downloadable(msg *waE2E.Message) (whatsmeow.DownloadableMessage, bool) {
+	_, _, _, file := shapeOf(&events.Message{Message: msg})
+	d, ok := file.(whatsmeow.DownloadableMessage)
+	return d, ok
+}
+
 // Connect links by QR code if necessary. It waits for the Connected event:
 // after a new link the library reconnects, and its WaitForConnection then
 // returns false at once.
@@ -176,6 +226,12 @@ func (p *phone) Connect(ctx context.Context) error {
 			}
 		}
 	}
+	// After the link: a restart that the library asked for during it waits in p.lost.
+	if p.stop == nil {
+		var keep context.Context
+		keep, p.stop = context.WithCancel(ctx)
+		go p.reconnect(keep)
+	}
 	select {
 	case <-p.up:
 		return nil
@@ -186,13 +242,7 @@ func (p *phone) Connect(ctx context.Context) error {
 	}
 }
 
-func (p *phone) Own() []string {
-	own := []string{p.client.Store.GetJID().ToNonAD().String()}
-	if lid := p.client.Store.GetLID(); !lid.IsEmpty() {
-		own = append(own, lid.ToNonAD().String())
-	}
-	return own
-}
+func (p *phone) Own() []string { return ownIDs(p.client.Store) }
 
 func (p *phone) NewID() string { return p.client.GenerateMessageID() }
 
@@ -206,11 +256,42 @@ func (p *phone) Send(ctx context.Context, to, id, text string) (time.Time, error
 	return resp.Timestamp, err
 }
 
+// errUpload stands for the library's error. That error can hold the address of the upload, which
+// carries the media login of the session.
+var errUpload = errors.New("upload failed")
+
+// SendFile uploads the file, then sends the message that points to it.
+func (p *phone) SendFile(ctx context.Context, to, id string, file trial) (time.Time, error) {
+	jid, err := types.ParseJID(to)
+	if err != nil {
+		return time.Time{}, err
+	}
+	kind := whatsmeow.MediaDocument
+	if file.Type == "image/jpeg" {
+		kind = whatsmeow.MediaImage
+	}
+	up, err := p.upload(ctx, file.Data, kind)
+	if err != nil {
+		return time.Time{}, errUpload
+	}
+	msg := &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{URL: &up.URL, DirectPath: &up.DirectPath,
+		MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+		Mimetype: &file.Type, FileName: &file.Name, Title: &file.Name}}
+	if kind == whatsmeow.MediaImage {
+		msg = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{URL: &up.URL, DirectPath: &up.DirectPath,
+			MediaKey: up.MediaKey, FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+			Mimetype: &file.Type, Width: new(uint32(64)), Height: new(uint32(64))}}
+	}
+	resp, err := p.deliver(ctx, jid, msg, whatsmeow.SendRequestExtra{ID: id})
+	return resp.Timestamp, err
+}
+
 func (p *phone) Linked() bool { return p.client.Store.ID != nil }
 
 // Unlink logs the device out, then deletes the session. The results stay.
 // When the logout fails, the session stays, so that you can try again.
 func (p *phone) Unlink(ctx context.Context) error {
+	p.halt()
 	if err := p.logout(ctx); err != nil {
 		return err
 	}
@@ -223,7 +304,15 @@ func (p *phone) Unlink(ctx context.Context) error {
 	return nil
 }
 
+// halt ends the reconnect.
+func (p *phone) halt() {
+	if p.stop != nil {
+		p.stop()
+	}
+}
+
 func (p *phone) Close() error {
+	p.halt()
 	p.client.Disconnect()
 	return p.db.Close()
 }

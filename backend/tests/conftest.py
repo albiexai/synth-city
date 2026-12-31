@@ -29,6 +29,12 @@ _XDG_SUBDIRS = {
     'XDG_STATE_HOME': '.local/state',
     'XDG_CACHE_HOME': '.cache',
 }
+# With these, a test's own "git" works on the repository of whoever started the run (#3621).
+# The names are the output of "git rev-parse --local-env-vars".
+for _name in '''GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+    GIT_DIR GIT_GRAFT_FILE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE GIT_NO_REPLACE_OBJECTS GIT_OBJECT_DIRECTORY
+    GIT_PREFIX GIT_REPLACE_REF_BASE GIT_SHALLOW_FILE GIT_WORK_TREE'''.split():
+    os.environ.pop(_name, None)
 _original_env = {
     name: value for name, value in os.environ.items()
     if name in home_guard.HOME_NAMES or name.upper() in home_guard.CONFIG_NAMES

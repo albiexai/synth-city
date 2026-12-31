@@ -133,11 +133,13 @@ async def test_media_row_has_no_body(chats, columns, reason, notice):
     assert await told(chats) == [notice] * bool(notice)
 
 
-async def test_forwarded_is_not_queued(chats):
-    assert await take(chats, message(forwarded=True)) == ["stored"]
+@pytest.mark.parametrize("columns", [{}, {"content_kind": "file", "text": None}])
+async def test_forwarded_is_not_queued(chats, columns):
+    assert await take(chats, message(forwarded=True, **columns)) == ["stored"]
     [row] = await inbound(chats)
     assert (row.state, row.state_reason, row.body, row.forwarded) == ("failed", "forwarded", None, True)
-    assert await told(chats) == ["Only typed text"]
+    [notice] = [row for row in await rows(chats, ConversationMessage) if row.kind == "notice"]
+    assert notice.body == "Synth City: Forwarded messages are not delivered. Send the message as new text instead."
 
 
 async def test_twenty_first_message_is_refused_and_older_ones_stay(chats):
@@ -324,14 +326,16 @@ async def test_repeated_code_event_after_linking(chats):
     assert await take(chats, first, first) == ["linked", "repeated"]
     assert await take(chats, message(2, chat_key="D9")) == ["stored"]
     assert [(row.kind, row.state) for row in await inbound(chats)] == [("link_code", "failed"), ("text", "waiting")]
-    assert await told(chats) == []
+    [notice] = [row for row in await rows(chats, ConversationMessage) if row.kind == "notice"]
+    assert (notice.chat_key, notice.state, notice.body) == (
+        "D9", "queued", "Synth City: This chat is linked to your Supervisor.")
 
 
 async def test_code_replaces_a_dead_link_from_its_chat(chats):
     await change(chats, update(ConversationLink).where(ConversationLink.id == 101).values(actor_id=IDLE_ACTOR))
     assert await take(chats, message(text="link-22222222"), message(2, await new_code(chats))) == ["ignored", "linked"]
     assert sorted(await live(chats)) == [("C1", ACTOR), ("D1", ACTOR)]
-    assert await told(chats) == []
+    assert await told(chats) == ["This chat is li"]
 
 
 async def test_two_channels_keep_the_order_of_receipt(chats):
@@ -419,8 +423,9 @@ async def test_restart_after_each_commit(chats, woken, monkeypatch, step):
     assert await take(chats, *events, *events) == ["stored"] * 2 + ["repeated"] * 2 and woken == [ACTOR] * 2
 
 
-async def test_refused_row_leaves_no_link(chats, monkeypatch):
-    """``redeem_code`` has added the link and used the code when the database refuses its message."""
+@pytest.mark.parametrize("storage", ["link_code", "notice"])
+async def test_refused_row_leaves_no_link(chats, monkeypatch, storage):
+    """The link and its messages commit together, so Slack can retry a failed write."""
     first = message(text=await new_code(chats), chat_key="D9")
 
     async def refused(*args, **kwargs):
@@ -428,11 +433,15 @@ async def test_refused_row_leaves_no_link(chats, monkeypatch):
 
     async with chats() as db:
         with monkeypatch.context() as patch, pytest.raises(store.MessageNotStored):
-            patch.setattr(links, "add_message", refused)
+            if storage == "link_code":
+                patch.setattr(links, "add_message", refused)
+            else:
+                patch.setattr(intake, "enqueue", refused)
             await intake.receive(db, first, now=NOW)
         await db.commit()
     assert len(await live(chats)) == 2
-    assert await take(chats, first) == ["linked"]
+    assert await take(chats, first, first) == ["linked", "repeated"]
+    assert await told(chats) == ["This chat is li"]
 
 
 async def test_savepoint_of_the_caller_is_refused(chats):

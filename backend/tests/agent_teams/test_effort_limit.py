@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.agent_mail import _persist_initial_approval
@@ -1175,6 +1176,127 @@ async def test_the_scope_monitor_advances_the_ledger_and_keeps_the_callers_rows_
         assert scope.id == fx.scope_id  # still loaded: the tick expired nothing the monitor holds
     async with fx.maker() as db:
         assert 85 <= (await _item(fx, db)).effort_elapsed_seconds <= 95
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failed_step", "begin"), [
+    ("observation", False),
+    ("observation", True),
+    ("ledger", True),
+], ids=["observation", "observation-in-outer-transaction", "ledger"])
+async def test_busy_snapshot_in_effort_does_not_block_the_next_poll_write(fx, monkeypatch, failed_step, begin):
+    await _limited(fx, effort_last_tick_at=T0, status_note="committed earlier in the poll")
+    async with fx.maker.begin() as writer:
+        await writer.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == fx.owner_slot)
+                             .values(provider="codex-cli"))
+    failures = []
+    now = T0 + timedelta(seconds=30)
+
+    async def competing_write():
+        await _set(fx, pr_number=123)
+
+    async def observe(db, *_args, **_kwargs):
+        if failed_step == "ledger":
+            return None
+        assert await db.scalar(select(GithubWorkItem.status_note).where(GithubWorkItem.id == fx.item_id)) == (
+            "committed earlier in the poll"
+        )
+        await competing_write()
+        try:
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id)
+                             .values(status_note="failed observation"))
+        except OperationalError as error:
+            failures.append(error.orig.sqlite_errorname)
+            raise
+
+    monkeypatch.setattr(activity, "observe_poll_team", observe)
+    async with fx.maker(expire_on_commit=True) as db:
+        assert await db.scalar(text("PRAGMA journal_mode")) == "wal"
+        if begin:
+            await db.execute(text("BEGIN"))
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        if failed_step == "ledger":
+            execute = db.execute
+
+            async def fail_first_write(statement, *args, **kwargs):
+                if getattr(statement, "is_update", False) and not failures:
+                    await competing_write()
+                    try:
+                        return await execute(statement, *args, **kwargs)
+                    except OperationalError as error:
+                        failures.append(error.orig.sqlite_errorname)
+                        raise
+                return await execute(statement, *args, **kwargs)
+
+            monkeypatch.setattr(db, "execute", fail_first_write)
+        await service.tick_scope(db, scope, now=now)
+        assert failures == ["SQLITE_BUSY_SNAPSHOT"]
+        assert scope.id == fx.scope_id
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id).values(updated_at=now))
+        await db.commit()
+    async with fx.maker() as db:
+        saved = await _item(fx, db)
+        assert (saved.pr_number, saved.updated_at, saved.status_note) == (
+            123, now, "committed earlier in the poll"
+        )
+        assert saved.effort_elapsed_seconds == (30 if failed_step == "observation" else 0)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_an_ordinary_observation_failure_keeps_outer_writes(fx, monkeypatch):
+    await _limited(fx, effort_last_tick_at=T0)
+    async with fx.maker.begin() as writer:
+        await writer.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == fx.owner_slot)
+                             .values(provider="codex-cli"))
+
+    async def observe(db, *_args, **_kwargs):
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id)
+                         .values(status_note="rolled back with the observation"))
+        raise ValueError("unusable observation")
+
+    monkeypatch.setattr(activity, "observe_poll_team", observe)
+    now = T0 + timedelta(seconds=30)
+    async with fx.maker() as db:
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id)
+                         .values(status_note="written before the savepoint"))
+        await service.tick_scope(db, scope, now=now)
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == fx.item_id)
+                         .values(updated_at=now))
+        await db.commit()
+    async with fx.maker() as db:
+        saved = await _item(fx, db)
+        assert (saved.status_note, saved.updated_at, saved.effort_elapsed_seconds) == (
+            "written before the savepoint", now, 30
+        )
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_failed_flush_before_the_savepoint_surfaces_the_lost_outer_work(fx, monkeypatch):
+    await _limited(fx, effort_last_tick_at=T0, status_note="already committed")
+    async with fx.maker.begin() as writer:
+        await writer.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == fx.owner_slot)
+                             .values(provider="codex-cli"))
+
+    async def observe(*_args, **_kwargs):
+        pytest.fail("the outer flush must fail before the observer starts")
+
+    monkeypatch.setattr(activity, "observe_poll_team", observe)
+    async with fx.maker() as db:
+        await db.execute(text("BEGIN"))
+        scope = await db.get(TeamGithubScope, fx.scope_id)
+        item = await _item(fx, db)
+        item.status_note = "pending outer write"
+        await _set(fx, pr_number=123)
+        with pytest.raises(OperationalError) as caught:
+            await service.tick_scope(db, scope, now=T0 + timedelta(seconds=30))
+        assert caught.value.orig.sqlite_errorname == "SQLITE_BUSY_SNAPSHOT"
+    async with fx.maker() as db:
+        saved = await _item(fx, db)
+        assert (saved.status_note, saved.pr_number) == ("already committed", 123)
 
 
 @pytest.mark.invariant

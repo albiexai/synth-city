@@ -1635,6 +1635,8 @@ async def _run_sqlite_compat_migrations(conn) -> None:
         ("amendment_base_paths", "JSON NOT NULL DEFAULT '[]'"),
         ("amendment_added_paths", "JSON NOT NULL DEFAULT '[]'"),
         ("previous_scope_revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("previous_initial_ack_at", "DATETIME"),
+        ("initial_ack_restored", "BOOLEAN"),
     ):
         if revision_columns and column not in revision_columns:
             await conn.execute(text(
@@ -1838,6 +1840,11 @@ async def init_db() -> None:
                 ))
                 await conn.execute(text(
                     "ALTER TABLE github_head_reviews ADD COLUMN IF NOT EXISTS review_kind VARCHAR DEFAULT 'general' NOT NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE github_attempt_scope_revisions "
+                    "ADD COLUMN IF NOT EXISTS previous_initial_ack_at TIMESTAMP, "
+                    "ADD COLUMN IF NOT EXISTS initial_ack_restored BOOLEAN"
                 ))
                 await _repair_open_findings_index(conn)
                 await _repair_pending_approval_index(conn)

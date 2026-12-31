@@ -56,9 +56,12 @@ CHECKED_IN_THE_HANDLER = {
     *(("WEBSOCKET", f"{API}/{path}/terminal") for path in (
         "agent-bridge/sessions/{target}", "cc-bridge/sessions/{target}", "supervisor-sessions/{session_id}")),
     *(("POST", f"{API}/external/agent-mail/{path}") for path in (
-        "broadcasts", "campaign-summaries/{request_id}", "context-requests", "handoffs", "messages",
+        "broadcasts", "campaign-summaries/{request_id}", "context-requests", "handoffs", "maintainer-messages",
+        "maintainer-messages/{message_id}/read", "messages",
         "supervisor-checkin", "requests/{message_id}/ack", "requests/{message_id}/actor-ack", "threads/{message_id}/replies")),
     ("PUT", f"{API}/external/agent-mail/work-items/{{work_item_id}}/difficulty"),
+    ("GET", f"{API}/maintainer/messages"), ("POST", f"{API}/maintainer/messages"),
+    ("POST", f"{API}/maintainer/messages/{{message_id}}/read"),
 }
 # The body of this write holds its credential: the lease token of a workspace.
 GIT_CREDENTIAL = ("POST", f"{API}/agent-teams/git-credential")
