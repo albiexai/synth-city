@@ -31,7 +31,7 @@ The receiver stands where the factory will stand. It stores and syncs the id and
 | Kinds | From the phone send a photo, a screenshot, an HD photo, a picture as a document, three pictures with one caption, a GIF and a view-once photo. |
 | Replies | Reply to a message of the program, then to a message of your own. Read `quoted_ours`. |
 | Changes | Edit a caption. Delete a picture. |
-| Lost answer | Needs a buffer, see below. Add `-lose-answer 1`, send a numbered message, stop, and run again without it. If it arrives again, it is `refused_repeat`. |
+| Lost answer | Needs a buffer: use the commands in "The buffer" below. Send a numbered message, stop, run again without `-lose-answer 1`, and read `receiver`. If it arrives again, it is `refused_repeat`. |
 
 Without a buffer a second delivery cannot be decrypted and does not reach the program. Then `answer_lost` is its only record, and `received.jsonl` has it once.
 
@@ -101,7 +101,9 @@ With a buffer, the session file holds decrypted message text until the handler s
 The library's buffer needs a folder that was marked before anything else was in it. The command asks you to type a fixed sentence:
 
     go run . -new-test-folder -state ~/.local/state/synth-whatsapp-spike-buffer
-    go run . -event-buffer -state ~/.local/state/synth-whatsapp-spike-buffer
+    go run . -event-buffer -state ~/.local/state/synth-whatsapp-spike-buffer -lose-answer 1
+
+Use it only with numbered messages. For an own number, use `-own -own-store` and the folder of that number instead. In a second run of each, replace `-lose-answer 1` with `-kill in-handler`, and run again without it.
 
 The mark does not prove that the account is a test account. The person who runs the trial is responsible for that. The program refuses `-event-buffer` with `-own`, and in a folder without the mark.
 
