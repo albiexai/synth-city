@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { usePermissions } from "@/features/auth/usePermissions";
 import type { AgentTeamPresetListResponse, AgentTeamSummary } from "@/types/agentTeams";
 import type { CampaignHealthResponse, CampaignListResponse, OverviewResponse, RepositoryListResponse, WorkListResponse } from "@/types/factory";
 import type { CampaignHealthRead } from "../components/overview/CampaignProgress";
 import { NeedsYou } from "../components/overview/NeedsYou";
-import { OperationsFindings } from "../components/OperationsFindings";
+import { OperationsFindings, type OperationsFindingsResponse } from "../components/OperationsFindings";
+import { HostProblemCard } from "../components/overview/HostProblemCard";
 import { needsYouRows } from "../components/overview/needsYou";
 import { StatusLine } from "../components/overview/StatusLine";
 import { StatusTiles } from "../components/overview/StatusTiles";
@@ -30,6 +32,11 @@ export function OverviewPage() {
   const state = useObservation<OverviewResponse>(
     ready ? `factory/overview${query ? `?${query}` : ""}` : null,
   );
+  const { role, rolePending } = usePermissions();
+  const admin = role === "admin" && !rolePending;
+  // The host marker is part of the existing shared findings read. A healthy Overview needs no extra poll.
+  const hostHealth = useObservation<OperationsFindingsResponse>(state.data ? "health/findings" : null);
+  const hostProblem = hostHealth.error ? undefined : hostHealth.data?.host_problem;
   const filtered = Boolean(query);
   // The status line opens the Automation details and moves focus to their summary.
   const [automationOpen, setAutomationOpen] = useState(false);
@@ -146,7 +153,7 @@ export function OverviewPage() {
   const summariesLoading =
     presetList.data === null || needsReads.some((item) => item.data === null && item.error === null);
   // Every read that fills the sections above the Automation details. A read that failed has answered.
-  const layoutPending = summariesLoading ||
+  const layoutPending = summariesLoading || Boolean(state.data && waiting(hostHealth)) ||
     (matching.length > 0 && (waiting(liveList) || fallbackStates.some(waiting) || healthStates.some(waiting)));
   useEffect(() => {
     if (detailsAsked === 0 || layoutPending) return;
@@ -172,6 +179,7 @@ export function OverviewPage() {
           onClick={() => void Promise.all([
             state.refresh(), presetList.refresh(), refreshSummaries(),
             liveList.refresh(), refreshFallback(), refreshHealth(), campaignTiles.refresh(),
+            hostHealth.refresh(),
           ])}
         >
           Refresh
@@ -188,7 +196,8 @@ export function OverviewPage() {
         />
       )}
       {/* Read only after the overview itself loaded, so a failing overview stays one request. */}
-      {state.data && <OperationsFindings />}
+      {hostProblem && <HostProblemCard problem={hostProblem} admin={admin} />}
+      {state.data && <OperationsFindings hideHost={Boolean(hostHealth.data?.health && !hostHealth.error)} />}
       {state.data && (
         <>
           {needsFailed && (

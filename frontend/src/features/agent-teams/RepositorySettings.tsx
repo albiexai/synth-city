@@ -150,6 +150,10 @@ function RepositorySettingsBody({ scope, autonomyEnabled, refresh, onRemoved }: 
       >
         <Row label="Ready for the team"><code>{scope.dispatch_label}</code></Row>
         <Row label="Needs design review"><code>{scope.design_label}</code></Row>
+        <Row label="Ready labels of other factories">
+          {scope.other_ready_labels?.length ? <code>{scope.other_ready_labels.join(', ')}</code> : 'None'}
+          <p className="text-xs text-muted-foreground">An issue that also has one of these is not started. Two factories with the same label still both start.</p>
+        </Row>
         <Row label="Branch"><code>{scope.base_ref === 'origin/HEAD' ? 'origin/HEAD (default branch)' : scope.base_ref}</code></Row>
         <Row label="Design reference heading"><code>{design.reference_heading}</code></Row>
         {design.reference_label && <Row label="Design reference label"><code>{design.reference_label}</code></Row>}
