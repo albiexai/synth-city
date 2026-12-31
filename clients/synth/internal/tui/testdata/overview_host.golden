@@ -1,0 +1,30 @@
+Overview · factory.test
+Current · observed 12 s ago
+Host
+  Main disk is almost full (holds new work)
+  Last away: 2026-12-14 08:00 to 09:30 UTC. The computer restarted.
+  Not started yet: Clients, Main
+Needs you
+› Needs attention      2
+  In review            1
+Work
+  Active               3
+  Queued               4
+  Waiting              0
+  Split                0
+  Finished             2
+  Unknown              0
+  All work            12
+Active campaigns
+  label:mobile · Mobile · #7
+  5 of 20 done █████░░░░░░░░░░░░░░░
+  1 closed without delivery
+  label:tui · Terminal · #8
+  2 done
+  scope unknown
+  Campaign #3 · Team unknown
+  Campaign progress unavailable
+
+
+
+Enter open  ↑/↓ select  r refresh  Esc back

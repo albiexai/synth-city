@@ -295,6 +295,40 @@ async def test_host_report_caps_every_list_and_counts_what_it_leaves_out(user_st
         "gap_teams": 103}
 
 
+async def test_an_entry_that_ends_before_its_count_leaves_nothing_out(user_store):
+    from fastapi import Response
+
+    from app.api.v1.operations import get_host_report
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with user_store.begin() as db:
+        own = {"factory_id": await read_factory_instance_id(db)}
+        team, gap = AgentTeamPreset(name="team"), HostGap(**own, kind="sleep", started_at=now, ended_at=now)
+        db.add_all([
+            team, gap, HostGap(**own, kind="controller", started_at=now, ended_at=now),
+            HostLevel(**own, source_key="d", reason="free_space", level="warning", started_at=now),
+            HostHold(**own, disk_key="d", reason="free_space", started_at=now, last_read_at=now),
+            HostHoldException(**own, disk_key="d", reason="free_space", granted_at=now, expires_at=now)])
+        await db.flush()
+        db.add(HostGapTeam(gap_id=gap.id, preset_id=team.id, elapsed=1.0, seen={}))
+    # One ends before each count, in the order of the counts. The team's gap stays for its own count.
+    ends = [delete(HostLevel), delete(HostHold), delete(HostHoldException),
+            delete(HostGap).where(HostGap.kind == "controller"), delete(HostGapTeam)]
+    async with user_store() as db:
+        scalar = db.scalar
+
+        async def ended_before_the_count(statement):
+            if "count(" in str(statement):
+                await db.execute(ends.pop(0))
+            return await scalar(statement)
+
+        db.scalar = ended_before_the_count
+        report = await get_host_report(Response(), db)
+    names = ("levels", "holds", "exceptions", "gaps", "gap_teams")
+    assert not ends and [len(report[name]) for name in names] == [1, 1, 1, 2, 1]
+    assert [report["left_out"][name] for name in names] == [0] * 5
+
+
 async def test_compact_host_report_is_admin_only_and_keeps_recent_latest_rows(user_store, monkeypatch):
     from app.services.host_disks import Disk, FolderDisk
     from app.services.host_reader import host_reader

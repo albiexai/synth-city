@@ -206,7 +206,8 @@ async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)
         own = model.factory_id == factory_id
         limit = REPORT_GAPS if model is HostGap else REPORT_ROWS
         report[name] = list(await db.scalars(select(model).where(own).order_by(*order).limit(limit)))
-        left_out[name] = await db.scalar(select(func.count()).select_from(model).where(own)) - len(report[name])
+        # An entry can end between the list and its count.
+        left_out[name] = max(0, await db.scalar(select(func.count()).select_from(model).where(own)) - len(report[name]))
     recent = (select(HostGap.id).where(HostGap.factory_id == factory_id)
               .order_by(HostGap.id.desc()).limit(REPORT_GAPS).subquery())
     ranked = (select(HostGapTeam.gap_id, HostGapTeam.preset_id, HostGapTeam.started_at, HostGapTeam.reminder,
@@ -220,8 +221,8 @@ async def get_host_report(response: Response, db: AsyncSession = Depends(get_db)
     in_use = await teams_in_use(db, {row["preset_id"] for row in rows if row["started_at"] is None})
     report["gap_teams"] = [dict(row) | {"needs_start": row["started_at"] is None and row["preset_id"] in in_use}
                            for row in rows]
-    left_out["gap_teams"] = await db.scalar(select(func.count()).select_from(HostGapTeam).join(HostGap)
-                                            .where(HostGap.factory_id == factory_id)) - len(report["gap_teams"])
+    stored_teams = select(func.count()).select_from(HostGapTeam).join(HostGap).where(HostGap.factory_id == factory_id)
+    left_out["gap_teams"] = max(0, await db.scalar(stored_teams) - len(report["gap_teams"]))
     return _current_host_report(report, current, left_out)
 
 
