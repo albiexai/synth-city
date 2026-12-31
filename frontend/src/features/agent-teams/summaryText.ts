@@ -74,7 +74,7 @@ const TEAM_ACTIVITY_TEXT: Partial<Record<NonNullable<TeamSummaryCoverageReason['
   native_event_before_process: 'The activity event predates the current process.',
   native_event_stale: 'No recent native progress was observed.',
   native_event_unsupported: 'The harness recorded an unsupported activity event.',
-  native_history_limit: 'The turn start is outside the activity history limit. The Leader can ask this member for one short turn to refresh the observation.',
+  native_history_limit: 'The turn start is outside the activity history limit. The Leader can send this member one short message and wait for the turn to finish.',
   native_identity_mismatch: 'The observed native process identity does not match.',
   native_progress_without_start: 'The harness recorded progress without a turn start.',
   native_session_ended: 'The harness reports that the native session ended.',
