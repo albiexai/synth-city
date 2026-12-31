@@ -214,6 +214,47 @@ def test_carriage_return_in_split_control_string_remains_discarded(introducer, t
     assert decoder.feed(terminator + b"visible\r") == [("text", "visible"), ("key", "Enter")]
 
 
+@pytest.mark.parametrize("mouse_start", [b"[M\r", b"[M!\r"], ids=["two-bytes-left", "one-byte-left"])
+@pytest.mark.parametrize("submission", [b"no\r", b"yes\r", b"\x1byes\r"])
+def test_submission_overlapping_a_mouse_report_emits_neither_text_nor_enter(mouse_start, submission):
+    batch = InputBatch()
+    assert batch.feed(b"\x1b", now=0) == ([], None)
+    assert batch.feed(mouse_start, now=0.010) == ([], None)
+    assert batch.feed(submission, now=0.020) == ([], None)
+    assert batch.flush(now=0.030) == []
+    assert batch.feed(b"\r", now=0.035) == ([], None)
+    assert batch.flush(now=0.040) == [("key", "Enter")]
+
+
+@pytest.mark.parametrize("mouse_start", [b"[M\r", b"[M!\r"])
+@pytest.mark.parametrize("split_escape", [False, True], ids=["joined-escape", "split-escape"])
+def test_independent_enter_after_rejected_mouse_submit(mouse_start, split_escape):
+    decoder = InputDecoder()
+    if split_escape:
+        assert decoder.feed(b"\x1b") == []
+    else:
+        mouse_start = b"\x1b" + mouse_start
+    assert decoder.feed(mouse_start) == []
+    assert decoder.feed(b"\r") == [("key", "Enter")]
+    assert decoder.feed(b"next\r") == [("text", "next"), ("key", "Enter")]
+
+
+def test_established_mouse_report_discards_carriage_return_payload():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b[M") == []
+    assert decoder.feed(b"!\r") == []
+    assert decoder.feed(b"\r") == []
+    assert decoder.feed(b"visible") == [("text", "visible")]
+    assert decoder.feed(b"\r") == [("key", "Enter")]
+
+
+def test_raw_mouse_payload_is_discarded_after_an_ambiguous_frame():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b[M!\r") == []
+    assert decoder.feed(b"~visible") == [("text", "visible")]
+    assert decoder.feed(b"\r") == [("key", "Enter")]
+
+
 def test_split_arrow_and_independent_enter_remain_separate_keys():
     batch = InputBatch()
     assert batch.feed(b"\x1b", now=0) == ([], None)

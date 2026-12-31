@@ -40,6 +40,7 @@ class InputDecoder:
     def __init__(self) -> None:
         self._pending = b""
         self._discard: re.Pattern[bytes] | None = None
+        self._rejected_mouse_submit = False
 
     @property
     def pending(self) -> bool:
@@ -49,6 +50,7 @@ class InputDecoder:
         lone_escape = self._discard is None and self._pending == b"\x1b"
         self._pending = b""
         self._discard = None
+        self._rejected_mouse_submit = False
         return [("key", "Escape")] if lone_escape else []
 
     def _carry_discard(self, data: bytes, terminator: re.Pattern[bytes]) -> None:
@@ -92,7 +94,26 @@ class InputDecoder:
         return None
 
     def feed(self, data: bytes) -> list[InputItem]:
+        if not data:
+            return []
         independent_enter = data == b"\r"
+        if independent_enter and self._rejected_mouse_submit:
+            self.flush()
+            return [("key", "Enter")]
+        self._rejected_mouse_submit = False
+
+        pending_mouse = self._pending.startswith(_LEGACY_MOUSE_PREFIX)
+        if pending_mouse and data.endswith(b"\r"):
+            start = 1 if data.startswith(b"\x1b") else 0
+            literal = data[start:-1]
+            if literal and not _RAW_KEY.search(literal):
+                # The opaque report consumes part of this possible submission. Withhold
+                # the entire submission while still accounting for the remaining mouse bytes.
+                data = self._pending + data
+                self._pending = b""
+                self._escape_end(data, 0)
+                return []
+
         separate_escape = self._pending == b"\x1b"
         data = self._pending + data
         submit = data.endswith(b"\r") and not independent_enter
@@ -169,11 +190,14 @@ class InputDecoder:
                         items.append(("text", character))
                 position += length or 1
         if ambiguous:
-            if submit and data[1] not in _ESC_STRING_INTRODUCERS and not data.startswith(_LEGACY_MOUSE_PREFIX):
-                # Enter ends the rejected submission. Opaque control strings and mouse reports
-                # can contain carriage returns and must still consume their payloads.
-                self._pending = b""
-                self._discard = None
+            if submit:
+                if self._pending.startswith(_LEGACY_MOUSE_PREFIX):
+                    # A standalone Enter can end this rejected text frame. A report that
+                    # was already pending still treats carriage returns as opaque payload.
+                    self._rejected_mouse_submit = not pending_mouse
+                elif data[1] not in _ESC_STRING_INTRODUCERS:
+                    self._pending = b""
+                    self._discard = None
             # A control introducer is also a possible start of typed text. Keep recognized
             # keys, but never send a shortened text or its same-frame Enter.
             return [item for item in items if item[0] == "key" and item[1] != "Enter"]
