@@ -1,5 +1,6 @@
 import { useObservation } from "../reads";
 import { RelativeTime } from "./RelativeTime";
+import type { HostProblem } from "./overview/HostProblemCard";
 
 // #941: stuck states and silent background failures the factory found in itself. Read-only and public-safe;
 // it shows only while a finding is open, so a healthy factory adds nothing to the page.
@@ -17,6 +18,7 @@ export interface OperationsFindingsResponse {
   health: string;
   reasons: string[];
   open_findings: number | null;
+  host_problem?: HostProblem | null;
   findings: OperationsFinding[];
 }
 

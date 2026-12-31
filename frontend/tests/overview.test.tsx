@@ -96,14 +96,13 @@ describe('Host problem on Overview', () => {
     return fixtureFetch((path) => {
       if (path === 'factory/overview') return jsonResponse(overviewWith({}))
       if (path === 'agent-teams/presets') return jsonResponse({ presets: [] })
-      if (path === 'health') return jsonResponse(health)
       if (path === 'health/host') {
         if (detail instanceof Promise) return detail
         const response = jsonResponse(detail, status)
         response.headers.set('Date', new Date(now).toUTCString())
         return response
       }
-      if (path === 'health/findings') return jsonResponse({ findings: [finding, { ...finding, id: 2, kind: 'poll_rolled_back', detail: 'Existing nonhost finding' }] })
+      if (path === 'health/findings') return jsonResponse({ ...(health as Record<string, unknown>), findings: [finding, { ...finding, id: 2, kind: 'poll_rolled_back', detail: 'Existing nonhost finding' }] })
       return jsonResponse({ repositories: [], items: [], has_more: false })
     })
   }
@@ -116,6 +115,7 @@ describe('Host problem on Overview', () => {
     expect(screen.queryByRole('region', { name: 'Host problem' })).not.toBeInTheDocument()
     expect(screen.queryByText('Existing generic host finding')).not.toBeInTheDocument()
     expect(requests.some(({ path }) => path === 'health/host')).toBe(false)
+    expect(requests.some(({ path }) => path === 'health')).toBe(false)
   })
 
   it('shows the admin current numbers and Host link using only the compact report, preserving nonhost findings', async () => {
@@ -129,6 +129,7 @@ describe('Host problem on Overview', () => {
     const adminReads = requests.filter(({ path }) => path === 'health/host')
     expect(adminReads.length).toBeGreaterThan(0)
     expect(adminReads.every(({ query }) => query.get('summary') === 'true')).toBe(true)
+    expect(requests.some(({ path }) => path === 'health')).toBe(false)
   })
 
   it.each(['warning', 'critical'] as const)('shows admin %s without a hold when only raw memory is held', async (level) => {

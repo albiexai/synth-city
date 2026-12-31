@@ -6,8 +6,8 @@ import type { AgentTeamPresetListResponse, AgentTeamSummary } from "@/types/agen
 import type { CampaignHealthResponse, CampaignListResponse, OverviewResponse, RepositoryListResponse, WorkListResponse } from "@/types/factory";
 import type { CampaignHealthRead } from "../components/overview/CampaignProgress";
 import { NeedsYou } from "../components/overview/NeedsYou";
-import { OperationsFindings } from "../components/OperationsFindings";
-import { HostProblemCard, type HostProblem } from "../components/overview/HostProblemCard";
+import { OperationsFindings, type OperationsFindingsResponse } from "../components/OperationsFindings";
+import { HostProblemCard } from "../components/overview/HostProblemCard";
 import { needsYouRows } from "../components/overview/needsYou";
 import { StatusLine } from "../components/overview/StatusLine";
 import { StatusTiles } from "../components/overview/StatusTiles";
@@ -34,7 +34,8 @@ export function OverviewPage() {
   );
   const { role, rolePending } = usePermissions();
   const admin = role === "admin" && !rolePending;
-  const hostHealth = useObservation<{ health: string; host_problem?: HostProblem }>(state.data ? "health" : null);
+  // The host marker is part of the existing shared findings read. A healthy Overview needs no extra poll.
+  const hostHealth = useObservation<OperationsFindingsResponse>(state.data ? "health/findings" : null);
   const hostProblem = hostHealth.error ? undefined : hostHealth.data?.host_problem;
   const filtered = Boolean(query);
   // The status line opens the Automation details and moves focus to their summary.

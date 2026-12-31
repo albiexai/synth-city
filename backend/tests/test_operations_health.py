@@ -935,6 +935,12 @@ async def test_health_public_host_problem_requires_a_confirmed_level(ops, monkey
     assert critical["host_problem"] == {"level": "critical", "holding": True}
     assert critical["reasons"] == ["host_critical", "host_warning"]
     assert "private-folder" not in str(critical)
+    with gated_app(ops.maker) as app:
+        async with ops.maker() as db, member(app, db) as caller:
+            findings = await caller.get("/api/v1/health/findings")
+            assert findings.status_code == 200
+            assert findings.json()["host_problem"] == critical["host_problem"]
+            assert "private-folder" not in findings.text
 
     def unavailable():
         raise RuntimeError("database is gone")

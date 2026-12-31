@@ -1,6 +1,6 @@
 """Operations findings: stuck states and silent background failures the factory found in itself (#941)."""
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel
@@ -51,11 +51,17 @@ class OperationsFindingResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class HostProblemResponse(BaseModel):
+    level: Literal["warning", "critical"]
+    holding: bool
+
+
 class OperationsFindingsResponse(BaseModel):
     health: str
     reasons: list[str]
     open_findings: Optional[int] = None
     github_rate_limit: GithubRateLimitStatus | None = None
+    host_problem: HostProblemResponse | None = None
     findings: list[OperationsFindingResponse]
 
 
