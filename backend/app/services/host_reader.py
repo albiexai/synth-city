@@ -65,7 +65,10 @@ class HostReader:
             self._process.stdin.write(json.dumps(self._workspaces).encode() + b"\n")
             await self._process.stdin.drain()
             line = await self._process.stdout.readline()
-        self._latest, self._read_at = _decode(line), asked_at
+        # Some folders are always watched, so no rows means that the new process could not find them yet.
+        self._latest, self._read_at = _decode(line) or None, asked_at
+        if self._latest is None:
+            logger.warning("Host reader process: no watched folder found. The disks are unknown.")
 
     async def _run(self) -> None:
         await asyncio.sleep(FIRST_SECONDS)

@@ -165,7 +165,9 @@ def statvfs(path):
         time.sleep(600)
     return real(path)
 os.statvfs = statvfs
-if failure and not Path(base, "failed").exists():
+if failure == "layout":
+    child.load_layout = lambda: time.sleep(600)
+elif failure and not Path(base, "failed").exists():
     Path(base, "failed").touch()
     sys.stdin.readline()
     if failure == "wrong":
@@ -250,6 +252,16 @@ async def test_a_process_that_fails_is_replaced(controller, monkeypatch, failure
         assert reader.readings() is None
         assert first.returncode is not None
         assert (await values(reader))["good"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_new_process_that_finds_no_folders_knows_nothing(controller):
+    reader = controller("layout")
+    async with reader.running():
+        async with asyncio.timeout(30):
+            while not reader._read_at:
+                await asyncio.sleep(0.01)
+        assert reader.readings() is None
 
 
 @pytest.mark.asyncio
