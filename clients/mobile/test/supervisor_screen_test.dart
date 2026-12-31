@@ -898,30 +898,67 @@ void _typingTests() {
     );
   });
 
-  testWidgets('says when input was not delivered', (tester) async {
-    final screen = _Typing();
-    await screen.open(tester);
-    await screen.grant(tester);
+  for (final (window, keyboard, scale) in const [
+    (Size(390, 844), 0.0, 1.0),
+    (Size(844, 390), 0.0, 1.0),
+    (Size(844, 390), 200.0, 1.0),
+    (Size(844, 390), 0.0, 2.0),
+    (Size(844, 390), 200.0, 2.0),
+  ]) {
+    testWidgets('says in view that input was not delivered, '
+        '${window.width} wide, $keyboard keyboard, ${scale}x text', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final screen = _Typing();
+      await screen.open(tester);
+      await screen.grant(tester);
+      tester.view.physicalSize = window;
+      tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+      await _send(tester, screen.type, _pane(80, 24));
+      await tester.pumpAndSettle();
 
-    for (final (kind, message) in [
-      (
-        SupervisorNoticeKind.paneBusy,
-        'The pane is in copy mode. That input was not delivered.',
-      ),
-      (
-        SupervisorNoticeKind.inputLimited,
-        'Too much input. Some of it was not delivered.',
-      ),
-    ]) {
-      await _send(tester, screen.type, [SupervisorNotice(kind)]);
-      expect(find.text(message), findsOneWidget);
-      expect(_field, findsOneWidget);
-    }
+      // The whole note is above the keyboard, and so is the input line.
+      Future<void> says(String note) async {
+        await tester.pumpAndSettle();
+        final controls = tester.getRect(find.byType(SupervisorControls));
+        final text = tester.getRect(find.text(note));
+        expect(text.top, greaterThanOrEqualTo(controls.top));
+        expect(text.bottom, lessThanOrEqualTo(controls.bottom));
+        expect(controls.bottom, lessThanOrEqualTo(window.height - keyboard));
+        _expectCursorInView(tester);
+      }
 
-    screen.accepts = false;
-    await _tap(tester, find.text('Enter'));
-    expect(find.text('Not sent. The input was dropped.'), findsOneWidget);
-  });
+      await tester.enterText(_field, 'unsent');
+      for (final (kind, note) in const [
+        (
+          SupervisorNoticeKind.paneBusy,
+          'The pane is in copy mode. That input was not delivered.',
+        ),
+        (
+          SupervisorNoticeKind.inputLimited,
+          'Too much input. Some of it was not delivered.',
+        ),
+      ]) {
+        await _send(tester, screen.type, [SupervisorNotice(kind)]);
+        await says(note);
+        expect(tester.widget<TextField>(_field).controller!.text, 'unsent');
+      }
+
+      // A joined emoji: the text is typed, Enter is not pressed.
+      await tester.enterText(_field, '\u{1F469}\u200D\u{1F4BB}');
+      await tester.pumpAndSettle(); // The field scrolls itself into view.
+      await _tap(tester, find.text('Type and press Enter'));
+      await says(
+        'Typed without Enter. The controller can drop a character of this text.',
+      );
+
+      screen.accepts = false;
+      await _tap(tester, find.text('Enter'));
+      await says('Not sent. The input was dropped.');
+    });
+  }
 
   testWidgets('an end of access stops typing for good', (tester) async {
     final screen = _Typing();
@@ -1155,6 +1192,17 @@ void _typingTests() {
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/typing_landscape_${mode.name}$suffix.png'),
+        );
+
+        await _send(tester, screen.type, const [
+          SupervisorNotice(SupervisorNoticeKind.paneBusy),
+        ]);
+        await tester.pumpAndSettle();
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile(
+            'goldens/typing_note_landscape_${mode.name}$suffix.png',
+          ),
         );
       });
     }
