@@ -15,8 +15,11 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import exists, or_, select, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.models.database import AgentTeamSlot, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope
+from app.models.database import (
+    AgentTeamSlot, GithubAttemptScopeRevision, GithubWorkItem, GithubWorkspace, MailMessage, TeamGithubScope,
+)
 from app.models.schemas import (
     DEFAULT_EFFORT_EXTENSION_CAP_MINUTES, DEFAULT_EFFORT_EXTENSION_CAP_PERCENT, DEFAULT_PLAN_ESTIMATE_MINUTES,
 )
@@ -35,6 +38,24 @@ _DATED_IDLE_REASONS = ("native_turn_completed", "native_turn_interrupted", "nati
 # An extension serves the working attempt and its review corrections: a PR under review is "verifying" (#1059).
 _EXTENDABLE_STATUSES = ("dispatched", "verifying")
 _UNSET = object()
+
+
+def _acknowledged():
+    """Whether the owner acknowledged what the item works on now: its plan or amendment, or its continuation (#3005).
+
+    An item does not record every acknowledged continuation as its own acknowledgement, because the merge reads that
+    one as an approval. A later amendment request stops the work, but the continuation before it stays active.
+    """
+    current, amendment = GithubAttemptScopeRevision, aliased(GithubAttemptScopeRevision)
+    return or_(GithubWorkItem.ack_received_at.is_not(None), exists(select(current.id).where(
+        current.work_item_id == GithubWorkItem.id, current.dispatch_nonce == GithubWorkItem.dispatch_nonce,
+        current.revision == GithubWorkItem.active_scope_revision, current.phase == GithubWorkItem.attempt_phase,
+        current.owner_slot_id == GithubWorkItem.owner_slot_id, current.status == "active",
+        current.approved_at.is_not(None), current.acknowledged_at.is_not(None),
+        ~exists(select(amendment.id).where(
+            amendment.work_item_id == current.work_item_id, amendment.dispatch_nonce == current.dispatch_nonce,
+            amendment.origin_kind == "scope_amendment", amendment.revision > current.revision)),
+    ).correlate(GithubWorkItem)))
 
 
 class EffortLimitError(ValueError):
@@ -545,7 +566,7 @@ class GithubEffortLimitService:
         leased workspace shows owner contact within the owner idle window (the window the idle monitor uses: the
         attempt delivery policy's, then the team's, then the installation's). ``contact`` is the contact time read.
         """
-        if item.ack_received_at is None:
+        if not await db.scalar(select(_acknowledged()).select_from(GithubWorkItem).where(GithubWorkItem.id == item.id)):
             return "effort_extension_not_acknowledged", None
         from app.services.owner_observation_pause import blocking_observation_wait
 
@@ -658,7 +679,7 @@ class GithubEffortLimitService:
         result = await db.execute(update(GithubWorkItem).where(
             GithubWorkItem.id == work_item_id, GithubWorkItem.dispatch_nonce == dispatch_nonce,
             GithubWorkItem.dispatch_status.in_(_EXTENDABLE_STATUSES), GithubWorkItem.effort_limit_minutes.is_not(None),
-            GithubWorkItem.effort_extension_minutes == expected, GithubWorkItem.ack_received_at.is_not(None),
+            GithubWorkItem.effort_extension_minutes == expected, _acknowledged(),
             ~blocking_observation_wait(item, now),
             exists(select(GithubWorkspace.id).where(
                 GithubWorkspace.leased_item_id == work_item_id,
