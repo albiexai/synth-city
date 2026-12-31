@@ -313,6 +313,7 @@ import gc  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
 import sqlite3  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 
 OC_SESSION = "ses_0abcDEF1234567890ghijKLMNo"
 OC_REPO = "/w/opencode-member"
@@ -358,6 +359,16 @@ def _oc_message(path, seq, *, kind="assistant", inline=None, completed=True, par
         for ordinal, (part_type, part) in enumerate(parts):
             db.execute("INSERT INTO session_part VALUES (?, ?, ?, ?, NULL, 1, 1, ?)",
                        (f"msg{seq}", OC_SESSION, ordinal, part_type, part if isinstance(part, str) else json.dumps(part)))
+
+
+@pytest.fixture(autouse=True)
+def opencode_clock(request, monkeypatch):
+    """An OpenCode test moves the guard's clock itself, so a slow runner cannot reach the real time limit."""
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    if request.node.name.startswith("test_opencode"):
+        monkeypatch.setattr(ts, "time", clock)  # in the script, only the OpenCode budget reads it
+    return clock
 
 
 def _oc_supervisor(tmp_path, roots=None, **extra):
@@ -547,7 +558,6 @@ def test_opencode_malformed_records_refuse(isolated_case, cases):
         ("OC_MAX_PARTS", 3, "opencode_guard_budget"),
     ), id="row_counts"),
     pytest.param((("OC_VM_MAX", 1, "opencode_guard_budget"),), id="sqlite_operations"),
-    pytest.param((("OC_DEADLINE", 0.0, "opencode_guard_deadline"),), id="deadline"),
 ])
 def test_opencode_bounds_refuse_and_never_skip(isolated_case, limits):
     for limit, value, reason in limits:
@@ -560,6 +570,25 @@ def test_opencode_bounds_refuse_and_never_skip(isolated_case, limits):
                 monkeypatch.setattr(ts, "OC_VM_INTERVAL", 1)  # fixture queries are far below 1000 VM operations
             with pytest.raises(ValueError, match=reason):
                 _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("elapsed, refused", [(2.999, False), (3.001, True)], ids=["within", "deadline"])
+def test_opencode_time_limit_is_three_seconds(tmp_path, monkeypatch, opencode_clock, elapsed, refused):
+    db = _oc_db(tmp_path / "oc-data" / "opencode.db")
+    _oc_message(db, 1, parts=[_text("safe")])
+    original = sqlite3.connect
+
+    def connect(target, **options):
+        opencode_clock.now = elapsed  # the tick began at 0, so this much of it has passed
+        return original(target, **options)
+
+    monkeypatch.setattr(ts.sqlite3, "connect", connect)
+    if refused:
+        with pytest.raises(ValueError, match="opencode_guard_deadline"):
+            _oc_scan(_oc_supervisor(tmp_path), monkeypatch)
+    else:
+        assert _oc_scan(_oc_supervisor(tmp_path), monkeypatch) == (True, [])
 
 
 def test_opencode_clean_session_passes_and_records_identity(tmp_path, monkeypatch):
