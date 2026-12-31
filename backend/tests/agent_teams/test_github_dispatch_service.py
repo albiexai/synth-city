@@ -7129,6 +7129,65 @@ async def test_monitor_escalates_when_leader_offline(db):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_leader_offline_waits_for_known_team_after_unreadable_id(db, monkeypatch, tmp_path):
+    from app.models.database import HostGapTeam
+    from app.services import host_time_away as away
+    from tests.test_host_time_away import answer, advance_checks, HOUR
+
+    preset, slots, scope = await _team(db)
+    for slot in slots:
+        db.add(MailTeamMember(identity_key=f"gap:{slot.id}", repo_id=slot.repo_id, repo_path=slot.repo_path,
+                              repo_name=slot.repo_name, display_name=slot.display_name,
+                              team_preset_id=preset.id, team_slot_id=slot.id))
+    old = datetime.utcnow() - timedelta(hours=13)
+    item = GithubWorkItem(scope_id=scope.id, issue_number=52, issue_title="x", issue_url="u",
+                          github_updated_at=old, dispatch_status="dispatched", owner_slot_id=slots[1].id,
+                          dispatched_at=old, updated_at=old)
+    db.add(item)
+    await db.commit()
+    workspace = await _lease_for(db, scope, item, lease_last_owner_contact_at=old)
+    host, _ = await _timer_clock(db)
+    maker = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+    host.restart(13 * HOUR)
+    controller = away.TimeAway(maker, host)
+    await controller.check()
+
+    async def monitor():
+        await github_dispatch_service.monitor_dispatched(db, scope, slots, {slots[0].id: "offline", slots[1].id: "wakeable"})
+        await db.refresh(item)
+        await db.refresh(workspace)
+        await db.commit()
+
+    monkeypatch.setattr(away, "time_away", controller)
+    await monitor()
+    assert item.dispatch_status == "dispatched"
+    host.run(30)
+    monkeypatch.setattr(away, "BOOT_ID", tmp_path / "missing")
+    host.unread = True
+    controller = away.TimeAway(maker, host)
+    monkeypatch.setattr(away, "time_away", controller)
+    await controller.check()
+    await monitor()
+    assert item.dispatch_status == "dispatched" and workspace.leased_item_id == item.id
+    assert (await db.scalar(select(HostGapTeam))).started_at is None
+    await db.commit()
+    host.unread = False
+    await controller.check()
+    await monitor()
+    assert item.dispatch_status == "dispatched"
+    for slot in slots:
+        await answer(maker, slot.id, host.now.wall)
+    await controller.check()
+    await advance_checks(controller, host, 870)
+    await monitor()
+    assert item.dispatch_status == "dispatched" and workspace.leased_item_id == item.id
+    await advance_checks(controller, host, 30)
+    await monitor()
+    assert item.escalation_reason == "leader_offline" and item.dispatch_status == "escalated"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_young_dispatch_is_not_escalated_for_offline_participant():
     for check in (
         _exercise_monitor_leaves_newly_dispatched_item_when_leader_offline,

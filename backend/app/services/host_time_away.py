@@ -133,8 +133,9 @@ class TimeAway:
         now = self._clocks()
         if now.boot - self._last.boot >= RECORD_SECONDS:
             return True
-        if self._first is not None and now.boot_id is not None:
-            return True  # A start has yet to compare the clocks with its saved note.
+        if self._first is not None and (now.boot_id is not None or self._timer_until
+                                        or preset_id in self._team_timer_until):
+            return True  # Comparison is open; preserve any known saved grace.
         if any(gap.reason == "computer" or now.boot < gap.after.boot + TIMER_GRACE_SECONDS
                for gap in self._unstored):
             return True  # The reader is storing a known gap, or must try the write again.
@@ -144,6 +145,7 @@ class TimeAway:
 
     def _restore_timer_grace(self, values: dict, now: Clocks) -> None:
         """Restore only valid, unexpired deadlines from this boot's clock note."""
+        self._timer_until, self._team_timer_until = 0.0, {}
         elapsed = self._earlier + now.boot
         grace = values.get("timer_grace")
         if not isinstance(grace, dict):
@@ -190,15 +192,19 @@ class TimeAway:
                     row = (await db.execute(select(*_note_columns(db.get_bind().dialect.name)).where(*note))).first()
                     self._found = (row is not None, row and _read_note(*row), *await self._answers_until_now(db))
                 stored, last_note = self._found[:2]
+                # Read durable waiting teams even if the boot ID cannot be read.
+                self._waiting_teams = await self._unstarted_teams(db, factory_id)
                 if now.boot_id is None:  # Compare later. The next controller must know that this one ran.
+                    if last_note:
+                        values, before = last_note
+                        self._earlier = values["earlier"]
+                        self._restore_timer_grace(values, before)  # Only grace known at the saved note.
                     if last_note and now is not self._first:
                         await db.commit()
                         await db.execute(update(HostReading).where(*note).values(
                             values={**last_note[0], "unknown": True}))
                         await db.commit()
                     return
-                # Read durable waiting teams before changing the startup comparison state.
-                self._waiting_teams = await self._unstarted_teams(db, factory_id)
                 damaged = stored and not last_note
                 if last_note:
                     values, before = last_note

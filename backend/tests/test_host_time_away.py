@@ -199,7 +199,8 @@ async def advance_checks(controller, host, seconds):
 
 
 @pytest.mark.parametrize("new_controller", [False, True])
-async def test_outage_timer_wait_same_boot(away_db, host, new_controller):
+@pytest.mark.parametrize("unknown_for", [30, 600])
+async def test_outage_timer_wait_same_boot(away_db, host, new_controller, unknown_for):
     session, _ = away_db
     team = await add_team(session, 6)
     controller = await run(session, host)
@@ -213,12 +214,19 @@ async def test_outage_timer_wait_same_boot(away_db, host, new_controller):
     await controller.check()
     assert controller.timers_wait(team.id)
     await advance_checks(controller, host, 300)
-    controller = TimeAway(session, host)  # a controller restart during the wait
+    host.unread = True
+    controller = TimeAway(session, host)  # restart with an unreadable boot ID during the wait
+    await controller.check()
+    assert controller.timers_wait(team.id)
+    await advance_checks(controller, host, unknown_for)
+    assert controller.timers_wait(team.id)  # even if the deadline may have elapsed, comparison is still open
+    host.unread = False
     await controller.check()
     host.set_clock(-HOUR)
-    await advance_checks(controller, host, 570)
-    assert controller.timers_wait(team.id)
-    await advance_checks(controller, host, 30)
+    if unknown_for < 600:
+        await advance_checks(controller, host, 570 - unknown_for)
+        assert controller.timers_wait(team.id)
+        await advance_checks(controller, host, 30)
     assert not controller.timers_wait(team.id)
     host.set_clock(13 * HOUR)
     assert not controller.timers_wait(team.id)
@@ -241,12 +249,24 @@ async def test_outage_timer_wait_two_teams_restarts(away_db, host):
     await _both_but(session, first, host.now.wall)
     await controller.check()
     await advance_checks(controller, host, 870)
-    controller = TimeAway(session, host)  # short controller restart keeps per-team grace
+    host.unread = True
+    controller = TimeAway(session, host)  # both known waits survive an unreadable boot ID
     await controller.check()
     assert all(controller.timers_wait(team.id) for team in (first, second))
+    host.unread = False
+    await controller.check()
     await advance_checks(controller, host, 30)
     assert not controller.timers_wait(first.id)
     assert controller.timers_wait(second.id)
+
+
+async def test_no_boot_id_without_known_wait_does_not_hold_timers(away_db, host):
+    session, _ = away_db
+    team = await add_team(session, 6)
+    host.unread = True
+    controller = await run(session, host)
+    assert not controller.timers_wait(team.id)
+    assert not await rows(session, HostGap)
 
 
 @pytest.mark.parametrize(("outage", "recorded", "told"), [
