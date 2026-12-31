@@ -119,6 +119,7 @@ export function SupervisorPage() {
   }
 
   const freshStartActor = own?.state === 'running' && own.chat_ready === false ? own.actor_id : null
+  const askingActors = rows.filter((row) => row.owner_user_id === me?.user_id && row.state === 'running' && modeOf(row) === 'ask').map((row) => row.actor_id)
   const startFresh = async () => own === null ? null : act(() => restartSupervisor(own.id, 'plain'))
   const needsFreshStart = chats.data?.some((link) => link.owner_user_id === me?.user_id && link.actor_id === freshStartActor)
 
@@ -176,7 +177,7 @@ export function SupervisorPage() {
       {own?.can_restart && !resumeRefused && hasEnded(own) && (
         <Button type="button" variant="outline" disabled={busy} onClick={openOtherSettings}>Launch with other settings</Button>
       )}
-      {loaded && me && <ChatLinks userId={me.user_id} isAdmin={isAdmin} ownerNames={ownerNames} freshStartActor={freshStartActor} busy={busy} onStartFresh={startFresh} />}
+      {loaded && me && <ChatLinks userId={me.user_id} isAdmin={isAdmin} ownerNames={ownerNames} freshStartActor={freshStartActor} askingActors={askingActors} busy={busy} onStartFresh={startFresh} />}
       {(isAdmin || visible.length > 0) && (
         <section aria-label={isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'} className="rounded-lg border bg-card">
           <div className="flex flex-wrap items-baseline justify-between gap-2 px-4 pb-2 pt-3.5">

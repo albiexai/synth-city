@@ -25,7 +25,7 @@ from app.services import factory_audit_service as audit
 from app.services.installation.layout import InstallationLayout, load_layout, supervisor_stream_directory_matches
 
 from . import writer
-from .chat_delivery import ChatDelivery, DeliveryProgress, DeliveryResult, stopped
+from .chat_delivery import ChatDelivery, DeliveryProgress, DeliveryResult, PromptLook, look_for_prompt, stopped
 from .control_tmux import ControlTmux
 from .pane_input import InputItem
 from .pane_tmux import BoundPane, PaneInputRefused, PaneTmux, SupervisorTmux, send_input
@@ -846,6 +846,20 @@ class PaneHub:
             except PaneGone:
                 await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
                 return stopped(progress, "pane_gone")
+            finally:
+                if not self._subscribers:
+                    await self._release_client()
+
+    async def look_for_prompt(self, provider: str) -> PromptLook:
+        """Whether the harness waits at a prompt. It writes nothing, and a lost pane is left to the others."""
+        async with self._lock:
+            if self._closed or (self._resized_at is not None and self._clock() - self._resized_at < REDRAW_SECONDS):
+                return PromptLook(None)
+            try:
+                return await look_for_prompt(self._pane, sessions=self._session_factory, provider=provider,
+                                             idle_seconds=self._clock() - self.last_input_at)
+            except PaneGone:
+                return PromptLook(None)
             finally:
                 if not self._subscribers:
                     await self._release_client()

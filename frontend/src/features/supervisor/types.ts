@@ -72,7 +72,7 @@ export const PROVIDER_LABELS: Record<string, string> = { 'claude-code': 'Claude 
 export const providerLabel = (provider: string) => PROVIDER_LABELS[provider] ?? 'Unknown harness'
 
 const askLimits = (free: string) =>
-  `It stops at each prompt until you answer. Chat messages wait too. What your own settings already allow, and ${free}, run without a prompt.`
+  `It stops at each prompt until you answer. Chat messages wait too. Each chat answer needs a permission there. What your own settings already allow, and ${free}, run without a prompt.`
 /** The words for the permission modes, and the limits of each one per harness. The terminal client uses the same words. */
 export const PERMISSION_MODES: Record<string, { label: string; limits: Record<SupervisorProvider, string> }> = {
   unattended: {
