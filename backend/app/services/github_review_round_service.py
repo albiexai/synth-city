@@ -357,6 +357,10 @@ async def _split(db, item, scope, request, *, actor, token, operation_id, finger
     """Record the parts and end the item with the existing end action, in that action's transaction."""
     from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 
+    # End the caller's transaction and its policy lock here. The release takes the workspace lock first and the
+    # policy lock in its settlement; the other order can make two requests wait for each other. Nothing is written
+    # yet, and the settlement checks the authority, the pause, the item and the head again.
+    await db.commit()
     parts = sorted(request.part_issue_numbers)
     await _require_open_issues(scope, item, parts, token)
     listed = ", ".join(f"#{number}" for number in parts)

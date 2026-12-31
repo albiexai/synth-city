@@ -1,13 +1,18 @@
 """Review limits use distinct exact heads and preserve decision authority."""
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
+import time
 from unittest.mock import AsyncMock
 
 from fastapi import HTTPException
 from pydantic import ValidationError
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select, update
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.database import Base
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubHeadReview, GithubMaintenanceEvent, GithubWorkspace,
     MailMessage, MailTeamMember,
@@ -18,6 +23,7 @@ from app.services.github_client import GithubClientResponseError, github_client
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
 from app.services.github_head_acceptance_service import gate_note
 from app.services.github_review_round_service import REVIEW_LIMIT, ReviewRoundDecision, decide, round_evidence
+from app.services.github_workspace_service import github_workspace_service
 from mcp_shim.work_remaining_protocol import public_generation
 from tests.agent_teams.test_head_acceptance import HEAD_A, HEAD_B, make_case, slot_member
 from tests.agent_teams.test_end_stopped_work_item import _git_base, _team_director
@@ -589,3 +595,73 @@ async def test_split_without_authority_at_settlement_changes_nothing(db, monkeyp
     assert case.item.dispatch_status == "escalated" and workspace.leased_item_id == case.item.id
     assert case.item.attention_disposition is None
     assert await db.scalar(select(GithubMaintenanceEvent)) is None and await decision_recipients(db) == []
+
+
+@asynccontextmanager
+async def file_database(path):
+    """A SQLite file in WAL mode, as a controller has it. It has one writer lock for all sessions."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def wal(connection, _record):
+        connection.cursor().execute("PRAGMA journal_mode=WAL")
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_two_splits_at_once_end_the_item_one_time_and_block_no_other_writer(monkeypatch, tmp_path):
+    async with file_database(tmp_path / "factory.db") as db:
+        case = await stopped_case(db, monkeypatch)
+        workspace = GithubWorkspace(scope_id=case.scope.id, kind="worktree", path=str(tmp_path / "tree"),
+                                    lease_token="test-lease", leased_item_id=case.item.id, leased_at=datetime.utcnow())
+        db.add(workspace)
+        await db.commit()
+        holds_workspace_lock, done = asyncio.Event(), asyncio.Event()
+
+        async def snapshot(_workspace):
+            holds_workspace_lock.set()
+            await asyncio.sleep(0.5)  # the second request arrives now and reaches the same lock
+            return {}
+
+        monkeypatch.setattr(github_workspace_service, "snapshot_worktree_config", snapshot)
+        for name in ("delegated_release_blocker", "revoke_push_token", "remove_managed_worktree_config"):
+            monkeypatch.setattr(github_workspace_service, name, AsyncMock(return_value=None))
+
+        async def other_writer():
+            longest = 0.0
+            async with async_sessionmaker(db.bind)() as other:
+                while not done.is_set():
+                    start = time.monotonic()
+                    await other.execute(update(AgentTeamPreset).values(name=AgentTeamPreset.name))
+                    await other.commit()
+                    longest = max(longest, time.monotonic() - start)
+                    await asyncio.sleep(0.05)
+            return longest
+
+        async with _team_director(db, case.scope.preset_id) as director:
+            url = (f"/api/v1/agent-teams/presets/{case.scope.preset_id}/work-items/{case.item.id}"
+                   "/review-round-decision")
+            body = decision(case, "split").model_dump(mode="json", exclude_none=True)
+            writer = asyncio.create_task(other_writer())
+            first = asyncio.create_task(director.post(url, json=body))
+            await asyncio.wait_for(holds_workspace_lock.wait(), 10)
+            second = await director.post(url, json=body)
+            first = await first
+            done.set()
+
+        assert await writer < 3
+        assert [(r.status_code, r.json().get("status")) for r in (first, second)] == [
+            (200, "decided"), (200, "already_decided")]
+        await db.refresh(case.item)
+        await db.refresh(workspace)
+        assert case.item.dispatch_status == "cancelled" and workspace.leased_item_id is None
+        events = (await db.scalars(select(FactoryAuditEvent.id).where(
+            FactoryAuditEvent.event_kind == "stopped_work_item_ended"))).all()
+        assert len(events) == 1
