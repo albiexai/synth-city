@@ -75,6 +75,7 @@ async def _amendment_case(tmp_path_factory):
 
 async def _make_healthy_attempt(db, monkeypatch, tmp_path, variant=None):
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
+    monkeypatch.setattr(github_dispatch_service, "_available_memory_mb", lambda: 999_999)
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", AsyncMock())
     item, members, _tokens = await _dispatch_approval_fixture(db)
     scope = await db.get(TeamGithubScope, item.scope_id)
@@ -193,8 +194,9 @@ async def _assert_added_path_cap_is_enforced_on_unique_normalized_paths(db, heal
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_held", [False, True])
 async def test_amendment_approval_needs_separate_delivered_owner_activation_and_preserves_held_edits(
-    db, healthy_attempt
+    db, healthy_attempt, monkeypatch, host_held
 ):
     a = healthy_attempt
     held = "BASE = 'uncommitted approved-path work'\n"
@@ -208,7 +210,42 @@ async def test_amendment_approval_needs_separate_delivered_owner_activation_and_
     assert revision.status == "approved" and a.item.active_scope_revision == 0
     assert a.item.ack_received_at is None and (a.repo / "src/base.py").read_text() == held
     await github_approval_service.ensure_continuation_decision_message(db, a.item, approval, revision)
+    blocked = host_held
+    monkeypatch.setattr(github_dispatch_service, "_host_wait_reason", lambda **_: "queued_low_memory" if blocked else None)
+    if host_held:
+        _, delivered = await github_approval_service.deliver_approved_continuation(db, a.item, approval, revision)
+        assert not delivered and revision.delivery_message_id is None and revision.status == "approved"
+        blocked = False
     await github_approval_service.deliver_approved_continuation(db, a.item, approval, revision)
+    if host_held:
+        blocked = True
+        with pytest.raises(ValueError, match="queued_low_memory"):
+            await github_dispatch_service.activate_continuation_revision(db, a.item, a.scope, revision,
+                authenticated_owner_member_id=a.owner.id, authenticated_owner_slot_id=a.owner.team_slot_id,
+                dispatch_nonce=a.item.dispatch_nonce, lease_token=a.workspace.lease_token)
+        await db.refresh(revision)
+        assert revision.status == "approved" and revision.acknowledged_at is None
+        blocked = False
+        from app.services import factory_audit_service as audit
+        record = audit.record_event
+
+        async def late_hold(*args, **kwargs):
+            nonlocal blocked
+            result = await record(*args, **kwargs)
+            if kwargs.get("event_kind") == "continuation_owner_ack":
+                blocked = True
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(audit, "record_event", late_hold)
+            with pytest.raises(ValueError, match="queued_low_memory"):
+                await github_dispatch_service.activate_continuation_revision(db, a.item, a.scope, revision,
+                    authenticated_owner_member_id=a.owner.id, authenticated_owner_slot_id=a.owner.team_slot_id,
+                    dispatch_nonce=a.item.dispatch_nonce, lease_token=a.workspace.lease_token)
+        for row in (revision, a.item, a.scope, a.owner, a.workspace):
+            await db.refresh(row)
+        assert revision.status == "approved" and a.item.active_scope_revision == 0
+        blocked = False
     changed = await github_dispatch_service.activate_continuation_revision(db, a.item, a.scope, revision,
         authenticated_owner_member_id=a.owner.id, authenticated_owner_slot_id=a.owner.team_slot_id,
         dispatch_nonce=a.item.dispatch_nonce, lease_token=a.workspace.lease_token)
