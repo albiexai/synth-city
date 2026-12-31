@@ -46,6 +46,31 @@ Future<void> _advance(WidgetTester t, int seconds) async {
   await t.pump();
 }
 
+const _open = 'Copy code and open GitHub';
+
+/// Records the platform calls, and every clipboard write that skips them.
+List<MethodCall> _platform(WidgetTester t, {bool Function()? copy}) {
+  final calls = <MethodCall>[];
+  final messenger = t.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(_github, (call) async {
+    calls.add(call);
+    return call.method != 'copyCode' || (copy?.call() ?? true);
+  });
+  messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+    if (call.method == 'Clipboard.setData') calls.add(call);
+    return null;
+  });
+  addTearDown(() {
+    messenger.setMockMethodCallHandler(_github, null);
+    messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+  });
+  return calls;
+}
+
+List<(String, Object?)> _sent(List<MethodCall> calls) => [
+  for (final call in calls) (call.method, call.arguments),
+];
+
 Future<void> _tap(WidgetTester t, String label) async {
   final target = find.text(label);
   await t.ensureVisible(target);
@@ -85,13 +110,7 @@ void main() {
   testWidgets(
     'only a tap starts mobile sign-in, and only the fixed GitHub page opens',
     (t) async {
-      final calls = <MethodCall>[];
-      t.binding.defaultBinaryMessenger.setMockMethodCallHandler(_github, (
-        call,
-      ) async {
-        calls.add(call);
-        return true;
-      });
+      final calls = _platform(t);
       final transport = DeviceTransport(poll: _approved);
       PhoneSession? issued;
       final confirmed = Completer<void>();
@@ -117,9 +136,9 @@ void main() {
       expect(find.text(_page), findsOneWidget);
       expect(find.textContaining('other.invalid'), findsNothing);
       expect(calls, isEmpty);
-      await _tap(t, 'Open GitHub');
-      expect(calls.single.method, 'openExternal');
-      expect(calls.single.arguments == _page, isTrue);
+      await _tap(t, _open);
+      expect(_sent(calls), [('copyCode', fakeCode), ('openExternal', _page)]);
+      expect(find.text('Code copied.'), findsOneWidget);
       await _advance(t, 4);
       expect(transport.polls, 0);
       await _advance(t, 1);
@@ -151,13 +170,60 @@ void main() {
     );
     await _show(t, transport);
     await _tap(t, 'Read only');
-    await _tap(t, 'Open GitHub');
+    await _tap(t, _open);
     expect(find.textContaining('Could not open GitHub'), findsOneWidget);
     expect(find.text(_page), findsOneWidget);
     expect(find.text('1a2b3c4d'), findsOneWidget);
     await _tap(t, 'Cancel');
     await _advance(t, 30);
     expect(transport.polls, 0);
+  });
+
+  testWidgets('the button, a long press and a keyboard copy only the code', (
+    t,
+  ) async {
+    final calls = _platform(t);
+    await _show(t, DeviceTransport());
+    await _tap(t, 'Read only');
+    expect(find.text('Code copied.'), findsNothing);
+    await _tap(t, 'Copy code');
+    expect(_sent(calls), [('copyCode', fakeCode)]);
+    expect(find.text('Code copied.'), findsOneWidget);
+
+    await t.longPress(find.text(fakeCode));
+    await t.pumpAndSettle();
+    final menu = t.widget<AdaptiveTextSelectionToolbar>(
+      find.byType(AdaptiveTextSelectionToolbar),
+    );
+    expect(menu.buttonItems!.map((item) => item.type), [
+      ContextMenuButtonType.copy,
+    ]);
+    await t.tap(find.text('Copy'));
+    await t.pumpAndSettle();
+    // A long press selects one part of the code; the copy is the whole code.
+    expect(_sent(calls).last, ('copyCode', fakeCode));
+    expect(calls, hasLength(2));
+
+    await t.longPress(find.text(fakeCode));
+    await t.pumpAndSettle();
+    await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await t.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await t.pumpAndSettle();
+    expect(_sent(calls).toSet(), {('copyCode', fakeCode)});
+    expect(calls, hasLength(3));
+    await _tap(t, 'Cancel');
+  });
+
+  testWidgets('a refused copy says so and still opens GitHub', (t) async {
+    final calls = _platform(t, copy: () => false);
+    await _show(t, DeviceTransport());
+    await _tap(t, 'Read only');
+    await _tap(t, _open);
+    expect(find.textContaining('Could not copy the code'), findsOneWidget);
+    expect(find.text('Code copied.'), findsNothing);
+    expect(_sent(calls).last, ('openExternal', _page));
+    await _tap(t, 'Cancel');
   });
 
   testWidgets(
@@ -432,6 +498,7 @@ void main() {
     expect(transport.polls, 0);
     await _advance(t, 1);
     expect(transport.polls, 1);
+    expect(find.text(fakeCode), findsOneWidget);
     lifecycle(AppLifecycleState.paused);
     await _advance(t, 60);
     expect(transport.polls, 1);
@@ -440,6 +507,12 @@ void main() {
     expect(transport.polls, 2);
     await _advance(t, 4);
     expect(transport.polls, 2);
+    // Landscape keeps the same code.
+    t.view.physicalSize = const Size(844, 390);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    await t.pump();
+    expect(find.text(fakeCode), findsOneWidget);
     await _tap(t, 'Cancel');
   });
 
@@ -504,8 +577,10 @@ void main() {
     final transport = DeviceTransport(
       start: () => deviceStart({'expires_in': 9}),
     );
+    _platform(t);
     await _show(t, transport);
     await _tap(t, 'Read only');
+    await _tap(t, 'Copy code');
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await _advance(t, 10);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -513,6 +588,12 @@ void main() {
     expect(transport.polls, 0);
     expect(find.textContaining('The code expired'), findsOneWidget);
     expect(find.text(fakeCode), findsNothing);
+    expect(find.text('Code copied.'), findsNothing);
+    transport.start = null;
+    await _tap(t, 'Read only'); // A new code is one tap away.
+    expect(find.text(fakeCode), findsOneWidget);
+    expect(find.text('Code copied.'), findsNothing);
+    await _tap(t, 'Cancel');
   });
 
   testWidgets(

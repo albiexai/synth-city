@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/device_sign_in.dart';
@@ -70,8 +71,23 @@ void main() {
           await t.pumpAndSettle();
           expect(find.text(fakeCode), findsOneWidget);
           expect(find.text(deviceOrigin.origin), findsOneWidget);
-          expect(find.text('Open GitHub').hitTestable(), findsOneWidget);
           await capture('approval');
+          await t.ensureVisible(find.text('Copy code and open GitHub'));
+          await t.pumpAndSettle();
+          expect(
+            find.text('Copy code and open GitHub').hitTestable(),
+            findsOneWidget,
+          );
+          t.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            const MethodChannel('synth_mobile/github'),
+            (_) async => true,
+          );
+          await t.ensureVisible(find.text('Copy code'));
+          await t.pumpAndSettle();
+          await t.tap(find.text('Copy code').hitTestable());
+          await t.pumpAndSettle();
+          expect(find.text('Code copied.'), findsOneWidget);
+          await capture('copied');
           await t.pumpWidget(const SizedBox.shrink());
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),

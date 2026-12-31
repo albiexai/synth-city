@@ -128,6 +128,7 @@ class _DeviceSignInState extends State<DeviceSignIn>
   _Challenge? _challenge;
   PhoneSession? _approved;
   bool _confirming = false;
+  bool? _copied; // null until the person copies the code
   String? _problem;
 
   @override
@@ -169,6 +170,7 @@ class _DeviceSignInState extends State<DeviceSignIn>
     _challenge = null;
     _approved = null;
     _confirming = false;
+    _copied = null;
     _problem = problem;
   }
 
@@ -303,6 +305,27 @@ class _DeviceSignInState extends State<DeviceSignIn>
     }
   }
 
+  // The only clipboard writer of this screen: the platform marks the clip as
+  // sensitive. It takes the user code and never the handle or a token.
+  Future<void> _copy(_Challenge challenge) async {
+    var copied = false;
+    try {
+      copied =
+          await _github.invokeMethod<bool>('copyCode', challenge.code) == true;
+    } on PlatformException {
+      // The code stays on screen for the person to type.
+    } on MissingPluginException {
+      // No registered clipboard writer.
+    }
+    if (_challenge == challenge) setState(() => _copied = copied);
+  }
+
+  Future<void> _copyAndOpen(_Challenge challenge) async {
+    // Copy first: Android refuses a clipboard write behind the browser.
+    await _copy(challenge);
+    if (_challenge == challenge) await _open(challenge);
+  }
+
   Future<void> _open(_Challenge challenge) async {
     try {
       if (await _github.invokeMethod<bool>('openExternal', _devicePage) == true)
@@ -319,6 +342,39 @@ class _DeviceSignInState extends State<DeviceSignIn>
       );
     }
   }
+
+  // A long press selects the code. Every way to copy the selection goes to
+  // [_copy], and the menu offers no other action.
+  Widget _code(_Challenge challenge, ThemeData theme) => Actions(
+    actions: {
+      CopySelectionTextIntent: CallbackAction<CopySelectionTextIntent>(
+        onInvoke: (_) => _copy(challenge),
+      ),
+    },
+    child: SelectionArea(
+      contextMenuBuilder: (context, region) =>
+          AdaptiveTextSelectionToolbar.buttonItems(
+            anchors: region.contextMenuAnchors,
+            buttonItems: [
+              ContextMenuButtonItem(
+                type: ContextMenuButtonType.copy,
+                onPressed: () {
+                  region.hideToolbar();
+                  unawaited(_copy(challenge));
+                },
+              ),
+            ],
+          ),
+      child: Text(
+        challenge.code,
+        key: const ValueKey('device-user-code'),
+        textDirection: TextDirection.ltr,
+        style: theme.textTheme.headlineMedium!.copyWith(
+          fontFamily: 'monospace',
+        ),
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -379,14 +435,37 @@ class _DeviceSignInState extends State<DeviceSignIn>
                               'Enter this code on GitHub, then return here.',
                             ),
                             const SizedBox(height: 16),
-                            Text(
-                              challenge.code,
-                              key: const ValueKey('device-user-code'),
-                              textDirection: TextDirection.ltr,
-                              style: theme.textTheme.headlineMedium!.copyWith(
-                                fontFamily: 'monospace',
-                              ),
+                            Wrap(
+                              spacing: 16,
+                              runSpacing: 8,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                _code(challenge, theme),
+                                OutlinedButton(
+                                  style: OutlinedButton.styleFrom(
+                                    minimumSize: const Size(48, 48),
+                                  ),
+                                  onPressed: () => _copy(challenge),
+                                  child: const Text('Copy code'),
+                                ),
+                              ],
                             ),
+                            if (_copied case final copied?) ...[
+                              const SizedBox(height: 8),
+                              Semantics(
+                                liveRegion: true,
+                                child: Text(
+                                  copied
+                                      ? 'Code copied.'
+                                      : 'Could not copy the code. Type it on GitHub.',
+                                  style: theme.textTheme.bodyMedium!.copyWith(
+                                    color: copied
+                                        ? theme.colorScheme.onSurfaceVariant
+                                        : theme.colorScheme.error,
+                                  ),
+                                ),
+                              ),
+                            ],
                             const SizedBox(height: 8),
                             Text(
                               _devicePage,
@@ -428,14 +507,24 @@ class _DeviceSignInState extends State<DeviceSignIn>
                             FilledButton(
                               style: FilledButton.styleFrom(
                                 minimumSize: const Size(48, 48),
+                                // The longer label wraps at large text.
+                                padding: challenge == null
+                                    ? null
+                                    : const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                        vertical: 8,
+                                      ),
                               ),
                               onPressed: challenge == null
                                   ? () => _start(control: true)
-                                  : () => _open(challenge),
+                                  : () => _copyAndOpen(challenge),
                               child: Text(
                                 challenge == null
                                     ? 'Allow control'
-                                    : 'Open GitHub',
+                                    : 'Copy code and open GitHub',
+                                textAlign: challenge == null
+                                    ? null
+                                    : TextAlign.center,
                               ),
                             ),
                             if (challenge == null) ...[
