@@ -119,6 +119,7 @@ class TimeAway:
         self._first: Clocks | None = None  # of this controller, until it is compared with the stored note
         self._last: Clocks | None = None
         self._found = None  # what this controller found at its start: the note, inbox reads and Mail sessions
+        self._marked = False  # the stored note has the mark "unknown"
         self._earlier = 0.0  # The counter of elapsed seconds is this plus the seconds since the boot.
         self._unstored: list[Gap] = []
 
@@ -145,6 +146,7 @@ class TimeAway:
                 if self._found is None:  # before anybody can answer
                     row = (await db.execute(select(*_note_columns(db.get_bind().dialect.name)).where(*note))).first()
                     self._found = (row is not None, row and _read_note(*row), *await self._answers_until_now(db))
+                    self._marked = bool(self._found[1]) and "unknown" in self._found[1][0]
                 stored, last_note = self._found[:2]
                 if now.boot_id is None:  # Compare later. The next controller must know that this one ran.
                     if last_note and now is not self._first:
@@ -152,6 +154,7 @@ class TimeAway:
                         await db.execute(update(HostReading).where(*note).values(
                             values={**last_note[0], "unknown": True}))
                         await db.commit()
+                        self._marked = True
                     return
                 damaged = stored and not last_note
                 if last_note:
@@ -169,7 +172,7 @@ class TimeAway:
                     self._earlier = max(0.0, (newest or 0.0) - now.boot)
                     logger.warning("host_time_away_note_unreadable")  # never its content
                 self._first = None
-                if not (self._unstored or damaged):
+                if not (self._unstored or damaged or self._marked):  # a new note removes the mark at once (#3659)
                     return  # a start without a gap changes nothing in the database (T-G2)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
             values = {"boot_id": str(now.boot_id), "boot": now.boot, "awake": now.awake, "earlier": self._earlier}

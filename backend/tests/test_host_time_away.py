@@ -704,3 +704,28 @@ async def test_a_team_keeps_only_the_inbox_reads_of_its_own_members(away_db, hos
         await db.execute(update(MailTeamMember).values(last_inbox_checked_at=datetime.utcnow()))
     await controller.check()
     assert None not in await started(session)
+
+
+@pytest.mark.parametrize("earlier", [False, True], ids=["by this controller", "by an earlier controller"])
+async def test_the_mark_of_a_missing_boot_id_goes_with_the_first_check_that_has_it(away_db, host, earlier):
+    session, _ = away_db
+    await add_team(session, 6)
+    await run(session, host)
+    stored = await note(session)
+    host.run(30)
+    await TimeAway(session, host).check()  # a start without an outage changes nothing
+    assert (await note(session)).values == stored.values and (await note(session)).observed_at == stored.observed_at
+    host.unread = True
+    controller = TimeAway(session, host)
+    for _ in range(3):
+        await controller.check()
+        host.run(30)
+    assert "unknown" in (await note(session)).values
+    host.unread = False
+    controller = TimeAway(session, host) if earlier else controller
+    await controller.check()
+    host.run(300)  # the controller ends at once and is away
+    await TimeAway(session, host).check()
+    assert [(gap.kind, gap.ended_at - gap.started_at) for gap in await rows(session, HostGap)] == [
+        ("controller", timedelta(seconds=300))]
+    assert len(await rows(session, MailMessage)) == 1
