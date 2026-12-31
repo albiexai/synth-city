@@ -212,7 +212,8 @@ The Overview shows the same facts as the Android Overview. It only reads.
 - **Freshness:** `Current` means the controller's observation is under one minute old. Otherwise it shows `Stale` and the age. After a failed refresh, the screen keeps the last overview and says so.
 - **Counts:** the numbers come from the controller (`GET /api/v1/factory/overview`). The client never counts them again.
 - **Active campaigns:** each campaign shows its team, selector and progress, for example `5 of 20 done`. Progress comes from the team's summary. A campaign without a unique team summary shows no progress.
-- **Reads:** the Overview reads only `/api/v1/factory/overview`, the live campaign list and one team summary for each team in that list.
+- **Host (admins, controller 4.8):** `Host healthy`, or one line for each host problem, the last time away and the teams that are not started. A member sees no Host section; every user reads on a work item why it waits.
+- **Reads:** the Overview reads `/api/v1/factory/overview`, the live campaign list and one team summary for each team in that list. For a signed-in admin it also reads `/api/v1/health/host`, and the team list when a team is not started. It reads the host again at most once a minute.
 
 | Key | Action |
 |---|---|
@@ -222,7 +223,7 @@ The Overview shows the same facts as the Android Overview. It only reads.
 | `r` | Refresh now |
 | `Esc` or `H` | Return to the workboard. On the board that a count opened, `Esc` returns to the Overview. |
 
-A controller older than 4.5 has no Overview route. The screen then says `Overview needs 4.5 or later`, and the workboard keeps working.
+A controller older than 4.5 has no Overview route. The screen then says `Overview needs 4.5 or later`, and the workboard keeps working. A controller older than 4.8 has no host report: an admin then reads `This controller does not report the host. Update it to v4.8.`
 
 ### Live agent terminal picker (`m`)
 

@@ -171,6 +171,7 @@ type model struct {
 	overview             *overviewPanel
 	overviewBack         *overviewPanel // the Overview that a count opened this board from; Esc returns to it
 	overviewer           overviewReader // nil when the client cannot read the Overview
+	hoster               hostReader     // nil when the client cannot read the host report
 	teams                *teamsPanel
 	campaignList         *campaignListPanel
 	search               *issueSearch
@@ -246,6 +247,7 @@ func newModel(ctx context.Context, c reader, q factory.Query, follow int64, inte
 	m.signer, _ = c.(signer)
 	m.tokenNotice, _ = c.(tokenNoticer)
 	m.overviewer, _ = c.(overviewReader)
+	m.hoster, _ = c.(hostReader)
 	if follow > 0 {
 		m.follow = true
 		m.inspect = &inspection{id: follow}
@@ -910,6 +912,13 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 		if o := m.overview.counts; o != nil {
 			earliest(age(o.GeneratedAt, now).next)
 		}
+		// The screen changes when the host report gets old, also while nothing is read.
+		if h := m.overview.host; h != nil {
+			_, sampled := memorySample(h)
+			if t := m.overview.hostSent.Add(hostStale - sampled); t.After(now) {
+				earliest(t)
+			}
+		}
 	} else if m.campaigns != nil {
 		earliest(m.campaigns.due)
 		earliest(age(m.campaigns.lastGood, now).next) // the page shows the age of its reading
@@ -1039,7 +1048,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case overviewResult:
 		cmd = m.receiveOverview(msg, now)
 	case overviewCampaignsResult:
-		m.receiveOverviewCampaigns(msg, now)
+		cmd = m.receiveOverviewCampaigns(msg, now)
+	case hostResult:
+		m.receiveHost(msg)
 	case teamResult:
 		m.receiveTeams(msg)
 	case campaignRetroResult:
