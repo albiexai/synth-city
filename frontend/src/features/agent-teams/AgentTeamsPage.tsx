@@ -805,6 +805,7 @@ function LaunchPlanDialog({
           )}
         </DialogHeader>
         {loading && <div className="py-8 text-sm text-muted-foreground">Planning launch...</div>}
+        {plan?.host_warning && <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-sm text-amber-800 dark:text-amber-300">{plan.host_warning}</p>}
         {(plan || result) && (
           // Only this part scrolls, so the title and the buttons stay in view with a long roster.
           <div

@@ -20,7 +20,7 @@ from app.services.host_reader import host_reader
 from app.services.instance_identity import read_factory_instance_id
 from app.services.memory_diagnostics import read_diagnostic_samples
 from app.services.operations_health_service import operations_health_service
-from app.services.supervisor_sessions.service import SupervisorSessionError, is_admin_without_phone, require_user
+from app.services.supervisor_sessions.service import is_admin_without_phone
 from app.services.team_directors_service import serialize_policy_write
 
 # Under /health on purpose: it is the detail behind the health fields, and the factory pages keep "operations" out
@@ -113,14 +113,17 @@ _EXCEPTION_REFUSALS = {
     "exception_running": "New work already starts despite this problem.",
     "no_hold": "This problem does not hold new work now.",
 }
+_NOT_AN_ADMIN_NOW = "Only a signed-in admin can do this. A phone or a key cannot."
 
 
 async def _require_admin_now(db: AsyncSession, principal) -> None:
     """A person who is an admin at this moment and does not use a phone. The locks last until the commit."""
-    require_user(principal)
-    await serialize_policy_write(db)
-    if not await is_admin_without_phone(db, principal):
-        raise SupervisorSessionError("admin_required", 403)
+    allowed = principal.credential == "session"
+    if allowed:
+        await serialize_policy_write(db)
+        allowed = await is_admin_without_phone(db, principal)
+    if not allowed:
+        raise HTTPException(403, detail={"code": "admin_required", "message": _NOT_AN_ADMIN_NOW})
 
 
 @router.post("/host/exceptions", status_code=201)
@@ -134,19 +137,14 @@ async def start_host_exception(body: HostExceptionRequest, response: Response, d
             lambda session: _require_admin_now(session, principal))
     except ExceptionRefused as error:
         raise HTTPException(409, detail=_EXCEPTION_REFUSALS[str(error)], headers={"Cache-Control": "no-store"}) from error
-    except SupervisorSessionError as error:
-        raise HTTPException(error.status, detail=error.code) from error
     return {"id": granted.id, "source_key": body.source_key, "reason": body.reason, "expires_at": granted.expires_at}
 
 
 @router.delete("/host/exceptions/{exception_id}", status_code=204)
 async def end_host_exception(exception_id: UUID, db: AsyncSession = Depends(get_db),
                              principal=Depends(require_route_authority)):
-    try:
-        await db.commit()  # the check starts a transaction of its own, with a write first
-        await _require_admin_now(db, principal)
-    except SupervisorSessionError as error:
-        raise HTTPException(error.status, detail=error.code) from error
+    await db.commit()  # the check starts a transaction of its own, with a write first
+    await _require_admin_now(db, principal)
     # The problem holds work again from here on, also when the database refuses the rest.
     ended = host_levels.end_exception(exception_id, audit.derive_actor(actor_kind="operator"))
     await db.commit()

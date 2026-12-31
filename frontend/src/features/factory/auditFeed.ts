@@ -100,6 +100,9 @@ const KIND_LABELS: Record<string, KindLabel> = {
   continuation_decision: { action: "decided on a plan to continue for" },
   continuation_ack: { action: "acknowledged an approved plan for" },
   approval_decision: { action: "decided on a plan for" },
+  host_hold_exception_started: { action: "let new work start despite a problem of" },
+  host_hold_exception_ended: { action: "ended the exception for a problem of" },
+  host_hold_exception_ended_on_start: { action: "ended the exception for a problem of" },
 };
 
 /** #3564: an admin stopped another person's Supervisor. The other Supervisor events have no text yet. */
@@ -234,6 +237,7 @@ function subjectOf(event: AuditEventRead, team: FeedTeam): FeedSubject | null {
   if (event.event_kind === "team_delete" || event.event_kind === "leader_assignment" || adminStop(event)) {
     return { text: `team ${team.name}`, href: team.href };
   }
+  if (event.event_kind.startsWith("host_hold_exception_")) return { text: "the host", href: "/host" };
   if (issue || pr) {
     const where = [repoText, issue ? `#${issue}` : null].filter(Boolean).join(" ");
     const text = pr ? `${where ? `${where}, ` : ""}PR #${pr}` : where;

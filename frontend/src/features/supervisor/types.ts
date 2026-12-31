@@ -67,6 +67,8 @@ export interface SupervisorLaunchOptions {
   default_effort: string | null
   /** The modes that the factory allows. The first one is its default. */
   permission_modes?: string[]
+  /** A problem of the host holds new work (#3705). The launch can go on. An older factory does not send it. */
+  host_warning?: string | null
   team_models: { model: string; slot_names: string[]; selectable: boolean }[]
 }
 
