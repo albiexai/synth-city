@@ -63,6 +63,44 @@ from tests.agent_teams.test_github_verification_service import _database
 from tests.test_host_time_away import asleep, start_without_database
 
 
+async def _timer_clock(db):
+    from app.services.instance_identity import install_factory_instance
+    from tests.test_host_time_away import Host, run
+
+    await install_factory_instance(await db.connection())
+    await db.commit()
+    host = Host()
+    controller = await run(async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False), host)
+    return host, controller
+
+
+async def _timer_after_host_gap(db, item, timer, should_stop=True, *authority):
+    """Use a real gap and real timer, then let the existing test check its normal result."""
+    if not should_stop:
+        await timer()
+        return
+    from app.services import host_time_away as away
+    from tests.test_host_time_away import advance_checks, HOUR
+
+    host, controller = await _timer_clock(db)
+    host.sleep(13 * HOUR)
+    initial = item.dispatch_status, item.escalation_reason, tuple(row.status for row in authority)
+    lease = await db.scalar(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == item.id))
+    await db.commit()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(away, "time_away", controller)
+        for _ in range(2):
+            await timer()  # before and after the clock reader records the gap
+            for row in (item, *authority):
+                await db.refresh(row)
+            assert (item.dispatch_status, item.escalation_reason, tuple(row.status for row in authority)) == initial
+            assert await db.scalar(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == item.id)) == lease
+            await db.commit()
+            await controller.check()
+        await advance_checks(controller, host, 900)
+        await timer()
+
+
 @pytest_asyncio.fixture
 async def db():
     async with _database() as session:
@@ -4647,7 +4685,8 @@ async def _check_continuation_monitor_uses_team_idle_and_grace(db, monkeypatch, 
     item.continuation_nudged_at = previous_nudge
     await db.commit()
 
-    await github_dispatch_service.monitor_continuation(db, scope, slots)
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_continuation(db, scope, slots),
+                                escalated, revision)
 
     await db.refresh(item)
     await db.refresh(revision)
@@ -4655,6 +4694,32 @@ async def _check_continuation_monitor_uses_team_idle_and_grace(db, monkeypatch, 
     assert item.dispatch_status == ("escalated" if escalated else "dispatched")
     assert item.escalation_reason == ("owner_idle_timeout" if escalated else None)
     assert revision.status == ("superseded" if escalated else "active")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_continuation_idle_waits_if_gap_arrives_during_contact(db, monkeypatch):
+    from app.services import host_time_away as away, native_owner_contact as native
+    from tests.test_host_time_away import HOUR
+
+    _preset, slots, scope = await _team(db)
+    old = datetime.utcnow() - timedelta(hours=13)
+    item, _, revision, _ = await _active_continuation(db, scope, slots[1], issue_number=944,
+                                                     activated_at=old, owner_contact_at=old)
+    item.continuation_nudged_at = old
+    await db.commit()
+    host, controller = await _timer_clock(db)
+    monkeypatch.setattr(away, "time_away", controller)
+
+    async def gap_during_contact(*args):
+        host.sleep(13 * HOUR)
+        return False
+
+    monkeypatch.setattr(native, "renew_native_owner_contact", gap_during_contact)
+    await github_dispatch_service.monitor_continuation(db, scope, slots)
+    await db.refresh(item)
+    await db.refresh(revision)
+    assert item.dispatch_status == "dispatched" and revision.status == "active"
 
 
 @pytest.mark.invariant
@@ -6540,7 +6605,8 @@ async def test_recovery_monitor_expires_pending_authority_and_mail_atomically(
 
     preset.autonomy_enabled = True
     await db.commit()
-    await github_dispatch_service.monitor_recovery(db, scope, slots)
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_recovery(db, scope, slots),
+                                True, request, revision)
 
     await db.refresh(request)
     await db.refresh(revision)
@@ -6551,6 +6617,56 @@ async def test_recovery_monitor_expires_pending_authority_and_mail_atomically(
     assert item.dispatch_status == "escalated"
     assert item.escalation_reason == "retry_count_exhausted"
     assert nudges == []
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "approved"])
+async def test_recovery_expiry_waits_if_gap_arrives_inside_transport(db, monkeypatch, status):
+    from app.services import host_time_away as away
+    from tests.test_host_time_away import advance_checks, HOUR
+
+    _preset, slots, scope, item, workspace, owner, _session = await _recoverable_escalated_item(db)
+    request, revision, _leader = await _continuation_transport_authority(db, item, workspace, owner, status=status)
+    request.request_message_id = (await _send_continuation_request_root(db, item, request, revision)).id
+    revision.expires_at = datetime.utcnow() - timedelta(seconds=1)
+    await db.commit()
+    host, controller = await _timer_clock(db)
+    monkeypatch.setattr(away, "time_away", controller)
+    refresh, ensure = db.refresh, github_approval_service.ensure_continuation_decision_message
+    interrupted = False
+
+    async def gap_after_refresh(row, *args, **kwargs):
+        nonlocal interrupted
+        await refresh(row, *args, **kwargs)
+        if row is revision and not interrupted:
+            interrupted = True
+            host.sleep(13 * HOUR)
+
+    async def gap_after_decision(*args, **kwargs):
+        nonlocal interrupted
+        result = await ensure(*args, **kwargs)
+        if not interrupted:
+            interrupted = True
+            host.sleep(13 * HOUR)
+        return result
+
+    if status == "pending":
+        monkeypatch.setattr(db, "refresh", gap_after_refresh)
+    else:
+        monkeypatch.setattr(github_approval_service, "ensure_continuation_decision_message", gap_after_decision)
+    await github_dispatch_service.monitor_recovery(db, scope, slots)
+    assert interrupted
+    await db.refresh(revision)
+    await db.refresh(request)
+    assert (request.status, revision.status) == (status, "proposed" if status == "pending" else "approved")
+    assert workspace.leased_item_id == item.id
+    await db.commit()
+    await controller.check()
+    await advance_checks(controller, host, 900)
+    await github_dispatch_service.monitor_recovery(db, scope, slots)
+    await db.refresh(revision)
+    assert revision.status == "expired"
 
 
 @pytest.mark.invariant
@@ -6580,7 +6696,8 @@ async def test_recovery_monitor_expires_approved_unacked_revision_without_delive
 
     monkeypatch.setattr(agent_mail_service, "auto_nudge_members", record_nudge)
 
-    await github_dispatch_service.monitor_recovery(db, scope, slots)
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_recovery(db, scope, slots),
+                                True, request, revision)
 
     await db.refresh(request)
     await db.refresh(revision)
@@ -6801,12 +6918,8 @@ async def _check_brief_unread_escalates_after_delivery_retries_exhausted(db, mon
     await db.commit()
     await _lease_for(db, scope, item)
 
-    await github_dispatch_service.monitor_dispatched(
-        db,
-        scope,
-        preset_slots=slots,
-        wake_state_by_slot={slots[0].id: "wakeable", slots[1].id: "wakeable"},
-    )
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_dispatched(
+        db, scope, preset_slots=slots, wake_state_by_slot={slots[0].id: "wakeable", slots[1].id: "wakeable"}), escalated)
 
     await db.refresh(item)
     assert item.dispatch_status == ("escalated" if escalated else "dispatched")
@@ -7008,15 +7121,70 @@ async def test_monitor_escalates_when_leader_offline(db):
     db.add(item)
     await db.commit()
 
-    await github_dispatch_service.monitor_dispatched(
-        db,
-        scope,
-        preset_slots=slots,
-        wake_state_by_slot={architect.id: "offline", slots[1].id: "wakeable"},
-    )
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_dispatched(
+        db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "offline", slots[1].id: "wakeable"}))
     await db.refresh(item)
     assert item.dispatch_status == "escalated"
     assert item.escalation_reason == "leader_offline"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_leader_offline_waits_for_known_team_after_unreadable_id(db, monkeypatch, tmp_path):
+    from app.models.database import HostGapTeam
+    from app.services import host_time_away as away
+    from tests.test_host_time_away import answer, advance_checks, HOUR
+
+    preset, slots, scope = await _team(db)
+    for slot in slots:
+        db.add(MailTeamMember(identity_key=f"gap:{slot.id}", repo_id=slot.repo_id, repo_path=slot.repo_path,
+                              repo_name=slot.repo_name, display_name=slot.display_name,
+                              team_preset_id=preset.id, team_slot_id=slot.id))
+    old = datetime.utcnow() - timedelta(hours=13)
+    item = GithubWorkItem(scope_id=scope.id, issue_number=52, issue_title="x", issue_url="u",
+                          github_updated_at=old, dispatch_status="dispatched", owner_slot_id=slots[1].id,
+                          dispatched_at=old, updated_at=old)
+    db.add(item)
+    await db.commit()
+    workspace = await _lease_for(db, scope, item, lease_last_owner_contact_at=old)
+    host, _ = await _timer_clock(db)
+    maker = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+    host.restart(13 * HOUR)
+    controller = away.TimeAway(maker, host)
+    await controller.check()
+
+    async def monitor():
+        await github_dispatch_service.monitor_dispatched(db, scope, slots, {slots[0].id: "offline", slots[1].id: "wakeable"})
+        await db.refresh(item)
+        await db.refresh(workspace)
+        await db.commit()
+
+    monkeypatch.setattr(away, "time_away", controller)
+    await monitor()
+    assert item.dispatch_status == "dispatched"
+    host.run(30)
+    monkeypatch.setattr(away, "BOOT_ID", tmp_path / "missing")
+    host.unread = True
+    controller = away.TimeAway(maker, host)
+    monkeypatch.setattr(away, "time_away", controller)
+    await controller.check()
+    await monitor()
+    assert item.dispatch_status == "dispatched" and workspace.leased_item_id == item.id
+    assert (await db.scalar(select(HostGapTeam))).started_at is None
+    await db.commit()
+    host.unread = False
+    await controller.check()
+    await monitor()
+    assert item.dispatch_status == "dispatched"
+    for slot in slots:
+        await answer(maker, slot.id, host.now.wall)
+    await controller.check()
+    await advance_checks(controller, host, 870)
+    await monitor()
+    assert item.dispatch_status == "dispatched" and workspace.leased_item_id == item.id
+    await advance_checks(controller, host, 30)
+    await monitor()
+    assert item.escalation_reason == "leader_offline" and item.dispatch_status == "escalated"
 
 
 @pytest.mark.invariant
@@ -7078,12 +7246,8 @@ async def test_monitor_escalates_when_owner_offline(db):
     db.add(item)
     await db.commit()
 
-    await github_dispatch_service.monitor_dispatched(
-        db,
-        scope,
-        preset_slots=slots,
-        wake_state_by_slot={architect.id: "wakeable", backend.id: "offline"},
-    )
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_dispatched(
+        db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "wakeable", backend.id: "offline"}))
 
     await db.refresh(item)
     assert item.dispatch_status == "escalated"
@@ -7302,6 +7466,37 @@ async def test_leader_ack_write_refuses_changed_team_grace(db, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_leader_ack_waits_if_gap_arrives_during_activity_probe(db, monkeypatch):
+    from app.services import host_time_away as away
+    from tests.test_host_time_away import HOUR
+
+    _preset, slots, scope = await _team(db)
+    leader, owner = slots
+    old = datetime.utcnow() - timedelta(seconds=settings.github_leader_ack_timeout_seconds + 10)
+    item = GithubWorkItem(scope_id=scope.id, issue_number=925, issue_title="Ack fixture", issue_url="u",
+                          github_updated_at=old, dispatch_status="dispatched", owner_slot_id=owner.id,
+                          dispatched_at=old, updated_at=old, last_nudge_at=old)
+    db.add(item)
+    await db.commit()
+    await _lease_for(db, scope, item, lease_last_owner_contact_at=old)
+    request = await _pending_initial_plan(db, item, slots, old)
+    host, controller = await _timer_clock(db)
+    monkeypatch.setattr(away, "time_away", controller)
+
+    async def gap_during_probe(*args, **kwargs):
+        host.sleep(13 * HOUR)
+        return False
+
+    monkeypatch.setattr(github_dispatch_service, "_leader_is_active", gap_during_probe)
+    await github_dispatch_service._monitor_leader_ack(db, scope, item, leader, request)
+    assert controller.timers_wait(scope.preset_id)
+    await db.refresh(item)
+    await db.refresh(request)
+    assert item.dispatch_status == "dispatched" and request.status == "pending"
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rows", [
     pytest.param(((None, 185, True), (60, 90, True)), id="escalated"),
     pytest.param(((None, 90, False),), id="waiting"),
@@ -7345,9 +7540,9 @@ async def _check_monitor_escalates_leader_ack_after_nudge_grace(db, monkeypatch,
     await _lease_for(db, scope, item, lease_last_owner_contact_at=old)
     request = await _pending_initial_plan(db, item, slots, old)
 
-    await github_dispatch_service.monitor_dispatched(
-        db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "wakeable", backend.id: "wakeable"}
-    )
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_dispatched(
+        db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "wakeable", backend.id: "wakeable"}),
+        escalated, request)
     await db.refresh(item)
     assert item.dispatch_status == ("escalated" if escalated else "dispatched")
     assert item.escalation_reason == ("leader_ack_timeout" if escalated else None)
@@ -7607,9 +7802,8 @@ async def _check_monitor_escalates_idle_owner_after_nudge_grace(db, monkeypatch,
     await db.commit()
     await _lease_for(db, scope, item, lease_last_owner_contact_at=old)
 
-    await github_dispatch_service.monitor_dispatched(
-        db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "wakeable", backend.id: "wakeable"}
-    )
+    await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_dispatched(
+        db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "wakeable", backend.id: "wakeable"}), escalated)
     await db.refresh(item)
     assert item.dispatch_status == ("escalated" if escalated else "dispatched")
     assert item.escalation_reason == ("owner_idle_timeout" if escalated else None)

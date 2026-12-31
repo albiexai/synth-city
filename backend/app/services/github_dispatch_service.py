@@ -3748,9 +3748,10 @@ class GithubDispatchService:
     ) -> None:
         # #938: advance the advisory effort ledger of this scope's limited items; it never ends or expires work.
         from app.services.github_effort_limit_service import effort_limit_service
+        from app.services.host_time_away import time_away
         from app.services.owner_observation_pause import expire_waiting_observations
 
-        scope_id = scope.id
+        scope_id, preset_id = scope.id, scope.preset_id
         observed_before = datetime.utcnow()
         await effort_limit_service.tick_scope(db, scope)
         # #1338: close the operator waits (holds, pauses) that ended without a release, for every item of the scope.
@@ -3761,6 +3762,8 @@ class GithubDispatchService:
             # Drop the pass's writes and reload what the monitor still holds; a bare rollback would expire them.
             await recover_session(db, exc, discard=True)
             logger.warning("operator_wait_reconcile_failed scope_id=%s error_type=%s", scope.id, type(exc).__name__)
+        if time_away.timers_wait(preset_id):
+            return
         enabled = sorted(
             [slot for slot in preset_slots if slot.enabled],
             key=lambda slot: slot.position,
@@ -3792,6 +3795,8 @@ class GithubDispatchService:
             GithubWorkItem.active_scope_revision == 0,
             or_(GithubWorkItem.handoff_state.is_(None), GithubWorkItem.handoff_state == "accepted"),
         ):
+            if time_away.timers_wait(preset_id):
+                return
             if self._within_registration_grace(item):
                 continue
             if leader_wake == "offline":
@@ -3806,6 +3811,8 @@ class GithubDispatchService:
                 await self.escalate(db, item, "owner_offline")
                 continue
             if not await self._brief_delivered(db, item):
+                if time_away.timers_wait(preset_id):
+                    return
                 anchor = item.brief_delivery_nudge_at
                 if anchor is None:
                     await self._nudge_owner_for_brief(db, item)
@@ -3821,6 +3828,8 @@ class GithubDispatchService:
                 ) < settings.github_brief_delivery_max_nudges:
                     await self._nudge_owner_for_brief(db, item)
                     continue
+                if time_away.timers_wait(preset_id):
+                    return
                 await self.escalate(db, item, "brief_unread")
                 continue
             if not self._ack_satisfied(item):
@@ -3846,6 +3855,8 @@ class GithubDispatchService:
             )
             from app.services.owner_observation_pause import initial_recovery_grace
             idle_overdue = idle_overdue or await initial_recovery_grace(db, item, idle_anchor)
+            if time_away.timers_wait(preset_id):
+                return
             if not idle_overdue:
                 continue
             if item.last_nudge_at is None or item.last_nudge_at < idle_anchor:
@@ -3856,7 +3867,11 @@ class GithubDispatchService:
                 from app.services.owner_observation_pause import handle_observation_gap
                 if await handle_observation_gap(db, scope, item):
                     continue
+                if time_away.timers_wait(preset_id):
+                    return
                 await self.escalate(db, item, "owner_idle_timeout")
+        if time_away.timers_wait(preset_id):
+            return
         await expire_waiting_observations(db, scope_id, GithubWorkItem.active_scope_revision == 0,
                                           now=observed_before)
         await db.commit()
@@ -3924,9 +3939,12 @@ class GithubDispatchService:
         preset_slots: list[AgentTeamSlot],
         recovery_only_attempt: GithubRecoveryOnlyAttempt | None = None,
     ) -> None:
+        from app.services.host_time_away import time_away
         from app.services.owner_observation_pause import expire_waiting_observations
 
-        scope_id = scope.id
+        scope_id, preset_id = scope.id, scope.preset_id
+        if time_away.timers_wait(preset_id):
+            return
         observed_before = datetime.utcnow()
         enabled_slot_ids = {slot.id for slot in preset_slots if slot.enabled}
         item_filters = (
@@ -3940,6 +3958,8 @@ class GithubDispatchService:
             GithubWorkItem.pr_number.is_not(None),
             *item_filters,
         ):
+            if time_away.timers_wait(preset_id):
+                return
             revision = (
                 await db.execute(
                     select(GithubAttemptScopeRevision).where(
@@ -3989,6 +4009,8 @@ class GithubDispatchService:
                 continue
             preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
             idle_seconds, grace_seconds = owner_contact_windows(preset, effective_policy(item, scope))
+            if time_away.timers_wait(preset_id):
+                return
             now = datetime.utcnow()
             anchors = [
                 value
@@ -4052,6 +4074,8 @@ class GithubDispatchService:
             from app.services.owner_observation_pause import handle_observation_gap
             if await handle_observation_gap(db, scope, item):
                 continue
+            if time_away.timers_wait(preset_id):
+                return
             revision.status = "superseded"
             await self.escalate(
                 db,
@@ -4070,7 +4094,8 @@ class GithubDispatchService:
                 elapsed_seconds=elapsed.total_seconds(),
                 action="escalate_idle",
             )
-        await expire_waiting_observations(db, scope_id, *item_filters, now=observed_before)
+        if not time_away.timers_wait(preset_id):
+            await expire_waiting_observations(db, scope_id, *item_filters, now=observed_before)
 
     async def monitor_recovery(
         self,
@@ -4905,10 +4930,11 @@ class GithubDispatchService:
                                   item: GithubWorkItem, leader: AgentTeamSlot,
                                   request: GithubApprovalRequest) -> None:
         from app.services.github_coordination_service import hold_code
+        from app.services.host_time_away import time_away
         from app.services.native_owner_contact import contact_context, refresh_contact_context
         from app.services.operations_health_service import record_uncovered_notice
 
-        if hold_code():
+        if hold_code() or time_away.timers_wait(scope.preset_id):
             return
         await db.refresh(scope)
         preset = await db.get(AgentTeamPreset, scope.preset_id, populate_existing=True)
@@ -4978,7 +5004,7 @@ class GithubDispatchService:
             guard.append(~exists(select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == item.id)))
         locked = await db.execute(update(GithubWorkItem).where(*guard).values(
             updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
-        if locked.rowcount != 1 or hold_code():
+        if locked.rowcount != 1 or hold_code() or time_away.timers_wait(scope.preset_id):
             return
         # The existing timeout CAS revalidates participants, round and pending status.
         reminded = request.leader_ack_reminded_at

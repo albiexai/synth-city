@@ -220,6 +220,83 @@ async def test_an_outage_is_recorded_and_told_once_to_each_supervisor(
     assert len(await started(session)) == (len(teams) if reason == "computer" else 0)
 
 
+async def advance_checks(controller, host, seconds):
+    for _ in range(seconds // 30):
+        host.run(30)
+        await controller.check()
+
+
+@pytest.mark.parametrize("new_controller", [False, True])
+@pytest.mark.parametrize("unknown_for", [30, 600])
+async def test_outage_timer_wait_same_boot(away_db, host, new_controller, unknown_for):
+    session, _ = away_db
+    team = await add_team(session, 6)
+    controller = await run(session, host)
+    assert not controller.timers_wait(team.id)
+    if new_controller:
+        host.run(13 * HOUR)
+        controller = TimeAway(session, host)
+    else:
+        host.sleep(13 * HOUR)
+        assert controller.timers_wait(team.id)  # scheduler wakes before the clock reader
+    await controller.check()
+    assert controller.timers_wait(team.id)
+    await advance_checks(controller, host, 300)
+    host.unread = True
+    controller = TimeAway(session, host)  # restart with an unreadable boot ID during the wait
+    await controller.check()
+    assert controller.timers_wait(team.id)
+    await advance_checks(controller, host, unknown_for)
+    assert controller.timers_wait(team.id)  # even if the deadline may have elapsed, comparison is still open
+    host.unread = False
+    await controller.check()
+    host.set_clock(-HOUR)
+    if unknown_for < 600:
+        await advance_checks(controller, host, 570 - unknown_for)
+        assert controller.timers_wait(team.id)
+        await advance_checks(controller, host, 30)
+    assert not controller.timers_wait(team.id)
+    host.set_clock(13 * HOUR)
+    assert not controller.timers_wait(team.id)
+
+
+async def test_outage_timer_wait_two_teams_restarts(away_db, host):
+    session, _ = away_db
+    first, second = [await add_team(session, 6, work="dispatched") for _ in range(2)]
+    await run(session, host)
+    host.restart(13 * HOUR)
+    controller = await run(session, host)
+    assert all(controller.timers_wait(team.id) for team in (first, second))
+    await _both_but(session, first, host.now.wall)
+    await controller.check()
+    await advance_checks(controller, host, 300)
+    await answer(session, second.leader, host.now.wall)
+    host.restart(13 * HOUR)  # the first team's old answers and remaining grace no longer count
+    controller = await run(session, host)
+    assert all(controller.timers_wait(team.id) for team in (first, second))
+    await _both_but(session, first, host.now.wall)
+    await controller.check()
+    await advance_checks(controller, host, 870)
+    host.unread = True
+    controller = TimeAway(session, host)  # both known waits survive an unreadable boot ID
+    await controller.check()
+    assert all(controller.timers_wait(team.id) for team in (first, second))
+    host.unread = False
+    await controller.check()
+    await advance_checks(controller, host, 30)
+    assert not controller.timers_wait(first.id)
+    assert controller.timers_wait(second.id)
+
+
+async def test_no_boot_id_without_known_wait_does_not_hold_timers(away_db, host):
+    session, _ = away_db
+    team = await add_team(session, 6)
+    host.unread = True
+    controller = await run(session, host)
+    assert not controller.timers_wait(team.id)
+    assert not await rows(session, HostGap)
+
+
 @pytest.mark.parametrize(("outage", "recorded", "told"), [
     (lambda host: host.run(119), 0, 0), (lambda host: host.run(120), 1, 0),
     (lambda host: host.sleep(299), 1, 0), (lambda host: host.sleep(300), 1, 1),
@@ -374,13 +451,14 @@ async def test_a_database_that_fails_is_no_outage_and_loses_none(away_db, host):
 
 async def test_a_gap_and_its_messages_are_stored_together(away_db, host, monkeypatch):
     session, _ = away_db
-    await add_team(session, 6)
+    team = await add_team(session, 6)
     await run(session, host)
     host.restart(HOUR)
     controller = TimeAway(session, host)
     with monkeypatch.context() as patch:
         patch.setattr(module, "MailMessage", lambda **_: (_ for _ in ()).throw(RuntimeError("no message")))
         await controller.check()
+    assert controller.timers_wait(team.id)  # a failed gap write cannot let the timer run
     assert not await rows(session, HostGap) and not await started(session)
     for _ in range(2):  # a new controller still finds it, and the next one does not find it again
         await TimeAway(session, host).check()
