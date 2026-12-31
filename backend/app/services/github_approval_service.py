@@ -1120,13 +1120,13 @@ class GithubApprovalService:
             conditions, _reason = await self.earlier_ack_conditions(db, item, scope, restoring_request_id=request.id)
         restored = False
         if conditions:
-            values = {"ack_received_at": revision.previous_initial_ack_at}
+            note = GithubWorkItem.status_note
             if item.pr_number is not None:  # the poll wrote that the amendment stops the item; that is over
-                values.update(updated_at=datetime.utcnow(), status_note=(
-                    f"Scope amendment revision {revision.revision} ended without an acknowledgement. The earlier "
-                    f"approval is valid again. PR #{item.pr_number} is read at the next poll."))
-            result = await db.execute(update(GithubWorkItem).where(*conditions)
-                .values(**values).execution_options(synchronize_session=False))
+                note = (f"Scope amendment revision {revision.revision} ended without an acknowledgement. The earlier "
+                        f"approval is valid again. PR #{item.pr_number} is read at the next poll.")
+            result = await db.execute(update(GithubWorkItem).where(*conditions).values(
+                ack_received_at=revision.previous_initial_ack_at, status_note=note, updated_at=datetime.utcnow(),
+            ).execution_options(synchronize_session=False))
             restored = result.rowcount == 1
         revision.initial_ack_restored = restored
         return restored
