@@ -305,14 +305,16 @@ class TimeAway:
         lost = timedelta(seconds=gap.seconds)
         began = max(gap.before.wall, gap.after.wall - lost) + timedelta(seconds=DOUBT_SECONDS)
         item, revision = GithubWorkItem, GithubAttemptScopeRevision
-        for model, column, lifetime, still_open in (
-            (item, item.handoff_expires_at, HANDOFF_QUEUE_TTL, item.handoff_state == "queued"),
-            (revision, revision.expires_at, timedelta(seconds=settings.github_continuation_proposal_expiry_seconds),
-             revision.status.in_(("proposed", "approved")) & revision.acknowledged_at.is_(None)),
-        ):
-            rows = select(model).where(still_open, column > began, column <= began + lifetime)
-            for row in (await db.scalars(rows.order_by(model.id).with_for_update())).all():
-                setattr(row, column.key, getattr(row, column.key) + lost)
+        for queued in await db.scalars(select(item).where(
+                item.handoff_state == "queued", item.handoff_expires_at > began,
+                item.handoff_expires_at <= began + HANDOFF_QUEUE_TTL).order_by(item.id).with_for_update()):
+            queued.handoff_expires_at += lost
+        lifetime = timedelta(seconds=settings.github_continuation_proposal_expiry_seconds)
+        for waiting in await db.scalars(select(revision).where(
+                revision.status.in_(("proposed", "approved")), revision.acknowledged_at.is_(None),
+                revision.expires_at > began, revision.expires_at <= began + lifetime,
+        ).order_by(revision.id).with_for_update()):
+            waiting.expires_at += lost
         await db.flush()
 
     async def _follow_teams(self, db, factory_id: UUID, now: Clocks) -> tuple[set[int], set[int]]:
