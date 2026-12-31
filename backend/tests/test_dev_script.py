@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -53,16 +54,19 @@ def status(instance=FACTORY, **fields):
     return {"signin_enabled": True, "instance_id": instance, "local_signin_available": True} | fields
 
 
-def free_port():
+@contextmanager
+def reserve_port():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+        yield listener.getsockname()[1]
 
 
 class Installation:
     def __init__(self, root: Path):
         self.root, self.process, self.output = root, None, ""
-        self.port = {"controller": free_port(), "web": free_port()}
+        with reserve_port() as controller, reserve_port() as web, reserve_port() as alternate:
+            self.port = {"controller": controller, "web": web}
+            self.alternate_web_port = alternate
         for folder in ("scripts", "backend/venv/bin", "frontend/node_modules", "stubs"):
             (root / folder).mkdir(parents=True)
         (root / "backend/venv/bin/activate").touch()
@@ -193,7 +197,7 @@ def test_the_link_appears_after_the_web_app_answers(installation, waits, args):
 def test_another_program_on_the_port_gets_no_link(installation, other_program, instance):
     """Vite moved to the next free port. The other program can even give our controller's id."""
     other_program(answer=status(instance))
-    installation.server("web", port=free_port())
+    installation.server("web", port=installation.alternate_web_port)
     installation.start().says("No sign-in link: another program uses port")
     assert installation.process.poll() is None
     installation.end()
