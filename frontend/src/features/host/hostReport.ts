@@ -74,7 +74,7 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
       const values = list.at(-1)!.values
       return { key, main: values?.main ?? false, folders: values?.folders ?? [], values }
     })
-  return rows.map(row => {
+  const views = rows.map((row): Disk => {
     const history = stored.get(row.key) ?? []
     const series = history.map(reading => ({ at: when(reading.observed_at), free: reading.values?.free_bytes ?? null }))
     const levels = report.current_levels.filter(level => level.source_key === row.key)
@@ -98,6 +98,9 @@ function diskViews(report: HostReport, old: boolean): Disk[] {
         ? `Last reading at ${clockTime(when(known.observed_at))}: ${amount(known.values.free_bytes / GIB)} GiB free` : null,
     }
   })
+  // Several folders of one kind can each be a disk of their own: the folder then tells them apart.
+  return views.map(disk => views.every(other => other === disk || other.name !== disk.name) ? disk
+    : { ...disk, name: `${disk.name} (${disk.folders})`, phrase: `${disk.phrase} (${disk.folders})` })
 }
 
 const critical: Record<string, string> = {
@@ -143,7 +146,8 @@ function hostState(report: HostReport, disks: Disk[], now: number): HostState {
   const times = report.readings.filter(reading => reading.kind === 'disk').map(reading => when(reading.observed_at))
   const newest = times.length ? Math.max(...times) : null
   const unreadable = report.current_readings ? disks.filter(disk => !disk.space) : []
-  const unread = unreadable.map(disk => `${disk.folders} cannot be read. Unknown never counts as healthy. It starts no hold and ends none.`)
+  const unread = unreadable.length ? [`${unreadable.map(disk => disk.folders).join(', ')} cannot be read.`,
+    'Unknown never counts as healthy. It starts no hold and ends none.'] : []
   if (restoring) {
     return { tone: 'unknown', title: 'The factory reads the host after a start',
       lines: ['New work waits until then.', ...(held.length ? holdState(report, disks).lines : [])] }
@@ -165,7 +169,7 @@ function hostState(report: HostReport, disks: Disk[], now: number): HostState {
       lines: [found.detail, 'This problem does not hold new work now.', ...unread].filter(Boolean) }
   }
   if (unreadable.length) {
-    return { tone: 'unknown', title: unreadable.length === 1 ? 'One disk cannot be read' : `${unreadable.length} disks cannot be read`, lines: unread }
+    return { tone: 'unknown', title: unreadable.length === 1 ? 'One disk cannot be read' : 'Some disks cannot be read', lines: unread }
   }
   const first = report.current_levels[0]
   if (first) {

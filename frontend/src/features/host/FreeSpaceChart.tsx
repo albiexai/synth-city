@@ -25,14 +25,19 @@ function Plot({ disk, limits, now, step, big }: { disk: Disk; limits: Limits; no
     const at = now - SPAN + (event.clientX - box.left) / box.width * SPAN
     setHover(disk.series.reduce<Point | null>((best, point) => !best || Math.abs(point.at - at) < Math.abs(best.at - at) ? point : best, null))
   }
+  // Round values for the scale of the large chart, at most five.
+  const every = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000].find(value => top / GIB / value <= 4) ?? 10_000
+  const ticks = big ? Array.from({ length: Math.floor(top / GIB / every) + 1 }, (_, index) => index * every) : []
   const line = (value: number, style: typeof WARNING_LINE, colour: string) => <line x1={0} x2={1000} y1={y(value)} y2={y(value)}
     className={colour} strokeWidth={2} style={style} vectorEffect="non-scaling-stroke" />
-  return <div className="relative">
+  return <div className={`relative ${big ? 'ml-10' : ''}`}>
+    {ticks.map(tick => <span key={tick} aria-hidden="true" className="absolute right-full mr-2 -translate-y-1/2 text-xs tabular-nums text-muted-foreground"
+      style={{ top: `${y(tick * GIB)}%` }}>{amount(tick)}</span>)}
     <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" className={`block w-full overflow-visible ${big ? 'h-44' : 'h-11'}`}
       aria-label={big ? `Free space of ${disk.name}, last 48 hours` : `${disk.name}, free space, last 48 hours`}
       onPointerMove={big ? move : undefined} onPointerLeave={big ? () => setHover(null) : undefined}>
       {big && disk.heldSince !== null && <rect x={x(disk.heldSince)} y={0} width={1000 - x(disk.heldSince)} height={100} className="fill-destructive/10" />}
-      {big && [0, top / 2].map(value => <line key={value} x1={0} x2={1000} y1={y(value)} y2={y(value)} className="stroke-border" vectorEffect="non-scaling-stroke" />)}
+      {ticks.map(tick => <line key={tick} x1={0} x2={1000} y1={y(tick * GIB)} y2={y(tick * GIB)} className="stroke-border" vectorEffect="non-scaling-stroke" />)}
       {limits && line(limits.warning, WARNING_LINE, 'stroke-warning')}
       {limits && line(limits.critical, CRITICAL_LINE, 'stroke-destructive')}
       <path d={path} fill="none" className="stroke-info" strokeWidth={2} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
@@ -68,7 +73,7 @@ export function DiskHistory({ disk, limits, now, step }: { disk: Disk; limits: L
   return <div className="space-y-3 border-t border-dashed pt-3">
     <h3 className="text-sm font-semibold">Free space, last 48 hours (GiB)</h3>
     <Plot disk={disk} limits={limits} now={now} step={step} big />
-    <p className="flex justify-between text-xs text-muted-foreground" aria-hidden="true"><span>48 h ago</span><span>24 h ago</span><span>now</span></p>
+    <p className="ml-10 flex justify-between text-xs text-muted-foreground" aria-hidden="true"><span>48 h ago</span><span>24 h ago</span><span>now</span></p>
     {limits && <p className="text-xs text-muted-foreground">Dashed: warning {amount(limits.warning / GIB)} GiB. Dotted: critical {amount(limits.critical / GIB)} GiB.</p>}
     <dl className="flex flex-wrap gap-x-8 gap-y-2">{facts.map(([label, value]) => <div key={label}>
       <dt className="text-xs text-muted-foreground">{label}</dt><dd className="text-sm font-semibold">{value}</dd>
