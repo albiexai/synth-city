@@ -12,7 +12,7 @@ from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
-    AgentTeamPreset, AgentTeamSlot, Base, GithubWorkItem, HostGap, HostGapTeam, MailAgentSession,
+    AgentTeamPreset, AgentTeamSlot, Base, GithubWorkItem, HostGap, HostGapTeam, HostReading, MailAgentSession,
     MailExternalActor, MailMessage, MailTeamMember, TeamGithubScope,
 )
 from app.services import host_time_away as module
@@ -57,9 +57,13 @@ class Host:
 
     def __init__(self):
         self.now = Clocks(uuid4(), 5000.0, 4000.0, datetime(2026, 12, 31, 12))
+        self.unread = False
 
     def __call__(self):
-        return self.now
+        if not self.unread:
+            return self.now
+        real = module.read_clocks()  # here it does not find its file
+        return real and self.now._replace(boot_id=real.boot_id)
 
     def _move(self, boot=0, awake=0, wall=0):
         now = self.now
@@ -80,7 +84,8 @@ class Host:
 
 
 @pytest.fixture
-def host():
+def host(monkeypatch, tmp_path):
+    monkeypatch.setattr(module, "BOOT_ID", tmp_path / "missing")
     return Host()
 
 
@@ -247,35 +252,55 @@ async def test_a_restart_with_an_old_note_or_a_wrong_clock(away_db, host, second
     assert (gap.kind, gap.ended_at - gap.started_at) == ("computer", away)
 
 
-@pytest.mark.parametrize(("outage", "new_controller", "reasons"), [
-    (lambda host: None, False, []), (lambda host: host.sleep(HOUR), False, ["sleep"]),
-    (lambda host: host.run(HOUR), True, ["controller"]), (lambda host: host.restart(HOUR), True, ["computer"]),
-], ids=["no outage", "sleep", "stop of the controller", "restart of the computer"])
-async def test_checks_without_clocks_are_no_outage_and_hide_none(
-        away_db, host, monkeypatch, tmp_path, outage, new_controller, reasons):
+@pytest.mark.parametrize("unread", [1, 240], ids=["one check", "two hours"])
+@pytest.mark.parametrize(("outage", "new_controller", "reasons", "told"), [
+    (lambda host: None, False, [], 0), (lambda host: host.sleep(HOUR), False, ["sleep"], 1),
+    (lambda host: host.run(119), True, [], 0), (lambda host: host.run(120), True, ["controller"], 0),
+    (lambda host: host.run(300), True, ["controller"], 1), (lambda host: host.restart(HOUR), True, ["computer"], 1),
+], ids=["no outage", "sleep", "controller 119 s", "controller 120 s", "controller 300 s", "computer"])
+async def test_checks_without_the_boot_id_change_no_outage(
+        away_db, host, outage, new_controller, reasons, told, unread):
     session, _ = away_db
     await add_team(session, 6)
-    monkeypatch.setattr(module, "BOOT_ID", tmp_path / "missing")
-    hidden = False
-
-    def clocks():
-        return module.read_clocks() if hidden else host()
-
-    controller = await run(session, clocks)
+    controller = await run(session, host)
+    before = host.now
     outage(host)
-    controller = TimeAway(session, clocks) if new_controller else controller
-    hidden = True
+    after = host.now
+    controller = TimeAway(session, host) if new_controller else controller
+    host.unread = True
+    for _ in range(unread):
+        await controller.check()
+        host.run(30)
+    host.unread = False
+    for _ in range(2):
+        await controller.check()
+    assert [(gap.kind, gap.started_at, gap.ended_at, gap.previous_boot_id, gap.boot_id) for gap in await rows(
+        session, HostGap)] == [(reason, before.wall, after.wall, before.boot_id, after.boot_id) for reason in reasons]
+    assert len(await rows(session, MailMessage)) == told
+
+
+@pytest.mark.parametrize("never", [False, True], ids=["read before", "never read"])
+@pytest.mark.parametrize(("outage", "reasons"), [
+    (lambda host: host.run(1), []), (lambda host: host.sleep(HOUR), ["sleep"]),
+    (lambda host: host.restart(HOUR), ["computer"]),
+], ids=["no outage", "sleep", "computer"])
+async def test_a_controller_without_the_boot_id_is_no_outage_for_the_next_one(away_db, host, outage, reasons, never):
+    session, _ = away_db
+    await add_team(session, 6)
+    controller = await run(session, host)
+    controller = TimeAway(session, host) if never else controller
+    note = (await rows(session, HostReading))[0].values
+    host.unread = True
+    await controller.check()
+    assert (await rows(session, HostReading))[0].values == note  # a start changes nothing
     for _ in range(10):
         host.run(30)
         await controller.check()
-    assert not await rows(session, HostGap)
-    hidden = False
-    host.run(30)
-    for _ in range(2):
-        await controller.check()
-    gaps = await rows(session, HostGap)
-    assert [gap.kind for gap in gaps] == reasons and len(await rows(session, MailMessage)) == len(reasons)
-    assert all(abs((gap.ended_at - gap.started_at).total_seconds() - HOUR) <= 330 for gap in gaps)
+    outage(host)
+    host.unread = False
+    await run(session, host)
+    assert [gap.kind for gap in await rows(session, HostGap)] == reasons
+    assert len(await rows(session, MailMessage)) == len(reasons)
 
 
 async def test_a_database_that_fails_is_no_outage_and_loses_none(away_db, host):
@@ -412,6 +437,29 @@ async def test_a_team_without_a_leader_is_not_started(away_db, host, change, wor
         await db.execute(change(team, True))
     await controller.check()
     assert await started(session) == [host.now.wall]
+
+
+async def test_answers_before_and_after_the_first_boot_id_count(away_db, host):
+    session, _ = away_db
+    team = await add_team(session, 6, work="dispatched")
+    await _both_but(session, team, host.now.wall)
+    await run(session, host)
+    host.restart(HOUR)
+    host.unread = True
+    controller = TimeAway(session, host)
+    await controller.check()
+    host.run(5)
+    await answer(session, team.leader, host.now.wall)
+    host.run(25)
+    host.unread = False
+    await controller.check()
+    assert await started(session) == [None]
+    await answer(session, team.builder, host.now.wall)
+    await controller.check()
+    assert await started(session) == [host.now.wall]
+    host.sleep(24 * HOUR)
+    await controller.check()
+    assert not await reminders(session)
 
 
 async def test_after_two_restarts_only_an_answer_after_the_last_one_counts(away_db, host):

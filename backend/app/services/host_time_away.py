@@ -43,7 +43,7 @@ _WORDS = {"computer": "The computer of the factory restarted.", "sleep": "The co
 
 
 class Clocks(NamedTuple):
-    boot_id: UUID
+    boot_id: UUID | None  # None when it could not be read
     boot: float  # seconds since the boot, with sleep
     awake: float  # the same without sleep
     wall: datetime
@@ -60,17 +60,18 @@ class Gap(NamedTuple):
         return self.reason == "computer" or self.seconds >= TELL_SECONDS
 
 
-def read_clocks() -> Clocks | None:
-    """None when this system does not have them: then nothing is recorded, not a guess."""
+def read_clocks() -> Clocks:
+    """The clocks need no file, so only the boot ID can be missing. Another system than Linux never has one."""
     try:
-        return Clocks(UUID(BOOT_ID.read_text().strip()), time.clock_gettime(time.CLOCK_BOOTTIME),
-                      time.clock_gettime(time.CLOCK_MONOTONIC), datetime.utcnow())
-    except (OSError, ValueError, AttributeError):
-        return None
+        boot_id = UUID(BOOT_ID.read_text().strip())
+    except (OSError, ValueError):
+        boot_id = None
+    return Clocks(boot_id, time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)),
+                  time.clock_gettime(time.CLOCK_MONOTONIC), datetime.utcnow())
 
 
-def find_gap(before: Clocks, after: Clocks, unread: int = 0) -> Gap | None:
-    """``unread``: the checks between the two that ran, but could not read the clocks."""
+def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None:
+    """``unknown``: a controller ran between the two for an unknown time. Then only sleep and a restart are proven."""
     if before.boot_id != after.boot_id:
         # The two boots share only the wall clock. The factory was at least away until this boot.
         return Gap("computer", before, after, max((after.wall - before.wall).total_seconds(), after.boot))
@@ -79,8 +80,8 @@ def find_gap(before: Clocks, after: Clocks, unread: int = 0) -> Gap | None:
     if jump >= TELL_SECONDS:
         logger.warning("The wall clock jumped forward by %.0f seconds. This is not recorded as time away.", jump)
     slept = away - (after.awake - before.awake)
-    # The controller ran at each unread check. Two intervals for each, because a busy computer makes them late.
-    away = max(slept, away - unread * 2 * INTERVAL_SECONDS)
+    if unknown:
+        away = slept
     if away < RECORD_SECONDS:
         return None
     return Gap("sleep" if slept * 2 >= away else "controller", before, after, away)
@@ -89,23 +90,22 @@ def find_gap(before: Clocks, after: Clocks, unread: int = 0) -> Gap | None:
 class TimeAway:
     def __init__(self, sessions, clocks=read_clocks) -> None:
         self._sessions, self._clocks = sessions, clocks
-        self._first: tuple[Clocks, int] | None = None  # and the unread checks before; until compared with the note
+        self._first: Clocks | None = None  # of this controller, until it is compared with the stored note
         self._last: Clocks | None = None
-        self._unread = 0
+        self._found = None  # what this controller found at its start: the note, inbox reads and Mail sessions
         self._earlier = 0.0  # The counter of elapsed seconds is this plus the seconds since the boot.
         self._unstored: list[Gap] = []
 
     async def check(self) -> None:
         """Note the clocks and store each gap once. A failure is logged, and the next check stores what is missing."""
         now = self._clocks()
-        if now is None:
-            self._unread += 1
-            return
         if self._last is None:
-            self._first = now, self._unread
-        elif gap := find_gap(self._last, now, self._unread):
-            self._unstored.append(gap)
-        self._last, self._unread = now, 0
+            self._first = now
+        else:  # the boot ID cannot change while this controller runs
+            now = now._replace(boot_id=self._last.boot_id or now.boot_id)
+            if gap := find_gap(self._last._replace(boot_id=now.boot_id), now):
+                self._unstored.append(gap)
+        self._last = now
         try:
             await self._store(now)
         except Exception:
@@ -116,12 +116,21 @@ class TimeAway:
             factory_id = await read_factory_instance_id(db)
             note = (HostReading.factory_id == factory_id, HostReading.kind == CLOCKS_KIND)
             if self._first is not None:
-                stored = (await db.execute(select(HostReading.values, HostReading.observed_at).where(*note))).first()
+                if self._found is None:  # before anybody can answer
+                    self._found = ((await db.execute(select(HostReading.values, HostReading.observed_at).where(
+                        *note))).first(), *await self._answers_until_now(db))
+                stored = self._found[0]
+                if now.boot_id is None:  # Compare later. The next controller must know that this one ran.
+                    if stored is not None and now is not self._first:
+                        await db.commit()
+                        await db.execute(update(HostReading).where(*note).values(values={**stored[0], "unknown": True}))
+                        await db.commit()
+                    return
                 if stored is not None:
                     values, wall = stored
                     before = Clocks(UUID(values["boot_id"]), values["boot"], values["awake"], wall)
                     self._earlier = values["earlier"]
-                    if gap := find_gap(before, *self._first):
+                    if gap := find_gap(before, self._first._replace(boot_id=now.boot_id), "unknown" in values):
                         self._unstored.insert(0, gap)
                         if gap.reason == "computer":
                             self._earlier += before.boot + gap.seconds - gap.after.boot
@@ -140,17 +149,22 @@ class TimeAway:
             await db.commit()
         self._unstored = []
 
-    async def _record(self, db, factory_id: UUID, gap: Gap) -> None:
-        row = HostGap(factory_id=factory_id, kind=gap.reason, ended_at=gap.after.wall,
-                      started_at=gap.after.wall - timedelta(seconds=gap.seconds), boot_id=gap.after.boot_id,
-                      previous_boot_id=gap.before.boot_id)
-        db.add(row)
-        await db.flush()
+    @staticmethod
+    async def _answers_until_now(db) -> tuple[dict, list]:
         inbox = {str(member): str(read) for member, read in await db.execute(
             select(MailTeamMember.id, MailTeamMember.last_inbox_checked_at))}
         sessions = (await db.execute(select(AgentTeamSlot.preset_id, MailAgentSession.id, MailAgentSession.last_seen_at)
                     .join(AgentTeamSlot, AgentTeamSlot.id == MailAgentSession.team_slot_id)
                     .where(MailAgentSession.source == "mcp", MailAgentSession.closed_at.is_(None)))).all()
+        return inbox, sessions
+
+    async def _record(self, db, factory_id: UUID, gap: Gap) -> None:
+        row = HostGap(factory_id=factory_id, kind=gap.reason, ended_at=gap.after.wall,
+                      started_at=gap.after.wall - timedelta(seconds=gap.seconds), boot_id=self._last.boot_id,
+                      previous_boot_id=gap.before.boot_id or self._last.boot_id)
+        db.add(row)
+        await db.flush()
+        _, inbox, sessions = self._found
         for team in (await db.scalars(select(AgentTeamPreset).order_by(AgentTeamPreset.id))).all():
             if gap.reason == "computer":  # sleep and a stop of the controller end no agent
                 signs = {str(session): str(sign) for preset, session, sign in sessions if preset == team.id}
