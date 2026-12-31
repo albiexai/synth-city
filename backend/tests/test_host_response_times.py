@@ -8,14 +8,15 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import main
 from app.config import settings
-from app.models.database import HostReading
+from app.models.database import AgentTeamPreset, AgentTeamSlot, HostReading
 from app.services import host_response_times as module
 from app.services.host_response_times import ResponseTimes, TimeRequests
-from tests.auth_clients import anonymous
+from tests.auth_clients import agent, anonymous, gated_app
 from tests.test_host_monitoring_storage import monitoring_db  # noqa: F401 - the fixture
 from tests.test_test_instance import startup_calls  # noqa: F401 - the fixture
 
@@ -61,6 +62,92 @@ async def request(times, app, kind="http"):
 async def rows(session):
     async with session() as db:
         return list(await db.scalars(select(HostReading).order_by(HostReading.id)))
+
+
+@pytest.mark.invariant
+async def test_mail_counts_acknowledge_once_after_commit_and_accept_a_new_shim_stream(monitoring_db, monkeypatch):
+    _, sessions, factory_id = monitoring_db
+    monkeypatch.setattr(module.response_times, "_sessions", sessions)
+    stream, restarted = uuid4().hex, uuid4().hex
+    inbox = "/api/v1/agent-mail/agent/inbox"
+    ack = "X-Synth-City-Mail-Counts-Ack"
+
+    def report(key, sequence, calls, timeouts):
+        return {"X-Synth-City-Mail-Counts": f"1,{key},{sequence},{calls},{timeouts}"}
+
+    async with sessions() as db:
+        team = AgentTeamPreset(name="Timeout fixture")
+        db.add(team)
+        await db.flush()
+        slot = AgentTeamSlot(preset_id=team.id, position=0, display_name="Owner", provider="codex-cli",
+                             repo_id="fixture", repo_path="/fixture", repo_name="fixture")
+        db.add(slot)
+        await db.commit()
+        with gated_app(sessions) as app:
+            async with agent(app, db, slot_id=slot.id) as caller, anonymous(app) as stranger:
+                plain = await caller.get(inbox)
+                assert plain.status_code == 200 and ack not in plain.headers
+                public = await stranger.get("/health", headers=report(stream, 1, 7, 2))
+                assert public.status_code == 200 and ack not in public.headers
+                refused = await stranger.get(inbox, headers=report(stream, 1, 7, 2))
+                assert refused.status_code == 401 and ack not in refused.headers
+                corrupt = await caller.get(inbox, headers=report(stream, 1, 1, 2))
+                assert corrupt.status_code == 200 and ack not in corrupt.headers
+                assert await rows(sessions) == []
+
+                first = report(stream, 1, 7, 2)
+                replies = await asyncio.gather(caller.get(inbox, headers=first), caller.get(inbox, headers=first))
+                assert all(reply.status_code == 200 and reply.headers.get(ack) == f"{stream}:1" for reply in replies)
+                [reading] = await rows(sessions)
+                assert reading.factory_id == factory_id
+                assert (reading.source_key, reading.kind, reading.values) == (
+                    "agent-mail", "mail_call_counts", {"calls": 7, "timeouts": 2}
+                )
+                assert all(reply.json() == plain.json() for reply in replies)
+
+                fresh = await caller.get(inbox, headers=report(restarted, 1, 4, 1))
+                assert fresh.headers.get(ack) == f"{restarted}:1"
+                replay = await caller.get(inbox, headers=first)
+                assert replay.headers.get(ack) == f"{stream}:1"
+                assert [row.values for row in await rows(sessions)] == [
+                    {"calls": 7, "timeouts": 2}, {"calls": 4, "timeouts": 1}
+                ]
+
+
+@pytest.mark.invariant
+async def test_failed_mail_reading_does_not_consume_the_report(monitoring_db):
+    _, sessions, _ = monitoring_db
+    times = ResponseTimes(sessions)
+    stream = uuid4().hex
+
+    async def succeed(scope, receive, send):
+        scope["state"] = {"mail_count_client": True}
+        await send(dict(START))
+        await send(BODY)
+
+    def fail_reading(_connection, _cursor, statement, *_args):
+        if statement.startswith("INSERT INTO host_monitoring_readings "):
+            raise SQLAlchemyError("fixture storage failure")
+
+    async def send():
+        messages = []
+
+        async def collect(message):
+            messages.append(message)
+
+        scope = {"type": "http", "headers": [(b"x-synth-city-mail-counts", f"1,{stream},1,2,1".encode())]}
+        await TimeRequests(succeed, times)(scope, None, collect)
+        return messages[0]
+
+    engine = sessions.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", fail_reading)
+    try:
+        assert await send() == START
+        assert await rows(sessions) == []
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_reading)
+    assert (b"x-synth-city-mail-counts-ack", f"{stream}:1".encode()) in (await send())["headers"]
+    assert (await rows(sessions))[0].values == {"calls": 2, "timeouts": 1}
 
 
 async def test_a_slow_request_shows_in_the_values(clock):

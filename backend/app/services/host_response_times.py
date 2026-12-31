@@ -9,10 +9,15 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.database import AsyncSessionLocal
-from app.models.database import HostReading
+from app.models.database import HostMailCountWatermark, HostReading, MailAgentSession
 from app.services.host_monitoring_storage import prune_host_readings
 from app.services.instance_identity import read_factory_instance_id
+from mcp_shim.mail_call_counts import ACK_HEADER, REPORT_HEADER, MailCallReport, parse_report
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +27,7 @@ INTERVAL_SECONDS = 60.0
 TICK_SECONDS = 0.1
 SAMPLES = 10_000  # request times kept for the p95 of one minute; the count and the maximum are exact
 WAITING_MINUTES = 5  # ended minutes that can wait for a slow write; then the oldest is dropped
+MAIL_COUNT_WRITE_SECONDS = 0.25
 
 
 def _ms(seconds: float | None) -> float | None:
@@ -60,6 +66,24 @@ class ResponseTimes:
             await prune_host_readings(db, factory_id, now=observed_at)
             db.add(HostReading(factory_id=factory_id, source_key=SOURCE_KEY, kind=KIND,
                                observed_at=observed_at.replace(tzinfo=None), values=values))
+            await db.commit()
+
+    async def store_mail_report(self, report: MailCallReport) -> None:
+        async with self._sessions() as db:
+            factory_id = await read_factory_instance_id(db)
+            await db.commit()  # Release the read snapshot before trying the write.
+            insert = postgres_insert if db.bind.dialect.name == "postgresql" else sqlite_insert
+            watermark = HostMailCountWatermark
+            claim = insert(watermark).values(factory_id=factory_id, stream=report.stream, sequence=report.sequence)
+            claimed = await db.scalar(claim.on_conflict_do_update(
+                index_elements=[watermark.factory_id, watermark.stream],
+                set_={"sequence": report.sequence},
+                where=watermark.sequence < report.sequence,
+            ).returning(watermark.sequence))
+            if claimed is not None:
+                db.add(HostReading(factory_id=factory_id, source_key="agent-mail", kind="mail_call_counts",
+                                   observed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                                   values={"calls": report.calls, "timeouts": report.timeouts}))
             await db.commit()
 
     async def _watch_loop(self) -> None:
@@ -115,10 +139,31 @@ class ResponseTimes:
 
 
 class TimeRequests:
-    """Time each HTTP request from its arrival to the start of its answer. Nothing else of it is read."""
+    """Time HTTP requests and accept optional counts from authenticated harness Mail servers."""
 
     def __init__(self, app, times: ResponseTimes) -> None:
         self.app, self.times = app, times
+
+    async def _acknowledge_mail_report(self, scope, message) -> None:
+        reports = [value for name, value in scope.get("headers", ()) if name == REPORT_HEADER.lower().encode()]
+        if len(reports) != 1 or not 200 <= message["status"] < 300:
+            return
+        state = scope.get("state", {})
+        authenticated = any(
+            isinstance(identity, MailAgentSession) and identity.source == "mcp"
+            for identity in (state.get("read_authority_identity"), state.get("route_authority_identity"))
+        )
+        if not (authenticated or state.get("mail_count_client") is True):
+            return
+        if not (report := parse_report(reports[0])):
+            return
+        try:
+            async with asyncio.timeout(MAIL_COUNT_WRITE_SECONDS):
+                await self.times.store_mail_report(report)
+        except (SQLAlchemyError, TimeoutError) as error:
+            logger.warning("mail_call_counts_not_stored error_type=%s", type(error).__name__)
+            return
+        message["headers"] = [*message.get("headers", []), (ACK_HEADER.lower().encode(), report.key.encode())]
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
@@ -129,6 +174,7 @@ class TimeRequests:
         async def timed(message) -> None:
             nonlocal answered
             if answered is None and message["type"] == "http.response.start":
+                await self._acknowledge_mail_report(scope, message)
                 answered = time.perf_counter()
             await send(message)
 
