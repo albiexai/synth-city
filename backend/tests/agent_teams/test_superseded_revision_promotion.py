@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import select, update
 
@@ -708,3 +709,17 @@ async def test_a_refusal_note_never_overwrites_a_replaced_attempt(twin):
     assert case.item.dispatch_nonce == "a-newer-attempt"
     assert case.item.status_note == "The new owner's own note"
     assert case.client.merge_calls == 0
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["stopped", "plain"])
+async def test_a_failed_read_on_a_superseded_revision_replaces_the_draft_text(db, shape):
+    """#3649: the status text does not say "is draft" for a PR that could not be read."""
+    case = await superseded_case(db, shape=shape, draft=True)
+    await case.tick()
+    assert case.item.status_note == "PR #5 is draft. The owner must mark it ready."
+    case.client.get_pull = AsyncMock(side_effect=httpx.ConnectError("down"))
+    await case.tick()
+    assert "draft" not in case.item.status_note and "a GitHub read failed" in case.item.status_note
+    _untouched(case)
