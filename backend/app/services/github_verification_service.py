@@ -1283,6 +1283,8 @@ class GithubVerificationService:
         await self._repair_exhausted_diagnostic_notifications(
             db, scope, recovery_only_attempt=recovery_only_attempt
         )
+        await github_approval_service.settle_ended_amendments(
+            db, scope, *(recovery_only_attempt.item_filters() if recovery_only_attempt else ()))
         item_ids = (
             await db.execute(
                 select(GithubWorkItem.id).where(
@@ -1485,6 +1487,7 @@ class GithubVerificationService:
                 db, item, scope, restoring_request_id=amendment["approval_request_id"])
             reason = (f"was {status}. The earlier approval was not restored: "
                       f"{misfit or 'it could not be verified when the amendment ended'}. "
+                      + ("" if status == "rejected" else "It is checked again at each poll. ") +
                       "A new approved revision and the owner's acknowledgement are required.")
         note = f"Checks and merge are stopped: scope amendment revision {amendment['revision']} {reason}"
         row = GithubAttemptScopeRevision

@@ -48,6 +48,7 @@ from app.services.github_plan_refusal_service import (
     PLAN_LIMIT_REFUSAL, clear_plan_refusal, record_plan_refusal,
 )
 from app.services.github_recovery_gate import configured_recovery_only_attempt
+from app.services.session_recovery import recover_session
 from app.services.sqlite_busy_retry import SqliteBusyExhausted, retry_when_busy
 from app.utils.json_columns import same_value
 
@@ -1002,7 +1003,8 @@ class GithubApprovalService:
         try:
             context, owner, leader, workspace = await self.healthy_scope_context(db, item, scope)
         except GithubApprovalError as exc:
-            return None, f"the current owner, Leader, workspace lease or team state does not fit ({exc.detail})"
+            return None, (await self._temporary_stop(db, item, scope)
+                          or f"the current owner, Leader, workspace lease or team state does not fit ({exc.detail})")
         if item.ack_enforcement_epoch != 1 or item.ack_evidence_message_id is None:
             return None, "the earlier approval was not recorded under enforced identity"
         if item.ack_approver_member_id != leader.id:
@@ -1103,6 +1105,71 @@ class GithubApprovalService:
                 GithubAttemptScopeRevision.acknowledged_at == base.acknowledged_at)),
             self._approved_request_condition(approval),
         ]
+
+    @staticmethod
+    async def _temporary_stop(db, item, scope) -> str | None:
+        """The temporary cause for which no proof is possible now, or ``None``."""
+        from app.services.github_coordination_service import hold_code
+        if hold_code():
+            return "a factory HOLD is active"
+        team = await db.get(AgentTeamPreset, scope.preset_id)
+        if not scope.enabled or team is None or not team.autonomy_enabled:
+            return "the team or its repository scope is switched off"
+        if item.handoff_state not in _SETTLED_HANDOFF_STATES:
+            return "a handoff is open"
+        paused = await db.scalar(select(GithubOwnerObservationPause.id).where(
+            GithubOwnerObservationPause.work_item_id == item.id,
+            GithubOwnerObservationPause.status.in_(("waiting", "paused"))).limit(1))
+        return "the observation of the owner is waiting or paused" if paused is not None else None
+
+    async def settle_ended_amendments(self, db, scope, *item_filters) -> None:
+        """In each controller pass, end expired amendments of live items and give earlier approvals back (#3649).
+
+        Nothing else ends an expired amendment while its item is not escalated. An amendment that ended during a
+        temporary stop, for example a HOLD, is tried again with the full proof. A rejection is not tried again: it was
+        decided in a healthy context, so a part that did not fit was not temporary.
+        """
+        row, newer = GithubAttemptScopeRevision, aliased(GithubAttemptScopeRevision)
+        found = (await db.execute(select(GithubWorkItem.id, row.id, row.approval_request_id).join(row, and_(
+            row.work_item_id == GithubWorkItem.id, row.dispatch_nonce == GithubWorkItem.dispatch_nonce)).where(
+            GithubWorkItem.scope_id == scope.id, GithubWorkItem.dispatch_status.in_(_LIVE_ATTEMPT_STATUSES),
+            GithubWorkItem.ack_received_at.is_(None), row.origin_kind == "scope_amendment",
+            row.acknowledged_at.is_(None), row.approval_request_id.is_not(None),
+            ~exists(select(newer.id).where(newer.work_item_id == row.work_item_id,
+                newer.dispatch_nonce == row.dispatch_nonce, newer.revision > row.revision)),
+            or_(and_(row.status.in_(("proposed", "approved")), row.expires_at <= datetime.utcnow()),
+                and_(row.status.in_(("expired", "superseded")), row.initial_ack_restored.is_not(True),
+                     row.previous_initial_ack_at.is_not(None))),
+            *item_filters))).all()
+        for item_id, revision_id, request_id in found:
+            try:
+                await self._settle_ended_amendment(db, scope, item_id, revision_id, request_id)
+            except Exception as error:
+                await recover_session(db, error, discard=True)
+                logger.warning("Ending an amendment failed for work item %s; the next poll tries again", item_id,
+                               exc_info=True)
+
+    async def _settle_ended_amendment(self, db, scope, item_id, revision_id, request_id) -> None:
+        async with self.continuation_transport_lock(request_id):
+            item = await db.get(GithubWorkItem, item_id, populate_existing=True)
+            revision = await db.get(GithubAttemptScopeRevision, revision_id, populate_existing=True)
+            if revision.status in ("expired", "superseded"):
+                conditions, _reason = await self.earlier_ack_conditions(
+                    db, item, scope, restoring_request_id=request_id)
+                if conditions is None:
+                    return
+            # The item's writer first, as a decision and an acknowledgement take it. Then the rows are read again, so
+            # one that was decided, acknowledged or withdrawn in the meantime is not overwritten.
+            await db.commit()
+            await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == item_id)
+                .values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
+            request = await db.get(GithubApprovalRequest, request_id, populate_existing=True, with_for_update=True)
+            await db.refresh(revision, with_for_update=True)
+            if (await self.expire_continuation_if_needed(db, request, revision) is None
+                    and revision.status in ("expired", "superseded") and revision.acknowledged_at is None
+                    and revision.initial_ack_restored is not True):
+                await self._restore_earlier_ack(db, request, revision)
+            await db.commit()
 
     async def restored_ack_matches(self, db, item, scope) -> bool:
         conditions, _reason = await self.earlier_ack_conditions(db, item, scope)

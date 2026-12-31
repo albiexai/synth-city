@@ -2787,7 +2787,7 @@ async def test_a_changed_binding_keeps_the_later_revision_stopped_and_says_why(d
     assert a.item.dispatch_status == "verifying" and client.merge_calls == 0
     if BINDINGS[binding]:  # a superseded revision keeps its own reason
         assert "amendment revision 2 was expired. The earlier approval was not restored:" in a.item.status_note
-        assert BINDINGS[binding] in a.item.status_note.partition("not restored:")[2].partition(". A new")[0]
+        assert BINDINGS[binding] in a.item.status_note.partition("not restored:")[2].partition(". ")[0]
         noted_at = a.item.updated_at
         await _poll(db, a, client)
         assert a.item.updated_at == noted_at
@@ -2903,6 +2903,135 @@ async def test_a_stopped_active_revision_merged_by_hand_at_an_accepted_head_is_s
     await _poll(db, a, client)
     await db.refresh(a.base)
     assert (a.item.dispatch_status, a.base.status) == ("merged", "completed"), a.item.status_note
+
+
+async def _on_a_base(db, a, monkeypatch, base):
+    """The item on its first plan ('plan', without a pull request), or on an active or completed revision 1."""
+    if base != "plan":
+        return await _on_a_later_revision(db, a, monkeypatch, state=base), await _request_another(db, a)
+    revision, request = await _first_plan_amendment(db, a)
+    return _HoldClient(pull=a.pull, check_runs=green_runs(a.head)), (revision, request)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decided", [False, True], ids=["proposed", "approved"])
+@pytest.mark.parametrize("base", ["plan", "active", "completed"])
+async def test_the_poll_ends_an_expired_amendment_of_a_healthy_item(db, healthy_attempt, monkeypatch, base, decided):
+    a = healthy_attempt
+    client, (revision, request) = await _on_a_base(db, a, monkeypatch, base)
+    if decided:
+        await github_approval_service.decide_continuation(db, a.item, authenticated_leader_member_id=a.leader.id,
+            decision="approved", reason="Not acknowledged in time", request_id=request.id)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert revision.status == ("approved" if decided else "proposed") and a.item.ack_received_at is None
+    revision.expires_at = datetime.utcnow() - timedelta(minutes=5)
+    await db.commit()
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert (revision.status, revision.initial_ack_restored) == ("expired", True)
+    assert a.item.ack_received_at == revision.previous_initial_ack_at
+    assert a.item.dispatch_status == ("merged" if base == "completed" else "dispatched"), a.item.status_note
+    if base != "completed":  # the owner has a way on: a new request is not refused
+        again, _request, created = await github_approval_service.create_scope_amendment_request(
+            db, a.item, a.scope, **amendment(a, [*revision.allowed_paths, "src/later.py"]))
+        assert created and again.status == "proposed"
+
+
+async def _temporary_stop(db, a, monkeypatch, stop):
+    """Start one temporary stop and return the step that lifts it."""
+    from app.models.database import GithubOwnerObservationPause
+    from app.services import github_coordination_service
+
+    if stop == "HOLD":
+        held = ["operator_hold"]
+        monkeypatch.setattr(github_coordination_service, "hold_code", lambda: held[0])
+        return lambda: held.__setitem__(0, None)
+    if stop == "paused":
+        row = GithubOwnerObservationPause(work_item_id=a.item.id, wait_key="wait", authority_sha256="0" * 64,
+                                          status="paused", deadline=datetime.utcnow() + timedelta(hours=1))
+        db.add(row)
+        lift = lambda: setattr(row, "status", "resumed")  # noqa: E731
+    elif stop == "switched off":
+        a.preset.autonomy_enabled = False
+        lift = lambda: setattr(a.preset, "autonomy_enabled", True)  # noqa: E731
+    else:
+        a.item.handoff_state = "pending"
+        lift = lambda: setattr(a.item, "handoff_state", None)  # noqa: E731
+    await db.commit()
+    return lift
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["HOLD", "paused", "switched off", "handoff"])
+@pytest.mark.parametrize("base", ["plan", "completed"])
+@pytest.mark.parametrize("ending", ["withdrawn", "expired_pending"])
+async def test_an_amendment_that_ends_during_a_temporary_stop_is_restored_later(
+    db, healthy_attempt, monkeypatch, base, stop, ending,
+):
+    a = healthy_attempt
+    client, (revision, request) = await _on_a_base(db, a, monkeypatch, base)
+    lift = await _temporary_stop(db, a, monkeypatch, stop)
+    await _end_unacknowledged(db, a, revision, request, ending)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert a.item.ack_received_at is None and not revision.initial_ack_restored and client.merge_calls == 0
+    if base == "completed":
+        assert stop in a.item.status_note and "checked again at each poll" in a.item.status_note
+    lift()
+    await db.commit()
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert revision.initial_ack_restored is True and a.item.ack_received_at == revision.previous_initial_ack_at
+    assert a.item.dispatch_status == ("merged" if base == "completed" else "dispatched"), a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
+async def test_an_acknowledgement_that_wins_the_race_is_not_expired(db, healthy_attempt, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.models.database import GithubAttemptScopeRevision
+
+    a = healthy_attempt
+    client, (revision, _request) = await _on_a_base(db, a, monkeypatch, "active")
+    revision.status, revision.expires_at = "approved", datetime.utcnow() - timedelta(seconds=1)
+    await db.commit()
+    settle, calls = github_approval_service._settle_ended_amendment, []
+
+    async def acknowledged_first(session, scope, item_id, revision_id, request_id):
+        async with AsyncSession(db.bind) as other:
+            await other.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.id == revision_id)
+                                .values(status="active", acknowledged_at=datetime.utcnow()))
+            await other.commit()
+        calls.append(revision_id)
+        await settle(session, scope, item_id, revision_id, request_id)
+
+    monkeypatch.setattr(github_approval_service, "_settle_ended_amendment", acknowledged_first)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert calls == [revision.id] and revision.status == "active" and revision.initial_ack_restored is None
+    assert a.item.ack_received_at is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_failure_with_one_ended_amendment_does_not_stop_the_poll(db, healthy_attempt, monkeypatch, caplog):
+    a = healthy_attempt
+    client, (revision, _request) = await _on_a_base(db, a, monkeypatch, "completed")
+    revision.expires_at = datetime.utcnow() - timedelta(minutes=5)
+    await db.commit()
+    working = github_approval_service._restore_earlier_ack
+    monkeypatch.setattr(github_approval_service, "_restore_earlier_ack", AsyncMock(side_effect=RuntimeError("broken")))
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert revision.status == "proposed" and client.merge_calls == 0
+    assert "Ending an amendment failed" in caplog.text
+    monkeypatch.setattr(github_approval_service, "_restore_earlier_ack", working)
+    await _poll(db, a, client)
+    assert a.item.dispatch_status == "merged", a.item.status_note
 
 
 @pytest.mark.invariant
