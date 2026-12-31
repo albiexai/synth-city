@@ -29,7 +29,9 @@ def _native_activity(tmp_path, monkeypatch):
     (proc / "50" / "cmdline").write_bytes(b"claude\0--resume\0" + session.encode() + b"\0")
     monkeypatch.setattr(claude, "_PROC", proc)
     monkeypatch.setattr(claude, "_home", lambda pid: home)
-    monkeypatch.setattr(activity, "_process", lambda pid: ("S", "1000"))
+    ticks = {"value": "1000"}
+    monkeypatch.setattr(activity, "_process", lambda pid: ("S", ticks["value"]))
+    monkeypatch.setattr(claude, "read_proc_stat", lambda pid: (1, ticks["value"]))
     monkeypatch.setattr(activity, "_process_started_at", lambda start: now - timedelta(seconds=10))
 
     def row(kind, seconds, **values):
@@ -46,7 +48,7 @@ def _native_activity(tmp_path, monkeypatch):
         log.write_text("".join(json.dumps(r) + "\n" for r in (records if rows is None else rows)))
     def observe(identity=session, duplicate=False, provenance=None):
         return activity._observe(2, "claude-code", identity,
-            [activity.ActivityBinding(50, "1000", str(cwd))], duplicate, now, provenance=provenance)
+            [activity.ActivityBinding(50, ticks["value"], str(cwd))], duplicate, now, provenance=provenance)
     write()
     return locals()
 
@@ -277,14 +279,26 @@ def test_claude_relative_cwd_is_not_bound_to_workspace(native):
 
 
 @pytest.mark.invariant
-def test_claude_subdirectory_symlink_outside_workspace_is_unknown(native):
+@pytest.mark.parametrize("cached", [False, True])
+def test_claude_subdirectory_symlink_outside_workspace_is_unknown(native, monkeypatch, cached):
     outside = native["cwd"].parent / "outside"
     outside.mkdir()
     link = native["cwd"] / "linked"
-    link.symlink_to(outside, target_is_directory=True)
+    link.mkdir()
     native["end"]["cwd"] = str(link)
-    native["write"]()
-    assert native["observe"]().state == "unknown"
+    if cached:
+        _turn_beyond_history_limit(native, monkeypatch, completed=True)
+        proven, _ = _observe_until_proven(native, _track_reads(monkeypatch))
+        assert proven.state == "idle"
+    else:
+        native["write"]()
+    link.rmdir()
+    link.symlink_to(outside, target_is_directory=True)
+
+    provenance = {}
+    result = native["observe"](provenance=provenance)
+    assert (result.state, result.reason) == ("unknown", "session_mismatch")
+    assert "event_source" not in provenance
 
 
 def _long_turn(native, *, completed=False):
@@ -452,6 +466,10 @@ def _observe_until_proven(native, reads):
 @pytest.mark.parametrize("completed", [True, False])
 def test_claude_long_snapshot_requires_ordered_proof(native, monkeypatch, completed):
     _turn_beyond_history_limit(native, monkeypatch, completed=completed)
+    estimated_start = native["now"] - timedelta(seconds=10)
+    jitter = iter(range(0, 100, 2))
+    monkeypatch.setattr(activity, "_process_started_at",
+                        lambda start: estimated_start + timedelta(milliseconds=next(jitter)))
     reads = _track_reads(monkeypatch)
 
     result, provenance = _observe_until_proven(native, reads)
@@ -501,8 +519,8 @@ def test_claude_long_snapshot_requires_fresh_proof_after_restart(native, monkeyp
 
 
 @pytest.mark.invariant
-@pytest.mark.parametrize("change", ["replace", "truncate", "rewrite"])
-def test_claude_changed_snapshot_drops_retained_proof(native, monkeypatch, change):
+@pytest.mark.parametrize("change", ["replace", "truncate", "rewrite", "process", "cutoff"])
+def test_claude_changed_binding_drops_retained_proof(native, monkeypatch, change):
     _turn_beyond_history_limit(native, monkeypatch, completed=True)
     reads = _track_reads(monkeypatch)
     original, _ = _observe_until_proven(native, reads)
@@ -514,6 +532,10 @@ def test_claude_changed_snapshot_drops_retained_proof(native, monkeypatch, chang
         replacement.replace(log)
     elif change == "truncate":
         native["write"]()
+    elif change == "process":
+        native["ticks"]["value"] = "2000"
+    elif change == "cutoff":
+        monkeypatch.setattr(activity, "_process_started_at", lambda start: native["now"] - timedelta(seconds=3))
     else:
         original_stat = log.stat()
         log.write_bytes(log.read_bytes().replace(b"xxx", b"yyy", 1))

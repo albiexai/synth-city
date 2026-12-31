@@ -13,12 +13,15 @@ from threading import Lock
 from typing import BinaryIO, NamedTuple
 
 from app.utils.path_utils import convert_path_to_folder_name
+from app.utils.peer_process import read_proc_stat
 
 _TAIL_BYTES = 1_048_576
 _MAX_HISTORY_BYTES = 8 * _TAIL_BYTES
 _RECOVERY_HISTORY_BYTES = 64 * _TAIL_BYTES
 _MAX_RECOVERY_ENTRIES = 64
 _MAX_RECOVERY_ID_LENGTH = 256
+_MAX_RECOVERY_DIRECTORIES = 32
+_MAX_DIRECTORY_PATH_LENGTH = 4096
 _PROOF_REQUIRED = frozenset({"native_progress_without_start", "completion_unconfirmed", "no_native_event"})
 _INVALID_TURN = frozenset({"observation_invalid", "session_mismatch"})
 # System events of these subtypes, validated like every other row, leave the activity state unchanged (#1072).
@@ -32,7 +35,7 @@ class _Process(NamedTuple):
     uid: int
     session_id: str
     cwd: str
-    started_at: datetime
+    start_ticks: str
 
 
 class _Turn(NamedTuple):
@@ -46,11 +49,21 @@ class _Turn(NamedTuple):
     cursor: str | None = None
 
 
+class _Directory(NamedTuple):
+    path: str
+    resolved: Path
+    device: int
+    inode: int
+
+
 class _Recovery(NamedTuple):
     process: _Process
     file: tuple[int, ...]
     position: int
+    started_at: datetime
+    prompt_at: datetime | None = None
     turn: _Turn | None = None
+    directories: tuple[_Directory, ...] = ()
     exhausted: bool = False
 
 
@@ -124,8 +137,21 @@ def _current_prompt_index(data: bytes, offset: int, started_at: datetime) -> int
     return None
 
 
-def _parse_turn(lines: list[bytes], process: _Process, now: datetime, previous: _Turn = _Turn()) -> _Turn:
-    session_id, cwd, started_at = process.session_id, process.cwd, process.started_at
+def _directory_binding(path: str) -> _Directory | None:
+    try:
+        resolved = Path(path).resolve(strict=True)
+        info = resolved.stat()
+    except (OSError, RuntimeError):
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    return _Directory(path, resolved, info.st_dev, info.st_ino)
+
+
+def _parse_turn(lines: list[bytes], process: _Process, now: datetime, started_at: datetime,
+                previous: _Turn = _Turn(), directories: dict[str, _Directory] | None = None) -> _Turn:
+    session_id = process.session_id
+    workspace = Path(process.cwd).resolve()
     # Keep the last validated row time separately from the activity time. Terminal stays
     # the first block of the final message, while terminal_last follows its later blocks.
     state, reason, observed_at, last_timestamp, terminal, terminal_message, terminal_last, cursor = previous
@@ -141,10 +167,19 @@ def _parse_turn(lines: list[bytes], process: _Process, now: datetime, previous: 
             return _Turn(reason="observation_invalid")
         if timestamp < started_at:
             continue
-        if (row.get("sessionId") != session_id or not isinstance(row.get("cwd"), str)
-                or not Path(row["cwd"]).is_absolute()
-                or not Path(row["cwd"]).resolve().is_relative_to(Path(cwd).resolve())):
+        cwd = row.get("cwd")
+        if row.get("sessionId") != session_id or not isinstance(cwd, str) or not Path(cwd).is_absolute():
             return _Turn(reason="session_mismatch")
+        if directories is None:
+            if not Path(cwd).resolve().is_relative_to(workspace):
+                return _Turn(reason="session_mismatch")
+        elif cwd not in directories:
+            if len(directories) >= _MAX_RECOVERY_DIRECTORIES or len(cwd) > _MAX_DIRECTORY_PATH_LENGTH:
+                return _Turn(reason="native_history_limit")
+            binding = _directory_binding(cwd)
+            if binding is None or not binding.resolved.is_relative_to(workspace):
+                return _Turn(reason="session_mismatch")
+            directories[cwd] = binding
         if observed_at and timestamp < observed_at:
             return _Turn(reason="observation_invalid")
         if last_timestamp is not None and timestamp < last_timestamp:
@@ -263,8 +298,8 @@ def _complete_line_offset(data: bytes, offset: int) -> int:
 
 
 def _inspect_tail(stream: BinaryIO, before: os.stat_result, process: _Process,
-                  now: datetime) -> tuple[_Turn, _Recovery | None]:
-    tail = _read_tail(stream, before.st_size, process.started_at)
+                  now: datetime, started_at: datetime) -> tuple[_Turn, _Recovery | None]:
+    tail = _read_tail(stream, before.st_size, started_at)
     if tail is None:
         return _Turn(reason="binding_changed"), None
     data, offset, prompt = tail
@@ -275,14 +310,21 @@ def _inspect_tail(stream: BinaryIO, before: os.stat_result, process: _Process,
     if prompt is not None:
         # A fully bound new prompt makes earlier turns irrelevant.
         lines = lines[prompt:]
-    turn = _parse_turn(lines, process, now)
+    turn = _parse_turn(lines, process, now, started_at)
     if offset and len(data) >= _MAX_HISTORY_BYTES and turn.reason in _PROOF_REQUIRED:
-        recovery = _Recovery(process, _file_binding(before), offset + line_offset) if prompt is None else None
+        recovery = _Recovery(process, _file_binding(before), offset + line_offset, started_at) if prompt is None else None
         return _Turn(reason="native_history_limit", observed_at=turn.observed_at), recovery
     return turn, None
 
 
-def _recover_window(stream: BinaryIO, previous: _Recovery, size: int, now: datetime) -> _Recovery:
+def _recover_window(stream: BinaryIO, previous: _Recovery, size: int, now: datetime,
+                    started_at: datetime) -> _Recovery:
+    # Convert ticks to wall time separately from identity. Keep the latest conservative
+    # cutoff, and discard proof if the chosen prompt ever falls below it.
+    cutoff = max(previous.started_at, started_at)
+    if previous.prompt_at is not None and previous.prompt_at < cutoff:
+        return previous._replace(turn=_Turn(reason="binding_changed"), exhausted=True)
+    previous = previous._replace(started_at=cutoff)
     if previous.exhausted or (previous.turn is not None and previous.position == size):
         return previous
 
@@ -303,23 +345,30 @@ def _recover_window(stream: BinaryIO, previous: _Recovery, size: int, now: datet
 
     if previous.turn is None:
         line_offset = _complete_line_offset(data, start)
-        prompt = _current_prompt_index(data, start, previous.process.started_at)
+        prompt = _current_prompt_index(data, start, cutoff)
         if prompt is None:
             position = start + line_offset
             return previous._replace(position=position, exhausted=position in (0, end))
         lines = data[line_offset:].splitlines(keepends=True)
         position = start + line_offset + sum(len(line) for line in lines[:prompt])
-        return previous._replace(position=position, turn=_Turn())
+        prompt_at = datetime.fromisoformat(json.loads(lines[prompt])["timestamp"].replace("Z", "+00:00"))
+        root = _directory_binding(previous.process.cwd)
+        if root is None:
+            return previous._replace(turn=_Turn(reason="session_mismatch"), exhausted=True)
+        return previous._replace(position=position, prompt_at=prompt_at, turn=_Turn(), directories=(root,))
 
     line_end = data.rfind(b"\n") + 1
     if not line_end:
         return previous._replace(turn=None, exhausted=True)
-    turn = _parse_turn(data[:line_end].splitlines(), previous.process, now, previous.turn)
+    directories = {binding.path: binding for binding in previous.directories}
+    turn = _parse_turn(data[:line_end].splitlines(), previous.process, now, cutoff, previous.turn, directories)
     if any(len(value) > _MAX_RECOVERY_ID_LENGTH for value in (
         turn.terminal, turn.terminal_message, turn.terminal_last,
     ) if value is not None):
         return previous._replace(turn=None, exhausted=True)
-    return previous._replace(position=start + line_end, turn=turn, exhausted=turn.reason in _INVALID_TURN)
+    exhausted = turn.reason in _INVALID_TURN or turn.reason == "native_history_limit"
+    return previous._replace(position=start + line_end, turn=turn, directories=tuple(directories.values()),
+                             exhausted=exhausted)
 
 
 def _file_binding(info: os.stat_result) -> tuple[int, ...]:
@@ -339,7 +388,7 @@ def _remember(path: Path, previous: _Recovery | None, following: _Recovery | Non
                 _RECOVERY.popitem(last=False)
 
 
-def _state(path: Path, process: _Process, now: datetime,
+def _state(path: Path, process: _Process, now: datetime, started_at: datetime,
            provenance: dict | None) -> tuple[str, str, datetime | None]:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb", buffering=0) as stream:
@@ -351,21 +400,29 @@ def _state(path: Path, process: _Process, now: datetime,
         with _RECOVERY_LOCK:
             previous = _RECOVERY.get(path)
         if previous is None:
-            turn, following = _inspect_tail(stream, before, process, now)
+            turn, following = _inspect_tail(stream, before, process, now, started_at)
         elif previous.file != file or previous.process != process:
             turn, following = _Turn(reason="binding_changed"), None
         else:
-            following = _recover_window(stream, previous, before.st_size, now)
+            following = _recover_window(stream, previous, before.st_size, now, started_at)
             evidence = following.turn
             if evidence and (following.position == before.st_size or following.exhausted):
                 turn = evidence
             else:
                 turn = _Turn(reason="native_history_limit")
+        directory_changed = following is not None and any(
+            _directory_binding(binding.path) != binding for binding in following.directories
+        )
+        current_process = read_proc_stat(process.pid)
         after = os.fstat(stream.fileno())
     current = path.stat(follow_symlinks=False)
-    if file != _file_binding(after) or file != _file_binding(current) or turn.reason == "binding_changed":
+    if (current_process is None or process.start_ticks != current_process[1] or file != _file_binding(after)
+            or file != _file_binding(current) or turn.reason == "binding_changed"):
         _remember(path, previous, None)
         return "unknown", "binding_changed", None
+    if directory_changed:
+        _remember(path, previous, None)
+        return "unknown", "session_mismatch", None
     _remember(path, previous, following)
     return _result(turn, now, process.session_id, provenance)
 
@@ -374,7 +431,10 @@ def observe_claude(pid: int, session_id: str, cwd: str, now: datetime,
                    started_at: datetime, *, provenance: dict | None = None):
     if not _identity(pid, session_id):
         return "unknown", "session_mismatch", None
+    stat_result = read_proc_stat(pid)
+    if stat_result is None:
+        return "unknown", "binding_changed", None
     home = _home(pid)
     path = home / "projects" / convert_path_to_folder_name(str(Path(cwd).resolve())) / (session_id + ".jsonl")
-    process = _Process(pid, (_PROC / str(pid)).stat().st_uid, session_id, cwd, started_at)
-    return _state(path, process, now, provenance)
+    process = _Process(pid, (_PROC / str(pid)).stat().st_uid, session_id, cwd, stat_result[1])
+    return _state(path, process, now, started_at, provenance)
