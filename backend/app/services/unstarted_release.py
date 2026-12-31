@@ -35,7 +35,7 @@ class Reservation:
     owner_slot_id: int | None
     mark_event_id: int | None
     acquisition: tuple | None  # workspace id, leased_at, lease_token
-    own_claim: bool = False  # the caller itself made this `dispatched` claim: the row does not show who did
+    own_claim: bool = False  # the caller made this claim or exclusively recovered a proven abandoned start
 
 
 class _Refused(Exception):

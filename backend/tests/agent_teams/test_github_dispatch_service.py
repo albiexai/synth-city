@@ -505,6 +505,7 @@ async def _active_continuation(
         active_scope_revision=1,
         attempt_phase="implementation",
         continuation_activated_at=activated_at,
+        first_brief_at=activated_at - timedelta(days=1),
         dispatched_at=activated_at - timedelta(days=1),
         updated_at=activated_at - timedelta(days=1),
     )
@@ -6861,6 +6862,7 @@ async def test_delivery_proven_by_report_not_only_receipt(db, monkeypatch):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=stale,
         owner_slot_id=slots[1].id,
         dispatched_at=stale,
         updated_at=datetime.utcnow(),
@@ -6934,6 +6936,7 @@ async def _check_brief_unread_escalates_after_delivery_retries_exhausted(db, mon
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=stale,
         owner_slot_id=slots[1].id,
         dispatched_at=stale,
         updated_at=stale,
@@ -6972,6 +6975,7 @@ async def test_brief_unread_is_not_masked_by_leader_ack_timeout(db, monkeypatch)
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=stale,
         owner_slot_id=slots[1].id,
         dispatched_at=stale,
         updated_at=stale,
@@ -7018,6 +7022,7 @@ async def test_delivery_and_ack_nudge_counters_are_independent(db, monkeypatch):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=stale,
         owner_slot_id=owner.id,
         dispatched_at=stale,
         updated_at=stale,
@@ -7029,6 +7034,7 @@ async def test_delivery_and_ack_nudge_counters_are_independent(db, monkeypatch):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=stale,
         owner_slot_id=owner.id,
         dispatched_at=stale,
         updated_at=stale,
@@ -7086,6 +7092,7 @@ async def test_brief_read_after_first_nudge_does_not_escalate(db, monkeypatch):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=stale,
         owner_slot_id=slots[1].id,
         dispatched_at=stale,
         updated_at=datetime.utcnow(),
@@ -7128,7 +7135,8 @@ async def test_brief_read_after_first_nudge_does_not_escalate(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_monitor_escalates_when_leader_offline(db):
+@pytest.mark.parametrize("brief_stored", [True, False])
+async def test_monitor_escalates_when_leader_offline(db, brief_stored):
     preset, slots, scope = await _team(db)
     architect = slots[0]
     past_registration_grace = datetime.utcnow() - timedelta(
@@ -7141,7 +7149,10 @@ async def test_monitor_escalates_when_leader_offline(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=past_registration_grace if brief_stored else None,
         owner_slot_id=slots[1].id,
+        routing_method="label",
+        dispatched_at=past_registration_grace,
         updated_at=past_registration_grace,
     )
     db.add(item)
@@ -7150,8 +7161,8 @@ async def test_monitor_escalates_when_leader_offline(db):
     await _timer_after_host_gap(db, item, lambda: github_dispatch_service.monitor_dispatched(
         db, scope, preset_slots=slots, wake_state_by_slot={architect.id: "offline", slots[1].id: "wakeable"}))
     await db.refresh(item)
-    assert item.dispatch_status == "escalated"
-    assert item.escalation_reason == "leader_offline"
+    assert item.dispatch_status == ("escalated" if brief_stored else "dispatched")
+    assert item.escalation_reason == ("leader_offline" if brief_stored else None)
 
 
 @pytest.mark.invariant
@@ -7168,7 +7179,7 @@ async def test_leader_offline_waits_for_known_team_after_unreadable_id(db, monke
                               team_preset_id=preset.id, team_slot_id=slot.id))
     old = datetime.utcnow() - timedelta(hours=13)
     item = GithubWorkItem(scope_id=scope.id, issue_number=52, issue_title="x", issue_url="u",
-                          github_updated_at=old, dispatch_status="dispatched", owner_slot_id=slots[1].id,
+                          github_updated_at=old, dispatch_status="dispatched", first_brief_at=old, owner_slot_id=slots[1].id,
                           dispatched_at=old, updated_at=old)
     db.add(item)
     await db.commit()
@@ -7234,6 +7245,7 @@ async def _exercise_monitor_leaves_newly_dispatched_item_when_leader_offline(db)
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=datetime.utcnow(),
         owner_slot_id=slots[1].id,
     )
     db.add(item)
@@ -7266,6 +7278,7 @@ async def test_monitor_escalates_when_owner_offline(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=past_registration_grace,
         owner_slot_id=backend.id,
         updated_at=past_registration_grace,
     )
@@ -7292,6 +7305,7 @@ async def _exercise_monitor_leaves_newly_dispatched_item_when_owner_offline(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=datetime.utcnow(),
         owner_slot_id=backend.id,
     )
     db.add(item)
@@ -7322,6 +7336,7 @@ async def test_monitor_does_not_escalate_slow_live_owner(db):
             issue_url="u",
             github_updated_at=datetime.utcnow(),
             dispatch_status="dispatched",
+            first_brief_at=datetime.utcnow(),
             owner_slot_id=backend.id,
         )
         db.add(item)
@@ -7390,6 +7405,7 @@ async def _exercise_monitor_nudges_leader_on_ack_timeout(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         updated_at=old,
@@ -7423,6 +7439,7 @@ async def _exercise_retried_item_still_nudged_when_leader_never_acks_again(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=dispatched_at,
         owner_slot_id=backend.id,
         dispatched_at=dispatched_at,
         ack_received_at=dispatched_at - timedelta(hours=1),
@@ -7556,6 +7573,7 @@ async def _check_monitor_escalates_leader_ack_after_nudge_grace(db, monkeypatch,
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         updated_at=old,
@@ -7595,6 +7613,7 @@ async def test_monitor_design_item_uses_ack_multiplier(db):
         github_updated_at=datetime.utcnow(),
         issue_type="design",
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         updated_at=old,
@@ -7629,6 +7648,7 @@ async def test_monitor_no_ack_action_when_ack_received(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         updated_at=datetime.utcnow(),
@@ -7661,6 +7681,7 @@ async def _exercise_monitor_ack_timeout_uses_request_time_not_recent_activity(db
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         updated_at=datetime.utcnow(),
@@ -7709,6 +7730,7 @@ async def _check_monitor_nudges_idle_owner_after_ack(db, monkeypatch, team_idle,
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         updated_at=old,
@@ -7767,6 +7789,7 @@ async def test_monitor_idle_owner_activity_resets_clock(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         ack_received_at=old,
@@ -7817,6 +7840,7 @@ async def _check_monitor_escalates_idle_owner_after_nudge_grace(db, monkeypatch,
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=old,
         owner_slot_id=backend.id,
         dispatched_at=old,
         ack_received_at=old,
@@ -7856,6 +7880,7 @@ async def _exercise_monitor_leaves_item_when_leader_reachable(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=datetime.utcnow(),
         owner_slot_id=slots[1].id,
     )
     db.add(item)
@@ -7879,6 +7904,7 @@ async def _exercise_monitor_leaves_item_when_leader_not_registered_yet(db):
         issue_url="u",
         github_updated_at=datetime.utcnow(),
         dispatch_status="dispatched",
+        first_brief_at=datetime.utcnow(),
         owner_slot_id=slots[1].id,
     )
     db.add(item)
@@ -9637,6 +9663,7 @@ async def _check_acknowledged_owner_contact_monitor_survives_unavailable_leader(
     old = datetime.utcnow() - timedelta(minutes=16)
     item = GithubWorkItem(scope_id=scope.id, issue_number=843, issue_title='Owner health',
         issue_url='u', github_updated_at=old, dispatch_status='dispatched',
+        first_brief_at=old,
         owner_slot_id=slots[1].id, dispatched_at=old, updated_at=old, ack_received_at=old)
     db.add(item)
     await db.commit()

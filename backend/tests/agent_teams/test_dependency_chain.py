@@ -1,6 +1,12 @@
 """#2719: the chain A, B, C, D of blocked issues, with C split by hand, from the first poll to the last delivery."""
-import pytest
+from datetime import datetime, timedelta
+from time import monotonic
 
+import pytest
+from sqlalchemy import update
+
+from app.models.database import GithubWorkItem, GithubWorkspace
+from app.services import github_dispatch_service as dispatch
 from app.services.github_workspace_service import github_workspace_service
 from tests.agent_teams.dependency_world import Killed, git, store, world  # noqa: F401 - the fixtures
 
@@ -140,8 +146,29 @@ async def test_restart_at_each_step(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(github_workspace_service, "configure_dispatch_worktree", configure)
     claim = (await world.rows())[D]
     assert claim.owner_slot_id is not None and claim.first_brief_at is None
-    # A claim without a brief is not replayed: it keeps its builder until it is finished or stopped.
-    assert [await fresh_poll(), await fresh_poll()] == [[], []]
+    # No memory from the old controller: both the reservation and the new
+    # controller's uptime must reach the restart grace before giving it back.
+    monkeypatch.setattr(dispatch, "_LOCAL_CLAIMS", {})
+    monkeypatch.setattr(dispatch, "_CONTROLLER_STARTED", monotonic())
+    async with world.maker.begin() as db:
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == claim.id).values(
+            dispatched_at=datetime.utcnow() - timedelta(hours=5)))
+        await db.execute(update(GithubWorkspace).where(GithubWorkspace.leased_item_id == claim.id).values(
+            leased_at=datetime.utcnow() - timedelta(hours=5)))
+    assert await fresh_poll() == []
     after = (await world.rows())[D]
     assert (after.dispatch_status, after.owner_slot_id, after.first_brief_at) == ("dispatched", claim.owner_slot_id, None)
-    assert world.launched == [A, B, C] and world.count == (3, 4)
+    monkeypatch.setattr(dispatch, "_CONTROLLER_STARTED", monotonic() - 5 * 3600)
+    async with world.maker.begin() as db:
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == claim.id).values(
+            dispatched_at=datetime.utcnow()))
+    assert await fresh_poll() == []
+    async with world.maker.begin() as db:
+        await db.execute(update(GithubWorkItem).where(GithubWorkItem.id == claim.id).values(
+            dispatched_at=datetime.utcnow() - timedelta(hours=5)))
+    assert await fresh_poll() == []
+    after = (await world.rows())[D]
+    assert (after.dispatch_status, after.owner_slot_id, after.first_brief_at) == ("pending", None, None)
+    assert await fresh_poll() == [D]
+    assert await fresh_poll() == []
+    assert world.launched == [A, B, C, D] and world.count == (3, 4)

@@ -465,6 +465,108 @@ async def test_host_hold_survives_failed_queue_write(team, host_watch, monkeypat
     assert await lease(team) == (None, None)
 
 
+@pytest.mark.parametrize("reason", ["disk", "disabled_builder"])
+@pytest.mark.parametrize("failures", [1, 3])
+async def test_abandoned_claim_is_released_before_it_starts(team, start, host_watch, monkeypatch, reason, failures):
+    from sqlalchemy.exc import OperationalError
+
+    team.github.listed = {1: []}
+    revoke = github_workspace_service.revoke_push_token
+    failed = 0
+
+    async def fail_release(*args, **kwargs):
+        nonlocal failed
+        if failed < failures:
+            failed += 1
+            raise OperationalError("UPDATE", {}, Exception("synthetic database write failure"))
+        return await revoke(*args, **kwargs)
+
+    async def refuse(*_args, **_kwargs):
+        if reason == "disk":
+            host_watch.read(disk(**CRITICAL))
+        else:
+            await team.change(AgentTeamSlot, team.ids.builder, enabled=False)
+
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", fail_release)
+    found = await start(refuse)
+    item = found.rows[1]
+    acquired = await lease(team)
+    assert (item.dispatch_status, item.first_brief_at, found.briefs, found.launches) == ("dispatched", None, [], 0)
+    assert acquired.leased_item_id == item.id and acquired.lease_token
+    for _ in range(6):
+        host_watch.read(disk())
+    await team.change(AgentTeamSlot, team.ids.builder, enabled=True)
+    for _ in range(failures - 1):
+        found = await start()
+        assert (found.rows[1].dispatch_status, found.briefs, found.launches, await lease(team)) == (
+            "dispatched", [], 0, acquired)
+    found = await start()
+    assert (failed, found.rows[1].dispatch_status, found.rows[1].owner_slot_id, found.briefs, found.launches) == (
+        failures, "pending", None, [], 0)
+    assert await lease(team) == (None, None)
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+    found = await start()
+    assert (found.briefs, found.launches) == ([1], 0)
+
+
+async def test_recovery_keeps_live_start(team, start):
+    team.github.listed = {1: []}
+
+    async def another_round(*_args, **_kwargs):
+        row = (await team.seen())[1]
+        acquired = await lease(team)
+        async with team.store() as db:
+            scope = await db.get(TeamGithubScope, team.ids.scope)
+            assert await github_dispatch_service._recover_unbriefed_claims(db, scope) == []
+        assert (await team.seen())[1].dispatch_status == "dispatched"
+        assert row.first_brief_at is None and acquired.leased_item_id == row.id
+        assert await lease(team) == acquired
+
+    found = await start(another_round)
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [1], 1)
+
+
+@pytest.mark.parametrize("change", ["lease", "brief", "unknown", "hold"])
+async def test_recovery_leaves_changed_or_unknown_claim(team, start, monkeypatch, change):
+    from sqlalchemy.exc import OperationalError
+    from app.services import start_evidence
+
+    team.github.listed = {1: []}
+    revoke = github_workspace_service.revoke_push_token
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", AsyncMock(
+        side_effect=OperationalError("UPDATE", {}, Exception("synthetic database write failure"))))
+    found = await start(setting(team, AgentTeamSlot, team.ids.builder, enabled=False))
+    item = found.rows[1]
+    acquired = await lease(team)
+    assert (item.dispatch_status, item.first_brief_at, found.briefs) == ("dispatched", None, [])
+    monkeypatch.setattr(github_workspace_service, "revoke_push_token", revoke)
+    held = False
+    if change == "hold":
+        monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold" if held else None)
+
+    read = start_evidence.read_start_evidence
+
+    async def read_then_change(db):
+        nonlocal held
+        evidence = await read(db)
+        await db.commit()
+        if change == "lease":
+            await team.change(GithubWorkspace, team.ids.workspace, lease_token="replacement")
+        elif change == "brief":
+            await team.change(GithubWorkItem, item.id, first_brief_at=JANUARY)
+        elif change == "unknown":
+            await team.change(GithubWorkItem, item.id, unstarted_attempt=None)
+        else:
+            held = True
+        return evidence
+
+    monkeypatch.setattr(start_evidence, "read_start_evidence", read_then_change)
+    found = await start()
+    assert (found.rows[1].dispatch_status, found.briefs, found.launches) == ("dispatched", [], 0)
+    assert await lease(team) == (acquired.leased_item_id, "replacement" if change == "lease" else acquired.lease_token)
+
+
 async def test_host_hold_after_commit_does_not_repeat_or_release_brief(team, start, host_watch, monkeypatch):
     team.github.listed = {1: []}
 
