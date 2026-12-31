@@ -98,16 +98,12 @@ async def check_recovery_caller(
         raise HTTPException(403, detail={"code": "not_team_director"})
 
 
-@router.post("/presets/{preset_id}/work-items/{item_id}/end-stopped")
-async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedItemRequest,
-                            http_request: Request, response: Response, db: AsyncSession = Depends(get_db),
-                            write_context: dict | None = Depends(operator_write_context)):
-    response.headers["Cache-Control"] = "no-store"
-    item, scope = await context(db, preset_id, item_id)
+def _settlement_authority(db, http_request, preset_id, scope):
+    """Check the caller's authority again inside the transaction that ends an item."""
     principal = route_principal(http_request)
     authorized = False
 
-    async def settlement_authority() -> None:
+    async def check() -> None:
         nonlocal authorized
         if authorized:
             return  # The first fence holds these locks until the settlement commits.
@@ -117,6 +113,17 @@ async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedIte
             raise ValueError("end_stopped_item_context_changed")
         await check_recovery_caller(db, http_request, principal, preset_id, allow_admin_without_directorship=True)
         authorized = True
+
+    return check
+
+
+@router.post("/presets/{preset_id}/work-items/{item_id}/end-stopped")
+async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedItemRequest,
+                            http_request: Request, response: Response, db: AsyncSession = Depends(get_db),
+                            write_context: dict | None = Depends(operator_write_context)):
+    response.headers["Cache-Control"] = "no-store"
+    item, scope = await context(db, preset_id, item_id)
+    settlement_authority = _settlement_authority(db, http_request, preset_id, scope)
 
     try:
         return await end_stopped_item(db, item, scope, request, actor=operator_audit_actor(write_context),
@@ -143,7 +150,12 @@ async def review_round_decision(preset_id: int, item_id: int, request: ReviewRou
         db, http_request, route_principal(http_request), preset_id, allow_admin_without_directorship=True,
     )
     try:
-        return await decide_review_rounds(db, item, scope, request, actor=operator_audit_actor(write_context))
+        return await decide_review_rounds(
+            db, item, scope, request, actor=operator_audit_actor(write_context),
+            before_commit=_settlement_authority(db, http_request, preset_id, scope))
+    except HTTPException:
+        await db.rollback()
+        raise
     except GithubApprovalError as error:
         await db.rollback()
         raise HTTPException(status_code=error.status_code, detail=error.args[0]) from None
