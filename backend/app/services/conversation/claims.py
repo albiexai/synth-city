@@ -5,7 +5,7 @@ lost team, cancels it under the same lock.
 """
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.models.database import ConversationConfirmation, ConversationMessage
 from app.services.conversation import limits
 from app.services.conversation.authority import DeliveryTarget, resolve_link
+from app.services.conversation.confirmations import NOT_CLAIMED
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
 from app.services.conversation.states import move
@@ -26,6 +27,8 @@ Clock = Callable[[], datetime]
 
 _REFERENCE = re.compile(rf"[{READABLE_ALPHABET}]{{6}}")
 _EXPIRED = "expired"
+# Whether a request from before the start of this controller can still be there. Then no "yes" can be claimed.
+_old_requests_left = False
 
 
 class ClaimRefused(ValueError):
@@ -72,12 +75,13 @@ async def claim(db: AsyncSession, caller: SupervisorCaller, reference: str, *, c
     if isinstance(target, DeliveryTarget):
         if target.situation != "running" or target.session.id != caller.session_id:
             raise ClaimRefused("supervisor_pane_not_bound")
-        # One statement checks and takes it, so there is no moment between the two.
-        claimed = (await db.execute(
-            update(row).where(row.id == request.id, row.state == "confirmed", row.confirmed_at >= earliest)
-            .values(state="claimed", claimed_at=now, claimed_session_id=caller.session_id)
-            .returning(row.action, row.target, row.confirmed_at)
-            .execution_options(synchronize_session=False))).one_or_none()
+        if not _old_requests_left:
+            # One statement checks and takes it, so there is no moment between the two.
+            claimed = (await db.execute(
+                update(row).where(row.id == request.id, row.state == "confirmed", row.confirmed_at >= earliest)
+                .values(state="claimed", claimed_at=now, claimed_session_id=caller.session_id)
+                .returning(row.action, row.target, row.confirmed_at)
+                .execution_options(synchronize_session=False))).one_or_none()
     if claimed is None:
         raise ClaimRefused(await _refusal(db, request.id, earliest))
     return Claim(*claimed)
@@ -102,3 +106,53 @@ async def expire_unclaimed(sessions: async_sessionmaker[AsyncSession], *, clock:
         except Exception as error:
             # Only the type. The error of a database can quote the text.
             logger.error("Confirmation %s was not ended (%s)", number, type(error).__name__)
+
+
+def old_requests_left() -> bool:
+    return _old_requests_left
+
+
+async def _unclaimed(db: AsyncSession) -> Sequence[int]:
+    row = ConversationConfirmation
+    return (await db.scalars(select(row.id).where(row.state.in_(NOT_CLAIMED)).order_by(row.id))).all()
+
+
+async def _end_old_request(
+    sessions: async_sessionmaker[AsyncSession], number: int, *, clock: Clock, tell: bool,
+) -> None:
+    row = ConversationConfirmation
+    async with sessions.begin() as db:
+        await lock_transaction(db)
+        now = clock()
+        state, message_id = (await db.execute(select(row.state, row.message_id).where(row.id == number))).one()
+        if state not in NOT_CLAIMED:  # It ended since the look.
+            return
+        await move(db, row, number, from_=state, to="cancelled", reason="controller_restart", now=now)
+        if tell and state == "confirmed":
+            await notify(db, await db.get_one(ConversationMessage, message_id), "confirmation_restarted", now=now)
+
+
+async def end_old_requests(sessions: async_sessionmaker[AsyncSession], *, clock: Clock) -> None:
+    """After a start, end every request that was not claimed. The owner is told when it had a "yes".
+
+    The database can be an older copy, and then somebody may have claimed that "yes" already. A restore needs a start
+    of the controller, so each start counts as one. No "yes" can be claimed until every request has ended here. One
+    that fails does not stop the others, and the sweep calls this again.
+    """
+    global _old_requests_left
+    _old_requests_left = True
+    async with sessions() as db:
+        numbers = await _unclaimed(db)
+    failed = False
+    for number in numbers:
+        try:
+            await _end_old_request(sessions, number, clock=clock, tell=True)
+        except Exception as error:
+            # Only the type. The error of a database can quote the text.
+            logger.error("Confirmation %s was not ended with its notice (%s)", number, type(error).__name__)
+            try:  # The end matters more than the notice.
+                await _end_old_request(sessions, number, clock=clock, tell=False)
+            except Exception as again:
+                logger.error("Confirmation %s was not ended (%s)", number, type(again).__name__)
+                failed = True
+    _old_requests_left = failed

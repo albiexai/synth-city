@@ -1193,7 +1193,10 @@ class HostReading(Base):
 
 
 class HostLevel(Base):
-    """Current level and its start time for one condition on one source."""
+    """Current level and its start time for one condition on one source.
+
+    Each start of a level has its own random ``start_id``. Members can see it, so it must not tell the source.
+    """
 
     __tablename__ = "host_monitoring_levels"
 
@@ -1202,6 +1205,7 @@ class HostLevel(Base):
     reason: Mapped[str] = mapped_column(String, primary_key=True)
     level: Mapped[str] = mapped_column(String, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    start_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True, default=uuid4)
 
 
 class HostHold(Base):

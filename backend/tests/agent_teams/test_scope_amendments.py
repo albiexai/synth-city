@@ -2625,6 +2625,47 @@ async def test_a_diagnostic_after_a_rejected_amendment_is_observed_but_approves_
     assert "stale round" in await github_verification_service._approval_gate_reason(db, a.scope, a.item)
 
 
+async def _extend_effort(db, a):
+    from app.services.github_effort_limit_service import effort_limit_service
+
+    a.item.effort_limit_minutes = 60
+    await db.commit()
+    return (await effort_limit_service.extend(
+        db, work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, leader_member_id=a.leader.id, minutes=15,
+        reason="It goes well", evidence="Tests pass", expected_extension_minutes=0))["extension_minutes"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_the_leader_extends_a_diagnostic_after_a_rejected_amendment(db, healthy_attempt, monkeypatch):
+    """#3005: the item records no acknowledgement for it, because it approves no merge."""
+    a = healthy_attempt
+    await _continue_after_a_rejected_amendment(db, a, monkeypatch, phase="diagnostic")
+    assert a.item.ack_received_at is None
+    assert await _extend_effort(db, a) == 15
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submitted_attempt", [3], indirect=True)
+async def test_accepted_work_after_a_negative_settlement_is_merged(db, submitted_attempt, monkeypatch):
+    """#3005: three amendments, changes required on the third, then a continuation that is extended and accepted."""
+    from app.services.github_terminal_revision_service import end_submitted_revision
+
+    a = submitted_attempt
+    review = await record_changes(db, a)
+    await end_submitted_revision(db, a.item, review_id=review.id, leader_member_id=a.leader.id,
+                                 dispatch_nonce=a.item.dispatch_nonce, reason="Accept the negative review")
+    assert (a.item.dispatch_status, a.item.ack_received_at) == ("escalated", None)
+    a.scope.max_continuation_revisions = 6
+    await _prepare_open_pull(db, a, monkeypatch)
+    revision, _approval = await _continue_attempt(db, a)
+    assert revision.revision == 4 and await _extend_effort(db, a) == 15
+    client = await _accept_continuation(db, a, monkeypatch, revision)
+    await _poll(db, a, client)
+    assert (a.item.dispatch_status, client.merge_head_shas) == ("merged", [a.head]), a.item.status_note
+
+
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_only_the_current_leaders_approval_of_this_round_is_recorded(db, healthy_attempt, monkeypatch):

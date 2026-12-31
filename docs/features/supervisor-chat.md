@@ -89,6 +89,7 @@ You see a state through its notice and through the Supervisor's answer. In Slack
 | A file of this answer could not be sent | Ask the Supervisor to send it again |
 | A file of this answer may not have arrived | Look in the chat before you ask for it again |
 | Too long, too many waiting, or too fast | Send it later or shorter. The limits are 4,000 characters, 20 waiting messages, 10 messages a minute and 60 an hour |
+| The factory restarted, so your yes no longer counts | Wait for the next request, if there is one. The Supervisor may have acted on your yes before the restart |
 | That was a link code | It was not sent to the Supervisor. Make a new code if you still need one |
 | Its harness does not support chat | Use Claude Code or Codex CLI |
 
@@ -105,6 +106,8 @@ Your yes counts only if all of this is true:
 - the connection and the controller did not restart since the request.
 
 Otherwise your message arrives as ordinary text, and the Supervisor must ask again. A confirmation works once. The Supervisor claims it before it acts. If it does not claim your yes within 30 minutes, the confirmation ends, and you are told.
+
+After a restart of the controller, the Supervisor must ask again, also when you already answered yes. Each start cancels every request that the Supervisor has not claimed, and you are told when you had answered yes. So a yes from an older copy of the database cannot be used a second time after a restore. **Always stop the controller before you restore its database.**
 
 ::: warning A confirmation is a rule, not a barrier
 The factory refuses its own Director-only actions, but it cannot stop a Supervisor from using GitHub directly. Anyone who holds your unlocked phone can also send a yes.
@@ -140,7 +143,7 @@ A link connects one chat to one Supervisor. It does not expire, and **signing ou
 
 - Chat has no voice messages, and no files other than images, PDF and plain text. The web app does not show the files of the chat.
 - When the team's repository is inside a hidden folder (a name that starts with a dot), the Supervisor can send images, but no PDF or text files. Keep the repository in a folder that is not hidden.
-- A yes is refused after a lost connection or a restart of the controller since the request. Answer the next request.
+- A yes is refused after a lost connection or a restart of the controller since the request. A yes that the Supervisor has not claimed before a restart ends too. Answer the next request.
 - A message that you send in the first 10 seconds after a connection to Slack begins is not delivered, because the clocks of Slack and the factory can differ. You get the notice that the factory was not connected.
 - Slack can lose an event without a sign. If you get no answer and no notice, look at the terminal before you send the message again. This can also happen to a message that you sent while the factory was off for a longer time.
 - A forwarded message that Slack does not mark looks typed.

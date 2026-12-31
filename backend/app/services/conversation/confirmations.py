@@ -21,7 +21,7 @@ YesRefusal = Literal[
     "other_message", "later_reply", "connection_gap"]
 
 _YES = re.compile(limits.ACCEPTED_YES_PATTERN)
-_NOT_CLAIMED = tuple(state for state, targets in MOVES[ConversationConfirmation].items() if "cancelled" in targets)
+NOT_CLAIMED = tuple(state for state, targets in MOVES[ConversationConfirmation].items() if "cancelled" in targets)
 _NOT_CONFIRMED = ("sending", "open", "reserved")
 
 
@@ -136,7 +136,7 @@ async def create_request(
     message = await enqueue(
         db, link, kind="confirmation_request", body=request_text(body, action, target), in_reply_to=in_reply_to,
         now=now, idempotency_key=idempotency_key, request_sha256=request_sha256)
-    await _cancel(db, link.id, _NOT_CLAIMED, reason="newer_request", now=now)
+    await _cancel(db, link.id, NOT_CLAIMED, reason="newer_request", now=now)
     await guarded_write(db, lambda connection: connection.execute(insert(ConversationConfirmation).values(
         message_id=message.id, state="sending", action=action, target=target, created_at=now)))
     return message

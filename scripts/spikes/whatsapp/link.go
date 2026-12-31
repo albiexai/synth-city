@@ -39,8 +39,8 @@ func (p *phone) link(evt any) {
 		p.upSince.Store(p.now().UnixNano())
 	case *events.Disconnected, *events.ConnectFailure:
 		p.again(false)
-	case *events.ManualLoginReconnect: // after a new link: no wait
-		p.again(true)
+	case *events.ManualLoginReconnect: // no wait only for the first one after a new link
+		p.again(p.linking.Swap(false))
 	case *events.KeepAliveTimeout:
 		if p.now().Sub(e.LastSuccess) > silence {
 			p.hangUp()

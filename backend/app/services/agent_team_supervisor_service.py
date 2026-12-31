@@ -435,7 +435,7 @@ def _is_operations_finding_notice(root) -> bool:
             "verifying_after_merge", "item_skipped", "admission_missing", "poll_rolled_back",
             "workspace_provision_failed", "dependency_links_unreadable", "dependency_base_mismatch",
             "ready_list_unreadable", "repository_renamed", "dispatch_round_overdue",
-            "plan_unacknowledged"}
+            "plan_unacknowledged", "host_warning", "host_critical"}
         and all(isinstance(payload[key], str) and bool(payload[key]) for key in ("subject", "detail")))
 
 

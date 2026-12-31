@@ -174,7 +174,8 @@ func encrypted3(t *testing.T, p *phone, id string, from types.JID, to string) *w
 }
 
 func receive(p *phone, n *waBinary.Node) {
-	p.client.DangerousInternals().HandleEncryptedMessage(context.Background(), n)
+	// The library handles a stanza with this context.
+	p.client.DangerousInternals().HandleEncryptedMessage(p.client.BackgroundEventCtx, n)
 }
 
 func deviceSent(to types.JID, inner *waE2E.Message) *waE2E.Message {

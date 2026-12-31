@@ -84,6 +84,34 @@ async def test_existing_database_gains_monitoring_tables_at_startup(legacy_db):
             assert await db.scalar(select(Project.name)) == "Legacy project"
 
 
+@pytest.mark.parametrize("legacy_db", ["sqlite", "postgresql"], indirect=True)
+async def test_an_older_table_of_levels_gets_ids_that_stay(legacy_db):
+    engine, session, instance_id = legacy_db
+    async with engine.begin() as conn:
+        await conn.run_sync(HostLevel.__table__.create)
+        await conn.execute(text("ALTER TABLE host_monitoring_levels DROP COLUMN start_id"))
+        for source in ("one", "two"):
+            await conn.execute(text(
+                "INSERT INTO host_monitoring_levels (factory_id, source_key, reason, level, started_at) "
+                f"VALUES ('{instance_id.hex}', '{source}', 'free_space', 'warning', '2026-12-31 12:00:00')"))
+
+    async def start_ids():
+        await database.init_db()
+        async with session() as db:
+            rows = list(await db.scalars(select(HostLevel).order_by(HostLevel.source_key)))
+        assert [(row.source_key, row.level, row.started_at) for row in rows] == [
+            ("one", "warning", NOW), ("two", "warning", NOW)]
+        return [row.start_id for row in rows]
+
+    first = await start_ids()
+    assert None not in first and len(set(first)) == 2
+    assert await start_ids() == first
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE host_monitoring_levels SET start_id = NULL WHERE source_key = 'two'"))
+    one, two = await start_ids()
+    assert one == first[0] and two not in (None, *first)
+
+
 @pytest_asyncio.fixture
 async def monitoring_db(tmp_path):
     path = tmp_path / "monitoring.db"

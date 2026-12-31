@@ -11,7 +11,7 @@ import pytest_asyncio
 from sqlalchemy import select, update
 
 from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart
-from app.services.conversation import channels, intake, replies, sender, worker
+from app.services.conversation import channels, intake, replies, sender, states, worker
 from app.services.conversation.authority import cancel_for
 from app.services.supervisor_caller import SupervisorCaller
 from tests.conversation.conftest import ACTOR
@@ -95,6 +95,21 @@ async def owners(desk) -> tuple:  # noqa: F811
 
 
 late_message = partial(say, text="Wait, not yet.", sent=SENT - timedelta(minutes=1), now=NOW)
+
+
+async def test_restart_during_the_delivery_of_a_yes(desk):  # noqa: F811
+    """The delivery says why the request ended, and its notice is the only one."""
+    await reply(desk)
+    await say(desk)
+    row = ConversationConfirmation
+    async with desk.sessions.begin() as db:
+        yes = await db.scalar(select(ConversationMessage).where(ConversationMessage.speaker == "owner"))
+        await states.move(db, ConversationMessage, yes.id, from_="waiting", to="delivering", now=NOW)
+        await states.move(db, row, 1, from_="open", to="reserved", now=NOW)
+        await db.execute(update(row).values(answer_message_id=yes.id))
+    await desk.worker.recover()
+    assert await owners(desk) == ("may_not_have_arrived", None, MAYBE)
+    assert await requests(desk) == [("cancelled", "may_not_have_arrived")]
 
 
 @pytest.mark.parametrize("thread_id, reason", [
