@@ -16,7 +16,7 @@ from app.api.v1 import agent_mail
 from app.config import settings
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubApprovalRequest, GithubWorkItem, MailAgentSession, TeamGithubScope,
-    GithubWorkspace, MailMessage,
+    GithubHeadReview, GithubWorkspace, MailMessage,
 )
 from app.models.schemas import MailApprovalRequestCreate, MailDecisionRequest, MailMessageCreate
 from app.services.agent_mail_service import agent_mail_service
@@ -2395,6 +2395,7 @@ async def _first_plan_amendment(db, a):
 async def test_rejection_restores_the_original_first_plan_merge_scope(db, healthy_attempt, monkeypatch, extra_file):
     a = healthy_attempt
     client, _ = await initial_path_merge_case(db, a, monkeypatch, extra_file=extra_file)
+    await _accept_head(db, a)
     revision, request = await _first_plan_amendment(db, a)
     assert a.item.ack_received_at is None
     await github_approval_service.decide_continuation(
@@ -2468,6 +2469,7 @@ async def test_the_merge_gate_rechecks_a_restored_acknowledgements_lease(
 ):
     a = healthy_attempt
     client, _ = await initial_path_merge_case(db, a, monkeypatch)
+    await _accept_head(db, a)
     _, request = await _first_plan_amendment(db, a)
     await github_approval_service.decide_continuation(
         db, a.item, authenticated_leader_member_id=a.leader.id,
@@ -2583,6 +2585,516 @@ async def test_accepted_work_after_a_rejected_amendment_is_merged(
     else:  # the merge gate does not trust the old record: a person merges
         assert a.item.dispatch_status == "ready_for_review" and "stale round" in a.item.status_note
         assert client.merge_calls == 0
+
+
+async def _on_a_later_revision(db, a, monkeypatch, number=1, state="completed"):
+    """#3649: the item on its acknowledged amendment ``number``; 'completed' also has an accepted, green, ready head."""
+    a.scope.max_scope_amendments = a.scope.max_scope_amendment_requests = 9
+    a.scope.max_continuation_revisions = a.scope.max_continuation_failed_heads = 19
+    a.scope.review_hold_label = "review-hold"
+    await _prepare_open_pull(db, a, monkeypatch)
+    for step in range(1, number + 1):
+        revision, approval, _ = await github_approval_service.create_scope_amendment_request(
+            db, a.item, a.scope, **amendment(a, ["src/base.py", *(f"src/step-{n}.py" for n in range(1, step + 1))]))
+        await approve_and_activate_revision(db, a, revision, approval)
+        await db.refresh(a.item)
+    assert (a.item.active_scope_revision, revision.status) == (number, "active")
+    a.base, a.base_approval = revision, approval
+    if state == "completed":
+        return await _accepted_client(db, a, monkeypatch)
+    return _HoldClient(pull=a.pull, check_runs=green_runs(a.head))
+
+
+async def _accepted_client(db, a, monkeypatch):
+    client = await _accept_continuation(db, a, monkeypatch, a.base)
+    client.issue["number"] = a.item.issue_number  # the hold label is read from the item's own issue
+    return client
+
+
+async def _request_another(db, a, name="another"):
+    revision, request, _ = await github_approval_service.create_scope_amendment_request(
+        db, a.item, a.scope, **amendment(a, [*a.base.allowed_paths, f"src/{name}.py"]))
+    await github_approval_service.ensure_continuation_request_message(db, a.item, request, revision)
+    assert a.item.ack_received_at is None
+    return revision, request
+
+
+async def _end_unacknowledged(db, a, revision, request, ending="rejected"):
+    if ending == "withdrawn":
+        await github_approval_service.cancel(db, request, requester_member_id=a.owner.id)
+    if ending in ("rejected", "expired_approved"):
+        await github_approval_service.decide_continuation(
+            db, a.item, authenticated_leader_member_id=a.leader.id, request_id=request.id,
+            decision="rejected" if ending == "rejected" else "approved", reason="Decision")
+    if ending.startswith("expired"):
+        assert await github_approval_service.expire_continuation_if_needed(
+            db, request, revision, now=revision.expires_at) == ending
+    await db.refresh(a.item)
+    await db.refresh(revision)
+
+
+ENDINGS = ["rejected", "withdrawn", "expired_pending", "expired_approved"]
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ENDINGS)
+@pytest.mark.parametrize("number", [1, 3])
+async def test_accepted_work_on_a_later_revision_merges_after_a_closed_amendment(
+    db, healthy_attempt, monkeypatch, number, ending,
+):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch, number)
+    before = (a.item.ack_received_at, a.item.ack_approval_round, a.item.ack_evidence_message_id)
+    revision, request = await _request_another(db, a)
+    await _poll(db, a, client)
+    assert "waits for the Leader's decision" in a.item.status_note and client.merge_calls == 0
+    await _end_unacknowledged(db, a, revision, request, ending)
+    assert (a.item.ack_received_at, a.item.ack_approval_round, a.item.ack_evidence_message_id) == before
+    assert a.item.active_scope_revision == number and a.item.ack_approval_round < a.item.approval_round_count
+    assert "are stopped" not in a.item.status_note and "earlier approval is valid again" in a.item.status_note
+    if ending == "rejected":
+        receipt, _ = await github_approval_service.ensure_continuation_decision_message(db, a.item, request, revision)
+        assert f"Your approved scope revision {number} is valid again." in receipt.body_markdown
+    await _poll(db, a, client)
+    assert (a.item.dispatch_status, client.merge_head_shas) == ("merged", [a.head]), a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number,ending", [(1, ending) for ending in ENDINGS] + [(3, "rejected")])
+async def test_an_active_later_revision_goes_on_after_a_closed_amendment(
+    db, healthy_attempt, monkeypatch, number, ending,
+):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch, number, state="active")
+    acknowledged = a.item.ack_received_at
+    await _end_unacknowledged(db, a, *await _request_another(db, a), ending)
+    assert a.item.ack_received_at == acknowledged and a.item.dispatch_status == "dispatched"
+    await _poll(db, a, client)
+    assert a.item.dispatch_status == "dispatched" and client.merge_calls == 0
+    client = await _accepted_client(db, a, monkeypatch)
+    await _poll(db, a, client)
+    assert (a.item.dispatch_status, client.merge_head_shas) == ("merged", [a.head]), a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_continuation_that_kept_the_first_acknowledgement_gets_it_back(db, healthy_attempt, monkeypatch):
+    """An escalated item keeps its acknowledgement, so its continuation has the plan's approval, not its own."""
+    a = healthy_attempt
+    await _prepare_open_pull(db, a, monkeypatch)
+    session = await db.scalar(select(MailAgentSession).where(MailAgentSession.member_id == a.leader.id))
+    await agent_mail.decide_work_item(MailDecisionRequest(
+        work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, approval_request_id=a.approval.id,
+        decision="approved", reason=a.approval.reason), session, db)
+    assert (await github_dispatch_service.record_ack_received(db, a.item, a.scope)).ok
+    a.base, a.base_approval = await _continue_attempt(db, a)
+    assert a.item.ack_evidence_message_id == a.approval.decision_message_id != a.base_approval.decision_message_id
+    client = await _accepted_client(db, a, monkeypatch)
+    await _end_unacknowledged(db, a, *await _request_another(db, a))
+    await _poll(db, a, client)
+    assert (a.item.dispatch_status, client.merge_head_shas) == ("merged", [a.head]), a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_second_closed_amendment_after_a_restored_one_restores_again(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    acknowledged = a.item.ack_received_at
+    for name in ("second", "third"):
+        await _end_unacknowledged(db, a, *await _request_another(db, a, name))
+        assert a.item.ack_received_at == acknowledged
+    await _poll(db, a, client)
+    assert (a.item.dispatch_status, client.merge_head_shas) == ("merged", [a.head]), a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate,why", [
+    ("head", "is not the settled head"), ("acceptance", "not promoted"), ("draft", "is draft"),
+    ("hold", "held for independent review"), ("checks", "checks are not all green"),
+])
+async def test_a_restored_acknowledgement_skips_no_merge_gate(db, healthy_attempt, monkeypatch, gate, why):
+    from app.models.database import GithubRevisionReview
+
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    revision, request = await _request_another(db, a)
+    if gate == "head":
+        client.pull["head"] = dict(client.pull["head"], sha="f" * 40)
+        client.check_runs = green_runs("f" * 40)
+    elif gate == "acceptance":
+        await db.execute(update(GithubRevisionReview).where(GithubRevisionReview.work_item_id == a.item.id)
+                         .values(status="withdrawn"))
+        await db.commit()
+    elif gate == "draft":
+        client.pull["draft"] = True
+    elif gate == "hold":
+        client.pull["labels"] = [{"name": "review-hold"}]
+    else:
+        client.check_runs = green_runs(a.head, conclusion="failure")
+    await _end_unacknowledged(db, a, revision, request)
+    assert a.item.ack_received_at is not None
+    await _poll(db, a, client)
+    assert a.item.dispatch_status != "merged" and client.merge_calls == 0
+    assert why in a.item.status_note
+
+
+async def _change_binding(db, a, binding):
+    if binding in ("owner", "leader"):
+        slot, _, _ = await new_amendment_owner(db, a)
+        if binding == "owner":
+            a.item.owner_slot_id = slot.id
+        else:
+            a.preset.leader_slot_id = slot.id
+    elif binding == "lease":
+        a.workspace.lease_token = "another-lease"
+    elif binding == "base_superseded":
+        a.base.status = "superseded"
+    elif binding == "base_unacknowledged":
+        a.base.acknowledged_at = None
+    elif binding == "base_approval":
+        a.base_approval.status = "superseded"
+    elif binding == "base_decision_mail":
+        (await db.get(MailMessage, a.base_approval.decision_message_id)).decision = "rejected"
+    elif binding == "evidence":
+        a.item.ack_evidence_message_id = a.approval.request_message_id
+    elif binding == "round":
+        a.item.ack_approval_round = 1
+    elif binding == "epoch":
+        a.item.ack_enforcement_epoch = None
+    await db.commit()
+
+
+BINDINGS = {
+    "owner": "owner", "leader": "Leader", "lease": "lease", "base_superseded": None, "base_unacknowledged": "revision 1",
+    "base_approval": "revision 1", "base_decision_mail": "revision 1", "evidence": "approval", "round": "approval",
+    "epoch": "enforced",
+}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", BINDINGS)
+async def test_a_changed_binding_keeps_the_later_revision_stopped_and_says_why(db, healthy_attempt, monkeypatch, binding):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    revision, request = await _request_another(db, a)
+    await _change_binding(db, a, binding)
+    await _end_unacknowledged(db, a, revision, request, "expired_pending")
+    assert a.item.ack_received_at is None and revision.initial_ack_restored is False
+    await _poll(db, a, client)
+    assert a.item.dispatch_status == "verifying" and client.merge_calls == 0
+    if BINDINGS[binding]:  # a superseded revision keeps its own reason
+        assert "amendment revision 2 was expired. The earlier approval was not restored:" in a.item.status_note
+        assert BINDINGS[binding] in a.item.status_note.partition("not restored:")[2].partition(". ")[0]
+        noted_at = a.item.updated_at
+        await _poll(db, a, client)
+        assert a.item.updated_at == noted_at
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_an_amendment_stored_before_the_upgrade_stays_stopped(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    revision, request = await _request_another(db, a)
+    revision.previous_initial_ack_at = None
+    await db.commit()
+    await _end_unacknowledged(db, a, revision, request)
+    assert a.item.ack_received_at is None
+    receipt, _ = await github_approval_service.ensure_continuation_decision_message(db, a.item, request, revision)
+    assert "A new amendment is necessary." in receipt.body_markdown
+    await _poll(db, a, client)
+    assert "no earlier acknowledgement was saved" in a.item.status_note and client.merge_calls == 0
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", [name for name in BINDINGS if name != "base_superseded"])
+async def test_the_merge_gate_reads_the_proof_of_a_later_revision_again(db, healthy_attempt, monkeypatch, binding):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    await _end_unacknowledged(db, a, *await _request_another(db, a))
+    assert await github_verification_service._approval_gate_reason(db, a.scope, a.item) is None
+    await _change_binding(db, a, binding)
+    assert await github_verification_service._approval_gate_reason(db, a.scope, a.item) is not None
+    await _poll(db, a, client)
+    assert a.item.dispatch_status != "merged" and client.merge_calls == 0
+
+
+async def _accept_head(db, a, reviewed=0, verdict="accepted"):
+    """A recorded verdict on the exact head, from a current verifier."""
+    if not hasattr(a, "reviewer"):
+        await bind_submitted_review(db, a, SimpleNamespace(revision=reviewed))
+        (await db.get(AgentTeamSlot, a.reviewer.team_slot_id)).role = "verifier"
+    review = GithubHeadReview(work_item_id=a.item.id, dispatch_nonce=a.item.dispatch_nonce, pr_number=5,
+        head_sha=a.head, scope_revision=reviewed, reviewer_member_id=a.reviewer.id, verdict=verdict, summary="Read",
+        evidence_url="https://github.com/o/approval/pull/5#pullrequestreview-9")
+    db.add(review)
+    await db.commit()
+    return review
+
+
+LATE_CHANGES = {  # what a second session commits after the last ordinary checks: (row, values)
+    "lease": ("workspace", {"lease_token": "another-lease"}), "policy": ("scope", {"merge_policy": "human"}),
+    "review": ("review", {"status": "withdrawn"}), "reviewer": ("reviewer_slot", {"enabled": False}),
+    "approval": ("proved", {"status": "superseded"}), "approval_link": ("proved", {"request_message_id": None}),
+    "approval_round": ("proved", {"approval_round": 9}), "decision": ("decision", {"decision": "rejected"}),
+    "amendment_round": ("ended", {"approval_round": 9}), "newer_verdict": None, "hold": None,
+}
+SETTLED_CHANGES = {"review_attempt": ("review", {"dispatch_nonce": "other"}), **{f"watch_{name}": ("watch", {name: value}) for
+    name, value in {"dispatch_nonce": "other", "scope_revision": 9, "pr_number": 9, "owner_slot_id": 9, "head_sha": "f"}.items()}}
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db", ["concurrent_wal"], indirect=True)
+@pytest.mark.parametrize("base,change", [*((base, name) for base in ("plan", "completed") for name in LATE_CHANGES),
+                                         *(("completed", name) for name in SETTLED_CHANGES)])
+async def test_the_restored_authority_is_the_last_check_before_the_merge(db, healthy_attempt, monkeypatch, base, change):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.models.database import GithubMergeAttempt, GithubRevisionReview
+    from app.services import github_coordination_service, github_head_acceptance_service
+
+    a, gate_note = healthy_attempt, github_head_acceptance_service.gate_note
+    if base == "plan":
+        client, _ = await initial_path_merge_case(db, a, monkeypatch)
+        monkeypatch.setattr(github_head_acceptance_service, "gate_note", gate_note)
+        a.review, a.proved = await _accept_head(db, a), a.approval
+        revision, a.ended = await _first_plan_amendment(db, a)
+    else:
+        client = await _on_a_later_revision(db, a, monkeypatch)
+        a.review, a.proved = await db.scalar(select(GithubRevisionReview)), a.base_approval
+        revision, a.ended = await _request_another(db, a)
+    await _end_unacknowledged(db, a, revision, a.ended)
+    a.decision = await db.get(MailMessage, a.proved.decision_message_id)
+    a.reviewer_slot = await db.get(AgentTeamSlot, a.reviewer.team_slot_id)
+    last_check = "_initial_merge_paths" if base == "plan" else "_ordinary_final_checks_stop"
+    checks, calls = getattr(github_verification_service, last_check), []
+
+    async def change_after_the_final_checks(*args, **kwargs):
+        calls.append(await checks(*args, **kwargs))
+        if len(calls) == 2 and change == "hold":
+            monkeypatch.setattr(github_coordination_service, "hold_code", lambda: "operator_hold")
+        elif len(calls) == 2:
+            async with AsyncSession(db.bind) as other:
+                if change == "newer_verdict":
+                    await _accept_head(other, a, verdict="changes_required")
+                else:
+                    name, values = {**LATE_CHANGES, **SETTLED_CHANGES}[change]
+                    row = getattr(a, name)
+                    await other.execute(update(type(row)).where(type(row).id == row.id).values(**values))
+                    await other.commit()
+        return calls[-1]
+
+    monkeypatch.setattr(github_verification_service, last_check, change_after_the_final_checks)
+    await _poll(db, a, client)
+    assert len(calls) == 2 and client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
+    attempt = (await db.execute(select(GithubMergeAttempt))).scalar_one()
+    assert (attempt.status, attempt.reason) == ("refused", "hold" if change == "hold" else "authority_changed")
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["verifying", "ready_for_review", "awaiting_human_review"])
+@pytest.mark.parametrize("ended", [False, True])
+async def test_a_stopped_completed_revision_merged_by_hand_is_settled(db, healthy_attempt, monkeypatch, status, ended):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    revision, request = await _request_another(db, a)
+    if ended:
+        revision.previous_initial_ack_at = None  # stopped by an older version
+        await _end_unacknowledged(db, a, revision, request)
+    a.item.dispatch_status = status
+    await db.commit()
+    completed_at = a.base.completed_at
+    client.pull.update(state="closed", merged=True, merged_at="2026-12-31T05:50:00Z")
+    await _poll(db, a, client)
+    await db.refresh(a.base)
+    assert (a.item.dispatch_status, client.merge_calls) == ("merged", 0), a.item.status_note
+    assert (a.base.status, a.base.completed_at) == ("completed", completed_at)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["completed", "active"])
+async def test_a_stopped_revision_merged_by_hand_at_another_head_is_not_recorded(db, healthy_attempt, monkeypatch, state):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch, state=state)
+    await _request_another(db, a)
+    client.pull["head"] = dict(client.pull["head"], sha="f" * 40)
+    client.pull.update(state="closed", merged=True, merged_at="2026-12-31T05:50:00Z")
+    await _poll(db, a, client)
+    assert (a.item.dispatch_status, a.item.escalation_reason) == ("escalated", "continuation_invalid_state")
+    assert "no merge was recorded" in a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_stopped_active_revision_merged_by_hand_at_an_accepted_head_is_settled(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch, state="active")
+    await _request_another(db, a)
+    await _accept_head(db, a, reviewed=1)
+    client.pull.update(state="closed", merged=True, merged_at="2026-12-31T05:50:00Z")
+    await _poll(db, a, client)
+    await db.refresh(a.base)
+    assert (a.item.dispatch_status, a.base.status) == ("merged", "completed"), a.item.status_note
+
+
+async def _on_a_base(db, a, monkeypatch, base):
+    """The item on its first plan ('plan', without a pull request), or on an active or completed revision 1."""
+    if base != "plan":
+        return await _on_a_later_revision(db, a, monkeypatch, state=base), await _request_another(db, a)
+    revision, request = await _first_plan_amendment(db, a)
+    return _HoldClient(pull=a.pull, check_runs=green_runs(a.head)), (revision, request)
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decided", [False, True], ids=["proposed", "approved"])
+@pytest.mark.parametrize("base", ["plan", "active", "completed"])
+async def test_the_poll_ends_an_expired_amendment_of_a_healthy_item(db, healthy_attempt, monkeypatch, base, decided):
+    a = healthy_attempt
+    client, (revision, request) = await _on_a_base(db, a, monkeypatch, base)
+    if decided:
+        await github_approval_service.decide_continuation(db, a.item, authenticated_leader_member_id=a.leader.id,
+            decision="approved", reason="Not acknowledged in time", request_id=request.id)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert revision.status == ("approved" if decided else "proposed") and a.item.ack_received_at is None
+    revision.expires_at = datetime.utcnow() - timedelta(minutes=5)
+    await db.commit()
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert (revision.status, revision.initial_ack_restored) == ("expired", True)
+    assert a.item.ack_received_at == revision.previous_initial_ack_at
+    assert a.item.dispatch_status == ("merged" if base == "completed" else "dispatched"), a.item.status_note
+    if base != "completed":  # the owner has a way on: a new request is not refused
+        again, _request, created = await github_approval_service.create_scope_amendment_request(
+            db, a.item, a.scope, **amendment(a, [*revision.allowed_paths, "src/later.py"]))
+        assert created and again.status == "proposed"
+
+
+async def _temporary_stop(db, a, monkeypatch, stop):
+    """Start one temporary stop and return the step that lifts it."""
+    from app.models.database import GithubOwnerObservationPause
+    from app.services import github_coordination_service
+
+    if stop == "HOLD":
+        held = ["operator_hold"]
+        monkeypatch.setattr(github_coordination_service, "hold_code", lambda: held[0])
+        return lambda: held.__setitem__(0, None)
+    if stop == "paused":
+        row = GithubOwnerObservationPause(work_item_id=a.item.id, wait_key="wait", authority_sha256="0" * 64,
+                                          status="paused", deadline=datetime.utcnow() + timedelta(hours=1))
+        db.add(row)
+        lift = lambda: setattr(row, "status", "resumed")  # noqa: E731
+    elif stop == "switched off":
+        a.preset.autonomy_enabled = False
+        lift = lambda: setattr(a.preset, "autonomy_enabled", True)  # noqa: E731
+    else:
+        a.item.handoff_state = "pending"
+        lift = lambda: setattr(a.item, "handoff_state", None)  # noqa: E731
+    await db.commit()
+    return lift
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["HOLD", "paused", "switched off", "handoff"])
+@pytest.mark.parametrize("base", ["plan", "completed"])
+@pytest.mark.parametrize("ending", ["withdrawn", "expired_pending"])
+async def test_an_amendment_that_ends_during_a_temporary_stop_is_restored_later(
+    db, healthy_attempt, monkeypatch, base, stop, ending,
+):
+    a = healthy_attempt
+    client, (revision, request) = await _on_a_base(db, a, monkeypatch, base)
+    lift = await _temporary_stop(db, a, monkeypatch, stop)
+    await _end_unacknowledged(db, a, revision, request, ending)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert a.item.ack_received_at is None and not revision.initial_ack_restored and client.merge_calls == 0
+    if base == "completed":
+        assert stop in a.item.status_note and "checked again at each poll" in a.item.status_note
+    lift()
+    await db.commit()
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert revision.initial_ack_restored is True and a.item.ack_received_at == revision.previous_initial_ack_at
+    assert a.item.dispatch_status == ("merged" if base == "completed" else "dispatched"), a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db", ["concurrent"], indirect=True)
+async def test_an_acknowledgement_that_wins_the_race_is_not_expired(db, healthy_attempt, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from app.models.database import GithubAttemptScopeRevision
+
+    a = healthy_attempt
+    client, (revision, _request) = await _on_a_base(db, a, monkeypatch, "active")
+    revision.status, revision.expires_at = "approved", datetime.utcnow() - timedelta(seconds=1)
+    await db.commit()
+    settle, calls = github_approval_service._settle_ended_amendment, []
+
+    async def acknowledged_first(session, scope, item_id, revision_id, request_id):
+        async with AsyncSession(db.bind) as other:
+            await other.execute(update(GithubAttemptScopeRevision).where(GithubAttemptScopeRevision.id == revision_id)
+                                .values(status="active", acknowledged_at=datetime.utcnow()))
+            await other.commit()
+        calls.append(revision_id)
+        await settle(session, scope, item_id, revision_id, request_id)
+
+    monkeypatch.setattr(github_approval_service, "_settle_ended_amendment", acknowledged_first)
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert calls == [revision.id] and revision.status == "active" and revision.initial_ack_restored is None
+    assert a.item.ack_received_at is None
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_failure_with_one_ended_amendment_does_not_stop_the_poll(db, healthy_attempt, monkeypatch, caplog):
+    a = healthy_attempt
+    client, (revision, _request) = await _on_a_base(db, a, monkeypatch, "completed")
+    revision.expires_at = datetime.utcnow() - timedelta(minutes=5)
+    await db.commit()
+    working = github_approval_service._restore_earlier_ack
+    monkeypatch.setattr(github_approval_service, "_restore_earlier_ack", AsyncMock(side_effect=RuntimeError("broken")))
+    await _poll(db, a, client)
+    await db.refresh(revision)
+    assert revision.status == "proposed" and client.merge_calls == 0
+    assert "Ending an amendment failed" in caplog.text
+    monkeypatch.setattr(github_approval_service, "_restore_earlier_ack", working)
+    await _poll(db, a, client)
+    assert a.item.dispatch_status == "merged", a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,code", [
+    ("max_scope_amendments", "amendment_count_limit"), ("max_scope_amendment_requests", "amendment_request_limit"),
+    ("max_amendment_added_paths", "amendment_added_path_limit"),
+    ("max_continuation_revisions", "continuation_budget_exhausted"),
+])
+async def test_a_request_refused_at_once_keeps_the_acknowledgement(db, healthy_attempt, monkeypatch, limit, code):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    setattr(a.scope, limit, 1)
+    await db.commit()
+    before = (a.item.ack_received_at, a.item.approval_round_count)
+    with pytest.raises(GithubApprovalError, match=code):
+        await github_approval_service.create_scope_amendment_request(
+            db, a.item, a.scope, **amendment(a, [*a.base.allowed_paths, "src/one-more.py"]))
+    await db.commit()  # the worst case: a caller that keeps what the refused request had written
+    await db.refresh(a.item)
+    assert before[0] is not None and (a.item.ack_received_at, a.item.approval_round_count) == before
+    await _poll(db, a, client)
+    assert a.item.dispatch_status == "merged", a.item.status_note
 
 
 @pytest.mark.invariant

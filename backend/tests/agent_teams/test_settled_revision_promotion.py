@@ -376,6 +376,24 @@ async def test_a_failed_github_read_changes_nothing_and_logs_nothing(db, caplog)
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+async def test_a_failed_read_replaces_only_the_draft_text_once_and_the_next_read_restores_it(db):
+    """#3649: the status text does not say "is draft" for a PR that could not be read."""
+    case = await settled_case(db, draft=True)
+    await case.tick()
+    assert case.item.status_note == "PR #5 is draft. The owner must mark it ready."
+    read, case.client.get_pull = case.client.get_pull, AsyncMock(side_effect=httpx.ConnectError("down"))
+    await case.tick()
+    assert "draft" not in case.item.status_note and "a GitHub read failed" in case.item.status_note
+    noted_at = case.item.updated_at
+    await case.tick()
+    assert case.item.updated_at == noted_at and case.item.dispatch_status == "verifying"
+    case.client.get_pull = read
+    await case.tick()
+    assert case.item.status_note == "PR #5 is draft. The owner must mark it ready."
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_the_merged_and_closed_outcomes_are_unchanged(db):
     merged = await settled_case(db)
     merged.client.pull.update(state="closed", merged=True, merged_at="2026-11-16T00:30:00Z")

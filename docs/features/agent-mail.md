@@ -193,6 +193,10 @@ stricter configured limits remain in force. A rejected amendment does not count 
 approved ones, but it still counts toward the eight requests and its added paths keep their cost.
 Removed paths retain their history and budget cost.
 
+A rejected, withdrawn or expired amendment gives back the earlier approval of the first plan or of
+the active or completed later revision, if the owner, Leader, lease and approval still fit.
+Otherwise the item stays stopped and its status text says why.
+
 When independent review requires changes to a submitted implementation revision, the assigned
 reviewer records a structured negative disposition for the exact head, then the current Leader
 ends that revision. The owner remains on the same issue, branch and lease, with source work
