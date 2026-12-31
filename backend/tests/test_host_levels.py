@@ -501,8 +501,7 @@ async def test_a_stop_that_cannot_write_is_short_and_counts_the_lost_rounds(
     engine, threads = session.kw["bind"], set()  # the worker threads of the connections that this case uses
 
     def used(connection, *_):
-        driver = connection.driver_connection
-        threads.add(getattr(driver, "_thread", driver))  # before aiosqlite 0.22 the connection is the thread
+        threads.add(connection.driver_connection._thread)
 
     event.listen(engine.sync_engine, "checkout", used)
     other = sqlite3.connect(path)
