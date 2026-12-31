@@ -42,18 +42,25 @@ const binned = (minutes: number, latestMinutes: number, values: typeof memory.va
 const withMemory = (point: unknown, extra: Record<string, unknown> = {}) =>
   report([root], { step_seconds: 1800, readings: [stored(root, 0), point], ...extra })
 
+/** How far the browser clock is from the server clock, and the Date of an answer: the server's, none, or a text. */
+let skew = 0, dated: boolean | string = true
 const serve = (body: () => unknown) => fixtureFetch(path => {
   if (path === 'health/host/settings') return jsonResponse(limits)
   expect(path).toBe('health/host')
   const value = body()
-  return value instanceof Response ? value : jsonResponse(value)
+  if (value instanceof Response) return value
+  const headers: Record<string, string> = dated === false ? {} : { Date: dated === true ? new Date(Date.now() - skew).toUTCString() : dated }
+  return new Response(JSON.stringify(value), { headers })
 })
 const open = () => renderRoute(<HostPage />, '/host', '/host')
 const band = () => screen.getByTestId('host-state')
 const disk = (name: string) => screen.getByRole('group', { name })
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
 
-beforeEach(() => { auth.role = 'admin'; auth.rolePending = false; vi.useFakeTimers({ now: NOW }) })
+beforeEach(() => {
+  auth.role = 'admin'; auth.rolePending = false; skew = 0; dated = true
+  vi.useFakeTimers({ now: NOW, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
+})
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('Host page', () => {
@@ -87,6 +94,18 @@ describe('Host page', () => {
     ['a hold while a disk is left out', report([full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
       current_levels: [level(full, 'free_space', 'critical')], left_out: { current_readings: 1 } }),
       ['New work is on hold', 'left some disks, folders or levels out'], {}],
+    ['a slow browser clock: old memory', report([root], { readings: [stored(root, 7 / 60), { ...memory, observed_at: ago(7 / 60) }] }),
+      ['The memory cannot be read'], {}, { skew: -420_000 }],
+    ['a slow browser clock: current data', report([root], { readings: [stored(root, 0), memory] }),
+      ['The host is healthy'], { 'Main disk': 'OK' }, { skew: -3600_000 }],
+    ['a fast browser clock: current data', report([root], { readings: [stored(root, 0), memory] }),
+      ['The host is healthy'], { 'Main disk': 'OK' }, { skew: 3600_000 }],
+    ['an answer without a server time', report([root], { readings: [stored(root, 0), memory] }),
+      ['The state of the host is not known', 'The age of the report cannot be checked.'], {}, { dated: false }],
+    ['an answer with a server time that is no time', report([root], { readings: [stored(root, 0), memory] }),
+      ['The age of the report cannot be checked.'], {}, { dated: 'soon' }],
+    ['an answer without a server time, with a hold', report([full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
+      current_levels: [level(full, 'free_space', 'critical')] }), ['New work is on hold'], {}, { dated: false }],
     ['one hold', report([root, full], { current_holds: { restoring: false, held: [['8:2', 'free_space']] },
       current_levels: [level(full, 'free_space', 'critical')] }),
     ['New work is on hold: the disk for temporary files is almost full', '0.9 GiB free of 39 GiB', '/var/tmp',
@@ -117,7 +136,9 @@ describe('Host page', () => {
       ['The factory has not read the host yet'], {}],
     ['a report that left disks out', report([root], { left_out: { readings: 40, series: 2 } }),
       ['The page does not show the whole host'], { 'Main disk': 'OK' }],
-  ] as [string, unknown, string[], Record<string, string>][])('states %s', async (_, body, texts, chips) => {
+  ] as [string, unknown, string[], Record<string, string>, { skew?: number; dated?: boolean | string }?][])('states %s', async (_, body, texts, chips, clock) => {
+    skew = clock?.skew ?? 0; dated = clock?.dated ?? true
+    vi.setSystemTime(NOW + skew)
     serve(() => body)
     open()
     await pass(0)
@@ -171,6 +192,14 @@ describe('Host page', () => {
     await pass(170_000)
     expect(reads()).toBe(1)  // the report without bounds is large: only the Reload button reads it again
     expect(band()).toHaveTextContent('This page is out of date')
+    // A browser clock that is set back after the read does not make the values young again.
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await pass(0)
+    expect(band()).toHaveTextContent('The disks are healthy')
+    vi.setSystemTime(Date.now() - 3600_000)
+    skew -= 3600_000
+    await pass(170_000)
+    expect(band()).toHaveTextContent('This page is out of date')
     view.unmount()
 
     body = report([root], { step_seconds: 1800 })
@@ -178,7 +207,7 @@ describe('Host page', () => {
     await pass(0)
     expect(band()).toHaveTextContent('The disks are healthy')
     await pass(61_000)
-    expect(reads()).toBe(3)
+    expect(reads()).toBe(4)
     body = jsonResponse({ detail: 'database is not available' }, 503)
     await pass(60_000)
     expect(band()).toHaveTextContent('The host report could not be read')

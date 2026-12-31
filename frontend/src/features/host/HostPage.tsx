@@ -32,25 +32,27 @@ function limitsOf(settings: HostSettings | null, disk: Disk): Limits {
 }
 
 function HostReportView() {
-  const [read, setRead] = useState<{ report: HostReport | null; at: number; failed: boolean }>({ report: null, at: 0, failed: false })
+  const [read, setRead] = useState<{ report: HostReport | null; serverAt: number | null; readAt: number; mono: number; failed: boolean }>(
+    { report: null, serverAt: null, readAt: 0, mono: 0, failed: false })
   const [settings, setSettings] = useState<HostSettings | null>(null)
   const [request, setRequest] = useState(0)
-  const [now, setNow] = useState(() => Date.now())
+  const [clock, setClock] = useState(() => ({ wall: Date.now(), mono: performance.now() }))
   const [open, setOpen] = useState<string | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
-    void readHostReport(controller.signal).then(report => {
+    void readHostReport(controller.signal).then(({ report, serverAt }) => {
       if (controller.signal.aborted) return
-      setNow(Date.now())
-      setRead({ report, at: Date.now(), failed: false })
+      const arrived = { wall: Date.now(), mono: performance.now() }
+      setClock(arrived)
+      setRead({ report, serverAt, readAt: arrived.wall, mono: arrived.mono, failed: false })
     }).catch(() => { if (!controller.signal.aborted) setRead(value => ({ ...value, failed: true })) })
     // The limit lines are extra: without the settings the page draws none.
     void readHostSettings(controller.signal).then(value => { if (!controller.signal.aborted) setSettings(value) }).catch(() => {})
     return () => controller.abort()
   }, [request])
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 10_000)
+    const timer = window.setInterval(() => setClock({ wall: Date.now(), mono: performance.now() }), 10_000)
     return () => window.clearInterval(timer)
   }, [])
   // Only a bounded report is read again by itself: an unbounded one is large enough to stall the controller.
@@ -62,9 +64,12 @@ function HostReportView() {
   }, [bounded])
 
   const reload = () => setRequest(value => value + 1)
-  const view = read.report && hostView(read.report, now, read.at, read.failed)
+  // The monotonic clock holds when the browser clock is set back; the browser clock counts a sleep of the computer.
+  const elapsed = Math.max(0, clock.mono - read.mono, clock.wall - read.readAt)
+  const view = read.report && hostView(read.report, { serverAt: read.serverAt, readAt: read.readAt, elapsed, failed: read.failed })
+  const now = read.serverAt === null ? clock.wall : read.serverAt + elapsed
   const step = (read.report?.step_seconds ?? 60) * 1000
-  const seconds = Math.max(0, Math.round((now - read.at) / 1000))
+  const seconds = Math.round(elapsed / 1000)
   return <div className="max-w-6xl space-y-5">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div><h1 className="text-2xl font-semibold">Host</h1>

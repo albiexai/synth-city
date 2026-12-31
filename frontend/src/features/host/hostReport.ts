@@ -1,4 +1,4 @@
-import { apiClient } from '@/lib/api'
+import { apiFetch } from '@/lib/api'
 import { parseServerTime } from '@/lib/serverTime'
 
 type Space = { free_bytes: number; total_bytes: number; free_files: number | null; total_files: number | null; read_only: boolean }
@@ -40,8 +40,13 @@ const folderText = ([role, path]: Folder) => path ?? role.replace(/_/g, ' ')
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 const when = (value: string) => parseServerTime(value).getTime()
 
-export function readHostReport(signal: AbortSignal) {
-  return apiClient<HostReport>('health/host', { signal, cache: 'no-store' })
+/** `serverAt`: when the server sent the answer, by its own clock; null when the answer does not say. */
+export async function readHostReport(signal: AbortSignal) {
+  const response = await apiFetch('health/host', { signal, cache: 'no-store' })
+  if (!response.ok) throw new Error(`The host report answered ${response.status}.`)
+  // Ages are judged by the clock of the server: a browser clock can be wrong by any amount.
+  const sent = Date.parse(response.headers.get('date') ?? '')
+  return { report: await response.json() as HostReport, serverAt: Number.isNaN(sent) ? null : sent }
 }
 
 /** The newest sample of one series, oldest first: the latest one of a bounded report, else the last point. */
@@ -162,7 +167,7 @@ const leftOut = (report: HostReport) => ['series', 'current_readings', 'current_
   .some(name => (report.left_out?.[name] ?? 0) > 0)
 
 /** The first lines of the page. Only a complete, current report without a level says "healthy". */
-function hostState(report: HostReport, disks: Disk[], now: number): HostState {
+function hostState(report: HostReport, disks: Disk[], now: number | null): HostState {
   const { restoring, held } = report.current_holds
   const times = report.readings.filter(reading => reading.kind === 'disk').map(reading => when((reading.latest ?? reading).observed_at))
   const newest = times.length ? Math.max(...times) : null
@@ -181,7 +186,7 @@ function hostState(report: HostReport, disks: Disk[], now: number): HostState {
   if (!report.current_readings) {
     if (newest === null) return { tone: 'unknown', title: 'The factory has not read the host yet', lines: ['Unknown never counts as healthy.'] }
     return { tone: 'unknown', title: 'The state of the host is not known',
-      lines: [`The last reading is ${age(now - newest)} old.`, 'Unknown never counts as healthy. It starts no hold and ends none.'] }
+      lines: [now === null ? 'The last reading is old.' : `The last reading is ${age(now - newest)} old.`, 'Unknown never counts as healthy. It starts no hold and ends none.'] }
   }
   const worst = report.current_levels.find(level => level.level === 'critical') ?? null
   if (worst) {
@@ -201,25 +206,31 @@ function hostState(report: HostReport, disks: Disk[], now: number): HostState {
   const memory = latestOf(report.readings.filter(reading => reading.kind === 'memory')
     .sort((a, b) => when(a.observed_at) - when(b.observed_at)))
   if (!memory) return { tone: 'ok', title: 'The disks are healthy', lines: ['No disk holds new work. The report has no memory reading.'] }
-  // Against the clock too: two old times can agree with each other.
-  if (!memory.values || Math.max(now, newest ?? 0) - when(memory.observed_at) >= STALE_MS) {
+  // Against the server clock: two old times can agree with each other.
+  if (!memory.values || (now !== null && now - when(memory.observed_at) >= STALE_MS)) {
     return { tone: 'unknown', title: 'The memory cannot be read', lines: ['Unknown never counts as healthy.'] }
   }
   return { tone: 'ok', title: 'The host is healthy', lines: ['Nothing holds new work.'] }
 }
 
-/** `failed`: the newest read gave no report, so this one is old. */
-export function hostView(report: HostReport, now: number, readAt: number, failed: boolean): { state: HostState; disks: Disk[] } {
-  const aged = now - readAt > STALE_MS
+/** What is known of the read behind a view. `elapsed`: the time since it arrived. */
+export type Read = { serverAt: number | null; readAt: number; elapsed: number; failed: boolean }
+
+export function hostView(report: HostReport, { serverAt, readAt, elapsed, failed }: Read): { state: HostState; disks: Disk[] } {
+  const aged = elapsed > STALE_MS
   const disks = diskViews(report, failed || aged || !report.current_readings)
   if (!failed && !aged) {
-    const state = hostState(report, disks, now)
+    let state = hostState(report, disks, serverAt === null ? null : serverAt + elapsed)
+    // Without the server's time, the age of a value is not known: that is not healthy.
+    if (serverAt === null && state.tone === 'ok') {
+      state = { tone: 'unknown', title: 'The state of the host is not known', lines: ['The age of the report cannot be checked.'] }
+    }
     // A hold or a level does not take away that a part of the host is not shown.
     if (leftOut(report) && !state.lines.includes(LEFT_OUT)) state.lines.push(LEFT_OUT)
     return { state, disks }
   }
   const lines = [failed ? 'The host report could not be read.' : 'Select Reload to read the host again.',
-    `The values below are from ${clockTime(readAt)}.`]
+    `The values below are from ${clockTime(serverAt ?? readAt)}.`]
   if (report.current_holds.held.length) lines.push('At that time, new work was on hold.')
   if (leftOut(report)) lines.push(LEFT_OUT)
   return { disks, state: { tone: 'unknown', title: failed ? 'The state of the host is not known' : 'This page is out of date', lines } }

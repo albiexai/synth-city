@@ -9,7 +9,7 @@ test('the Host page shows a hold and opens a disk with the keyboard on a phone @
   const at = (hours: number) => new Date(Date.now() - hours * 3600_000).toISOString().slice(0, -1)
   const folders = [['system', folder]]
   const values = (free: number) => ({ free_bytes: free * GIB, total_bytes: 39 * GIB, free_files: 5_000_000, total_files: 6_000_000, read_only: false })
-  await page.route('**/api/v1/health/host', route => route.fulfill({ json: {
+  await page.route('**/api/v1/health/host', route => route.fulfill({ headers: { date: new Date().toUTCString() }, json: {
     readings: [48, 24, 1, 0].map(hours => ({ source_key: '8:2', kind: 'disk', observed_at: at(hours), values: { ...values(hours ? 31 : 0.9), main: false, folders } })),
     current_readings: [{ source_key: '8:2', main: false, folders, values: values(0.9) }],
     current_levels: [{ source_key: '8:2', reason: 'free_space', level: 'critical', started_at: at(0.5) }],
