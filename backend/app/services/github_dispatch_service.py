@@ -98,6 +98,7 @@ def release_reminder_delay(grace: int, count: int) -> int:
 
 # The release of an unstarted reservation failed (DP-D7c). Such an item is released before anything may send it.
 WORKSPACE_NOT_RELEASED = "workspace_not_released"
+RESTORING_HOST_HOLDS_NOTE = "Restoring host holds"
 _DATETIME_TYPE = datetime
 
 _BUSY_STATUSES = ("dispatched", "verifying")
@@ -1591,7 +1592,7 @@ class GithubDispatchService:
         if reason == "queued_low_disk":
             await release_unstarted(db, scope, reservation, then=dict(
                 dispatch_status="pending", pending_reason="queued_low_disk",
-                status_note="Restoring host holds" if host_levels.holds().restoring else None))
+                status_note=RESTORING_HOST_HOLDS_NOTE if host_levels.holds().restoring else None))
         elif reason == "queued_low_memory":
             await release_unstarted(db, scope, reservation, then=dict(
                 dispatch_status="pending", pending_reason="queued_low_memory", status_note=None))
@@ -1861,6 +1862,9 @@ class GithubDispatchService:
                     await self._store_refusal(db, waiting, self._refuse_host_start(
                         db, scope, item, replace(waiting.reservation, identity=pending_identity), host_reason))
                 continue
+            if item.status_note == RESTORING_HOST_HOLDS_NOTE:
+                await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
+                await db.commit()
             try:
                 state = attempt_state(item)
             except PartiallyPreparedAttempt as exc:

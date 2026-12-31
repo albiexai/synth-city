@@ -363,7 +363,18 @@ async def test_host_restore_waits(team, start, host_watch):
     assert (await start()).briefs == [1]
 
 
-@pytest.mark.parametrize("signal", ["disk", "memory"])
+async def test_host_restore_note_clears_on_other_wait(team, start, host_watch, monkeypatch):
+    team.github.listed = {1: []}
+    host_watch._restoring = True
+    row = (await start()).rows[1]
+    assert row.pending_reason == "queued_low_disk" and row.status_note == "Restoring host holds"
+    host_watch._end_restoring()
+    monkeypatch.setattr(github_dispatch_service, "scope_active_count", AsyncMock(return_value=100))
+    row = (await start()).rows[1]
+    assert (row.pending_reason, row.status_note) == ("queued_repo_cap", None)
+
+
+@pytest.mark.parametrize("signal", ["disk", "memory", "restoring"])
 @pytest.mark.parametrize("phase", ["github", "workspace", "brief", "staged-mail"])
 async def test_host_hold_during_first_start(team, start, host_watch, monkeypatch, signal, phase):
     team.github.listed = {1: []}
@@ -379,6 +390,8 @@ async def test_host_hold_during_first_start(team, start, host_watch, monkeypatch
             fired = True
             if signal == "disk":
                 host_watch.read(disk(**CRITICAL))
+            elif signal == "restoring":
+                host_watch._restoring = True
             else:
                 memory = 1
 
@@ -407,11 +420,15 @@ async def test_host_hold_during_first_start(team, start, host_watch, monkeypatch
     row = found.rows[1]
     assert fired
     assert (row.dispatch_status, row.pending_reason, row.first_brief_at, row.brief_message_id) == (
-        "pending", f"queued_low_{signal}", None, None)
+        "pending", "queued_low_memory" if signal == "memory" else "queued_low_disk", None, None)
+    if signal == "restoring":
+        assert row.status_note == "Restoring host holds" and not host_watch.holds().held
     assert (row.owner_slot_id, row.dispatch_nonce, await lease(team)) == (None, None, (None, None))
     assert (found.briefs, found.launches) == ([], 0)
     assert not any("Autonomous dispatch: issue #1" in call.kwargs.get("nudge_prompt", "") for call in wakes.call_args_list)
     memory = 999_999
+    if signal == "restoring":
+        host_watch._end_restoring()
     for _ in range(6):
         host_watch.read(disk())
     found = await start()
