@@ -1,5 +1,6 @@
 """Factory-local host configuration. Published in memory only after a committed change."""
 import asyncio
+import logging
 import sys
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -12,6 +13,8 @@ from app.services import factory_audit_service as audit
 from app.services.instance_identity import read_factory_instance_id
 
 _overrides: dict = {}
+_stored_policy_in_use = True
+logger = logging.getLogger(__name__)
 _lock = asyncio.Lock()
 _probe: asyncio.subprocess.Process | None = None
 
@@ -28,12 +31,32 @@ def current(config: Settings | None = None) -> HostPolicy:
     return policy
 
 
+def describe() -> dict:
+    return current().model_dump() | {
+        "stored_policy_in_use": _stored_policy_in_use,
+        "repair_guidance": None if _stored_policy_in_use else
+        "Stored host settings are invalid. Save a valid nonempty change to replace them.",
+    }
+
+
+def _valid_overrides(values: object) -> dict | None:
+    if not isinstance(values, dict):
+        return None
+    try:
+        HostPolicy.model_validate(settings.host_monitoring.model_dump() | values)
+    except ValueError:
+        return None
+    return values.copy()
+
+
 async def load(db: AsyncSession) -> None:
-    global _overrides
+    global _overrides, _stored_policy_in_use
     row = await db.get(HostPolicyOverride, await read_factory_instance_id(db))
-    values = row.values if row else {}
-    HostPolicy.model_validate(settings.host_monitoring.model_dump() | values)
-    _overrides = values.copy()
+    values = _valid_overrides(row.values if row else {})
+    _stored_policy_in_use = values is not None
+    _overrides = values or {}
+    if not _stored_policy_in_use:
+        logger.warning("Stored host settings are invalid; using configured defaults until repaired")
 
 
 async def _check_folders(paths: list[str]) -> None:
@@ -62,11 +85,17 @@ async def _check_folders(paths: list[str]) -> None:
 
 
 async def change(db: AsyncSession, patch: dict) -> HostPolicy:
-    global _overrides
+    global _overrides, _stored_policy_in_use
     async with _lock:
         factory_id = await read_factory_instance_id(db)
         row = await db.get(HostPolicyOverride, factory_id)
-        before = row.values.copy() if row else {}
+        before = _valid_overrides(row.values if row else {})
+        repairing = before is None
+        if not patch:
+            if repairing:
+                raise InvalidPolicy("a valid nonempty change is required to repair stored host settings")
+            return current()
+        before = before or {}
         values = before | patch
         try:
             policy = HostPolicy.model_validate(settings.host_monitoring.model_dump() | values)
@@ -78,6 +107,7 @@ async def change(db: AsyncSession, patch: dict) -> HostPolicy:
         if "added_folders" in patch:
             await _check_folders(policy.added_folders)
         old = settings.host_monitoring.model_copy(update=before)
+        changes = [("stored_policy_in_use", False, True)] if repairing else []
         for name in patch:
             if name in before and before[name] == values[name]:
                 continue
@@ -86,17 +116,18 @@ async def change(db: AsyncSession, patch: dict) -> HostPolicy:
                 previous = settings.github_min_available_memory_mb
             if name == "added_folders":  # folder names belong only on the admin endpoint
                 previous, updated = len(previous), len(updated)
+            changes.append((name, previous, updated))
+        for name, previous, updated in changes:
             await audit.record_event(db, event_kind="host_setting_changed", source=__name__,
                                      occurred_at=datetime.now(timezone.utc), actor=audit.derive_actor(actor_kind="operator"),
                                      action_outcome="accepted",
                                      before_values={"host_setting": name, "host_setting_value": previous},
                                      after_values={"host_setting": name, "host_setting_value": updated})
-        if not patch:
-            return current()
         if row is None:
             db.add(HostPolicyOverride(factory_id=factory_id, values=values))
         else:
             row.values = values
         await db.commit()
         _overrides = values.copy()
+        _stored_policy_in_use = True
         return current()

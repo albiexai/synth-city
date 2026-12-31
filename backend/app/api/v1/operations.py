@@ -74,14 +74,15 @@ async def get_host_settings(response: Response, db: AsyncSession = Depends(get_d
     response.headers["Cache-Control"] = "no-store"
     # The protected read also checks that the database is available.
     await read_factory_instance_id(db)
-    return host_settings.current()
+    return host_settings.describe()
 
 
 @router.patch("/host/settings", dependencies=[Depends(require_route_authority)])
 async def update_host_settings(patch: dict, response: Response, db: AsyncSession = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     try:
-        return await host_settings.change(db, patch)
+        await host_settings.change(db, patch)
+        return host_settings.describe()
     except host_settings.InvalidPolicy as error:
         raise HTTPException(422, detail=str(error)) from error
 

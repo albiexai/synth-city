@@ -231,3 +231,81 @@ async def test_initialize_restores_committed_host_policy(legacy_db, monkeypatch)
         db.add(HostPolicyOverride(factory_id=factory_id, values={"memory_min_mb": 4321}))
     await database.init_db()
     assert host_settings.current().memory_min_mb == 4321
+
+
+@pytest.mark.parametrize("legacy_db", ["sqlite", "postgresql"], indirect=True)
+@pytest.mark.parametrize("stored", [{"free_critical_gib": 15}, {"unknown_policy_marker": 1}, ["damaged_policy_marker"]])
+async def test_initialize_recovers_invalid_stored_policy(legacy_db, monkeypatch, caplog, stored):
+    from app.config import HostPolicy
+    from app.services import host_settings
+    from tests.auth_clients import admin, gated_app
+
+    _, session, factory_id = legacy_db
+    monkeypatch.setattr(host_settings, "_overrides", {})
+    monkeypatch.setattr(host_settings, "_stored_policy_in_use", True, raising=False)
+    monkeypatch.setattr(settings, "github_min_available_memory_mb", 3456)
+    monkeypatch.setattr(settings, "host_monitoring", HostPolicy())
+    await database.init_db()
+    async with session.begin() as db:
+        db.add(HostPolicyOverride(factory_id=factory_id, values=stored))
+    monkeypatch.setattr(settings, "host_monitoring", HostPolicy(free_warning_gib=12))
+    await database.init_db()
+    assert host_settings.current().memory_min_mb == 3456
+    assert host_settings.current().free_warning_gib == 12
+    assert host_settings.current().free_critical_gib == 5
+    warnings = [record.getMessage() for record in caplog.records if record.name == host_settings.__name__]
+    assert warnings == ["Stored host settings are invalid; using configured defaults until repaired"]
+    original = host_settings.audit.record_event
+
+    async def fail_after_repair(*args, **kwargs):
+        if kwargs["after_values"]["host_setting"] == "memory_min_mb":
+            raise RuntimeError("synthetic audit failure")
+        return await original(*args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(host_settings.audit, "record_event", fail_after_repair)
+        async with session() as db:
+            with pytest.raises(RuntimeError, match="synthetic audit failure"):
+                await host_settings.change(db, {"memory_min_mb": 4321})
+            await db.rollback()
+    url = "/api/v1/health/host/settings"
+    with gated_app(session) as app:
+        async with session() as db, admin(app, db) as caller:
+            fallback = (await caller.get(url)).json()
+            assert fallback["stored_policy_in_use"] is False and fallback["repair_guidance"]
+            for patch in ({}, {"memory_min_mb": -1}):
+                assert (await caller.patch(url, json=patch)).status_code == 422
+            async with session() as check:
+                assert (await check.get(HostPolicyOverride, factory_id)).values == stored
+                assert not list(await check.scalars(select(FactoryAuditEvent).where(
+                    FactoryAuditEvent.event_kind == "host_setting_changed")))
+            repaired = await caller.patch(url, json={"memory_min_mb": 4321})
+            assert repaired.status_code == 200
+            assert repaired.json()["stored_policy_in_use"] is True
+            assert repaired.json()["repair_guidance"] is None
+            assert repaired.json()["memory_min_mb"] == 4321
+    async with session() as db:
+        assert (await db.get(HostPolicyOverride, factory_id)).values == {"memory_min_mb": 4321}
+        facts = list(await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "host_setting_changed")))
+    assert {fact.after_values["host_setting"] for fact in facts} == {"stored_policy_in_use", "memory_min_mb"}
+    assert "policy_marker" not in str([fact.after_values for fact in facts])
+    await database.init_db()
+    assert host_settings.current().memory_min_mb == 4321
+
+
+@pytest.mark.parametrize("legacy_db", ["sqlite"], indirect=True)
+async def test_initialize_propagates_policy_database_failure(legacy_db, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    await database.init_db()
+    original = AsyncSession.get
+
+    async def unavailable(db, entity, *args, **kwargs):
+        if entity is HostPolicyOverride:
+            raise OSError("synthetic database read failure")
+        return await original(db, entity, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "get", unavailable)
+    with pytest.raises(OSError, match="synthetic database read failure"):
+        await database.init_db()
