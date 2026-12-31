@@ -217,7 +217,7 @@ async def record_review(db, item, scope, fact, pull, *, source):
         "dispatch_status", "escalation_reason", "review_round_state", "recovery_escalated_at",
     ))
     stopped = item.escalation_reason == REVIEW_LIMIT
-    state = _state(item)
+    state = dict(_state(item))  # a copy: a change in place would not be saved
     limit = state.get("extended_limit", limit)
     if item.dispatch_status not in _REVIEW_STATES or (limit is None and not stopped):
         return []
@@ -236,6 +236,12 @@ async def record_review(db, item, scope, fact, pull, *, source):
             "first_size": (_changed_lines(pull)
                            if (reviews[0]["source"], reviews[0]["id"]) == (source, fact.id) else None),
         }
+    # Which verdict is newer is the order of recording under the item's lock, not the clock of the computer.
+    # Each finding, of a head or a revision review, ends the stored security acceptance.
+    if fact.verdict == "changes_required":
+        state.pop("security_acceptance", None)
+    elif stopped and source == "head" and fact.verdict == "accepted" and fact.review_kind == "security":
+        state["security_acceptance"] = fact.id
     if fact.verdict != "changes_required":
         if stopped:
             state = {**state, "evidence": {**state["evidence"], "security_acceptances": _acceptance_evidence(reviews)}}
@@ -338,16 +344,17 @@ async def _require_open_issues(scope, item, numbers, token):
 async def _security_acceptance(db, scope, item, reviews, head):
     """The acceptance that answers the security and unknown findings, or None when there is no such finding.
 
-    It is for the whole of ``head``, newer than each blocking finding, and from a current independent reviewer.
+    It is for the whole of ``head`` and from a current independent reviewer. It is the one that ``record_review``
+    stored: recorded during this stop, after each finding. Without a stored one the order is not clear: refuse.
     """
     from app.services.github_head_acceptance_service import current_reviewer
 
     blocking = [row for row in reviews if row["verdict"] == "changes_required" and row["status"] != "withdrawn"]
     if all(_finding_security(row) == "not_security" for row in blocking):
         return None
-    newest = max(row["created_at"] for row in blocking)
-    for row in _security_acceptances(reviews):
-        if (row["head_sha"] == head and row["created_at"] > newest
+    recorded = _state(item).get("security_acceptance")
+    for row in _security_acceptances(reviews):  # head reviews only, so the id is of one table
+        if (row["id"] == recorded and row["head_sha"] == head
                 and await current_reviewer(db, scope, item, row["reviewer_member_id"]) is not None):
             return row
     raise GithubApprovalError("review_round_security_finding_unresolved")
@@ -468,6 +475,7 @@ async def decide(db, item, scope, request, *, actor, before_commit=None):
     )
     item.review_round_state = {key: value for key, value in state.items() if key not in {
         "stop_head", "evidence", "lease", "resume_status", "resume_reason", "resume_escalated_at",
+        "security_acceptance",
     }}
     item.updated_at = datetime.utcnow()
     db.add(GithubMaintenanceEvent(operation_id=operation_id, work_item_id=item.id,

@@ -1,7 +1,7 @@
 """Review limits use distinct exact heads and preserve decision authority."""
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 import time
 from unittest.mock import AsyncMock
 
@@ -490,6 +490,70 @@ async def test_a_security_acceptance_must_be_newer_than_each_finding(db, monkeyp
     await security_acceptance(case, summary="Security checked again")
 
     assert (await accept(db, case))["status"] == "decided"
+
+
+async def set_clock_back(db, finding, acceptance):
+    finding.created_at = acceptance.created_at - timedelta(seconds=60)
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_head_finding_after_the_acceptance_refuses_the_follow_up_with_the_clock_set_back(db, monkeypatch):
+    case = await stopped_case(db, monkeypatch, cause=SECURITY)
+    acceptance = await security_acceptance(case)
+    _, second = await slot_member(db, case.scope, role="verifier", name="V2")
+    finding = await case.record(HEAD_B, "changes_required", member=second, evidence_url=PR_LINK + "80")
+    await set_clock_back(db, finding, acceptance)
+    await refused(db, case)
+
+    again = await security_acceptance(case, summary="Security checked again")
+    await set_clock_back(db, again, acceptance)  # the recorded order counts, not the time
+
+    assert (await accept(db, case))["status"] == "decided"
+
+
+@pytest.mark.asyncio
+async def test_a_revision_finding_after_the_acceptance_refuses_the_follow_up_with_the_clock_set_back(
+        db, monkeypatch, tmp_path):
+    from app.services.github_head_acceptance_service import record_head_review
+    from tests.agent_teams.test_scope_amendments import _make_healthy_attempt, _make_submitted_attempt, record_changes
+
+    attempt = await _make_healthy_attempt(db, monkeypatch, tmp_path)
+    await _make_submitted_attempt(db, attempt)
+    attempt.scope.max_review_rounds = 1
+    (await db.get(AgentTeamSlot, attempt.reviewer.team_slot_id)).role = "verifier"
+    await db.commit()
+    monkeypatch.setattr(github_client, "get_issue", AsyncMock(return_value={"number": 41, "state": "open"}))
+
+    async def record(head, verdict, number, **value):
+        attempt.pull["head"]["sha"] = head
+        return await record_head_review(
+            db, attempt.item, dispatch_nonce=attempt.item.dispatch_nonce, head_sha=head,
+            reviewer_member_id=attempt.reviewer.id, verdict=verdict, summary=f"Review {number}",
+            evidence_url=f"https://github.com/o/approval/pull/5#pullrequestreview-{number}", **value)
+
+    async def follow_up(operation):
+        return await decide(db, attempt.item, attempt.scope, ReviewRoundDecision(
+            operation_id=operation, expected_head_sha=attempt.head, outcome="accept_with_follow_up",
+            follow_up_issue=41, reason="Decided",
+            expected_dispatch_generation=public_generation(attempt.item.id, attempt.item.dispatch_nonce),
+        ), actor=ACTOR)
+
+    await record("a" * 40 if attempt.head != "a" * 40 else "b" * 40, "changes_required", 124)
+    acceptance = await record(attempt.head, "accepted", 126, review_kind="security")
+    # The revision finding is recorded after the acceptance and makes the stop. A stopped item takes no revision review.
+    finding = await record_changes(db, attempt)
+    assert attempt.item.escalation_reason == REVIEW_LIMIT
+    await set_clock_back(db, finding, acceptance)
+
+    with pytest.raises(GithubApprovalError, match="review_round_security_finding_unresolved"):
+        await follow_up("before")
+    await db.rollback()
+    for row in (attempt.item, attempt.scope, attempt.reviewer):
+        await db.refresh(row)
+    await record(attempt.head, "accepted", 127, review_kind="security")
+
+    assert (await follow_up("after"))["status"] == "decided"
 
 
 @pytest.mark.asyncio
