@@ -3,6 +3,8 @@
 From v4.7 a "blocked by" link on GitHub holds work. The factory does not start an issue while a blocker is not done, on
 any team. No setting is needed.
 
+To see the links of a campaign as a graph, open the [Chain view](/features/work#chain-view).
+
 ## Link issues
 
 On GitHub, open the issue that has to wait. In **Relationships**, choose **Mark as blocked by**.
