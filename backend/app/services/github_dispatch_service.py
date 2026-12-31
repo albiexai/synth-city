@@ -66,6 +66,9 @@ from app.services.github_rate_limit_service import GithubRateLimited
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt
 from app.services.github_work_item_disposition_service import pending_dispatch_allowed
 from app.services.github_terminal_revision_service import TerminalRevisionContextChanged, lock_terminal_transition
+from app.services.other_factory_label_service import (
+    OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE, has_other_ready_label, other_ready_labels,
+)
 from app.services.session_recovery import recover_session
 from app.services.work_item_states import disposition_kind
 from app.services.github_workspace_service import (
@@ -113,8 +116,9 @@ _START_IDENTITY_FIELDS = (
 )
 
 
-def _what_is_polled(scope: TeamGithubScope) -> tuple[str, str, str, str]:
-    return scope.repo_owner.lower(), scope.repo_name.lower(), scope.dispatch_label, scope.base_ref
+def _what_is_polled(scope: TeamGithubScope) -> tuple[str, str, str, str, frozenset[str]]:
+    return (scope.repo_owner.lower(), scope.repo_name.lower(), scope.dispatch_label, scope.base_ref,
+            other_ready_labels(scope))
 
 
 def _item_identity(item: GithubWorkItem) -> tuple:
@@ -421,7 +425,7 @@ class CheckedStart:
     """What the start check let go. The transaction that stores the brief compares it with the current rows."""
 
     check: StartCheck
-    polled: tuple[str, str, str, str]
+    polled: tuple[str, str, str, str, frozenset[str]]
     preset_id: int
     acquisition: tuple = field(repr=False)  # with the lease token
     require_autonomy: bool
@@ -1680,6 +1684,19 @@ class GithubDispatchService:
                 await recover_session(db, error, discard=True)
         await db.commit()
 
+    async def _wait_for_one_factory(
+        self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, issue: dict, read_at: datetime,
+    ) -> None:
+        """The poll knows the labels, so no request is needed. An item that waits already does not look changed."""
+        from app.services.dependency_gate import StartCheck
+        from app.services.dependency_hold_service import waiting_item
+
+        waiting = waiting_item(scope, item, await github_workspace_service.get_leased_workspace(db, item.id))
+        if waiting.reserved or (item.owner_slot_id, item.pending_reason, item.status_note) != (
+                None, OTHER_FACTORY_LABEL, OTHER_FACTORY_NOTE):
+            check = StartCheck("other_factory", None, issue, None, read_at)
+            await self._store_refusal(db, waiting, self._refuse_start(db, scope, item, waiting, check))
+
     async def dispatch_pending(
         self,
         db: AsyncSession,
@@ -1793,6 +1810,12 @@ class GithubDispatchService:
                 await self._escalate_label_removed(db, item, pending_identity, scope.dispatch_label)
                 await db.commit()
                 continue
+            if item.first_brief_at is None and has_other_ready_label(scope, issue_labels):
+                await self._wait_for_one_factory(db, scope, item, details, ready.read_started_at)
+                continue
+            if item.status_note == OTHER_FACTORY_NOTE:
+                await self._update_current_item(db, item, pending_identity, pending_reason=None, status_note=None)
+                await db.commit()
             available_memory_mb = self._available_memory_mb()
             if (
                 available_memory_mb is not None

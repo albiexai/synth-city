@@ -1,6 +1,7 @@
 """Schema tests for the autonomous GitHub dispatch tables."""
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -419,6 +420,25 @@ async def test_amendment_origin_upgrade_preserves_legacy_rows_and_is_idempotent(
         columns = {r[1] for r in (await conn.execute(text('PRAGMA table_info(github_revision_reviews)')))}
         assert {'revision_id', 'head_sha', 'reviewer_member_id', 'watch_id', 'status'} <= columns
     await engine.dispose()
+
+
+@pytest.mark.invariant
+@pytest.mark.parametrize("change", [
+    {"other_ready_labels": ["a", "b", "c", "d", "e", "f"]}, {"other_ready_labels": ["a", " "]},
+    {"other_ready_labels": ["Other", "other"]}, {"other_ready_labels": ["MY-READY"]}, {"dispatch_label": "Theirs"},
+], ids=["six", "empty", "twice", "own", "own-becomes-theirs"])
+def test_other_ready_labels_are_checked(change):
+    from app.api.v1.agent_teams import _apply_scope_create
+
+    scope = TeamGithubScope(
+        dispatch_label="my-ready", other_ready_labels=["theirs"], max_item_effort_minutes=120)
+    _apply_scope_create(scope, TeamGithubScopeUpdate(other_ready_labels=["a", "b", "c", "d", "theirs"]))
+    assert scope.other_ready_labels == ["a", "b", "c", "d", "theirs"]
+    _apply_scope_create(scope, TeamGithubScopeUpdate())
+    assert scope.other_ready_labels == ["a", "b", "c", "d", "theirs"]
+    with pytest.raises((ValidationError, HTTPException)) as refused:
+        _apply_scope_create(scope, TeamGithubScopeUpdate(**change))
+    assert getattr(refused.value, "status_code", 422) == 422
 
 
 @pytest.mark.asyncio

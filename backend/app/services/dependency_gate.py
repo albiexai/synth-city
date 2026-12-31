@@ -27,6 +27,7 @@ from app.services.github_withdrawal_service import _still_as_read, withdraw_unst
 from app.services.github_workspace_service import github_workspace_service
 from app.services.issue_links_service import Blocker, IssueLinks, blocker_from, read_links, total_blocked_by
 from app.services.operations_health_service import operations_health_service
+from app.services.other_factory_label_service import OTHER_FACTORY_NOTE, has_other_ready_label
 from app.services.ready_list_service import ReadyList, absent_rows, read_issue, read_ready_list
 from app.services.session_recovery import recover_session
 from app.services.unstarted_release import release_unstarted
@@ -87,7 +88,7 @@ class RouteFacts:
 
 @dataclass(frozen=True)
 class StartCheck:
-    outcome: Literal["start", "held", "withdraw", "rerouted", "unreadable"]
+    outcome: Literal["start", "held", "withdraw", "rerouted", "unreadable", "other_factory"]
     evaluation: Evaluation | None
     issue: Mapping | None  # the second reading
     route: RouteFacts | None
@@ -328,6 +329,8 @@ async def check_start(
         outcome = "rerouted"
     elif scope.dispatch_label not in labels:
         outcome = "withdraw"
+    elif not started and has_other_ready_label(scope, labels):
+        outcome = "other_factory"
     elif not (same_choice or started):
         outcome = "rerouted"
     if outcome:
@@ -351,6 +354,10 @@ async def refuse_unstarted(db: AsyncSession, scope: TeamGithubScope, item: Waiti
             reason="issue_closed" if check.issue["state"] == "closed" else "label_removed")
     if check.outcome == "held":
         return await hold_unstarted(db, scope, item, check.evaluation, source="start")
+    if check.outcome == "other_factory":
+        return await release_unstarted(
+            db, scope, item.reservation, only_if=_as_read(item),
+            then=dict(dispatch_status="pending", pending_reason="other_factory_label", status_note=OTHER_FACTORY_NOTE))
     if check.outcome == "unreadable":
         return await release_unstarted(
             db, scope, item.reservation, only_if=_as_read(item),
