@@ -2869,10 +2869,13 @@ async def test_a_missing_restored_merge_fence_keeps_its_refusal_on_the_item(db, 
     a = healthy_attempt
     client = await _on_a_later_revision(db, a, monkeypatch)
     await _end_unacknowledged(db, a, *await _request_another(db, a))
-    monkeypatch.setattr(github_verification_service, "_restored_merge_fence", AsyncMock(return_value=None))
+    with monkeypatch.context() as patch:
+        patch.setattr(github_verification_service, "_restored_merge_fence", AsyncMock(return_value=None))
+        await _poll(db, a, client)
+        assert a.item.dispatch_status == "ready_for_review" and client.merge_calls == 0
+        assert "the exact-head acceptance could not be verified" in a.item.status_note
     await _poll(db, a, client)
-    assert a.item.dispatch_status == "ready_for_review" and client.merge_calls == 0
-    assert "the exact-head acceptance could not be verified" in a.item.status_note
+    assert a.item.dispatch_status == "merged" and client.merge_calls == 1
 
 
 async def _accept_head(db, a, reviewed=0, verdict="accepted"):
@@ -2946,7 +2949,7 @@ async def test_the_restored_authority_is_the_last_check_before_the_merge(db, hea
     attempt = (await db.execute(select(GithubMergeAttempt))).scalar_one()
     assert (attempt.status, attempt.reason) == ("refused", "hold" if change == "hold" else "authority_changed")
     if change != "hold":
-        assert "Auto-merge blocked:" in a.item.status_note
+        assert "Restored approval blocks merge:" in a.item.status_note
 
 
 @pytest.mark.invariant

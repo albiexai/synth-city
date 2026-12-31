@@ -1556,6 +1556,7 @@ class GithubVerificationService:
             items = (await db.execute(query)).scalars().all()
         for item_id in items:
             self._escalated_merge_cursors[scope_id] = item_id
+            snapshot = None
             try:
                 # A prior claim/notification can roll back and expire all rows.
                 scope = await db.get(TeamGithubScope, scope_id, populate_existing=True)
@@ -1568,13 +1569,16 @@ class GithubVerificationService:
                         and not recovery_only_attempt.matches_item(item))
                 ):
                     continue
+                snapshot, pr_number = self._state_snapshot(item), int(item.pr_number)
                 await self._reconcile_escalated_merge(
                     db, scope, item, client,
                     notify=recovery_only_attempt is None,
                 )
-            except GithubRateLimited:
-                raise
-            except (httpx.HTTPError, GithubClientResponseError, ValueError):
+            except (httpx.HTTPError, GithubClientResponseError, ValueError) as exc:
+                if snapshot is not None:
+                    await self._replace_unread_draft_note(db, snapshot, pr_number)
+                if isinstance(exc, GithubRateLimited):
+                    raise
                 # Observation failure is not another implementation failure.
                 logger.warning(
                     "Escalated PR merge observation unavailable for work item %s",
@@ -1654,8 +1658,11 @@ class GithubVerificationService:
                     and github_approval_service.lease_token_matches(
                         workspace.lease_token, revision.expected_lease_token_hash)):
                 lease_snapshot = (workspace.id, workspace.lease_token, workspace.leased_at)
+        snapshot = self._state_snapshot(item)
         pull = await client.get_pull(scope.repo_owner, scope.repo_name, expected["pr_number"])
         verdict = self._classify_pull(pull)
+        if verdict is None:
+            await self._replace_unread_draft_note(db, snapshot, expected["pr_number"])
         if verdict == "open":
             if notify and revision is None and expected["active_scope_revision"] == 0:
                 await self._consider_escalated_auto_merge(
@@ -1705,10 +1712,13 @@ class GithubVerificationService:
             # The second remote read cannot turn a reopened or replaced head into
             # a terminal revision. Its await also precedes the final SQL fence.
             current = await client.get_pull(scope.repo_owner, scope.repo_name, expected["pr_number"])
-            if (hold_code() or self._classify_pull(current) != "closed_unmerged"
+            current_verdict = self._classify_pull(current)
+            if (hold_code() or current_verdict != "closed_unmerged"
                     or self._pull_number(current) != expected["pr_number"]
                     or self._head_sha(current) != head_sha):
                 await db.rollback()
+                if current_verdict is None:
+                    await self._replace_unread_draft_note(db, snapshot, expected["pr_number"])
                 return
             self._verify_pull_identity(current, scope, item, expected_base=expected_base)
             claim = await db.execute(update(GithubWorkItem).where(
@@ -4062,7 +4072,7 @@ class GithubVerificationService:
         if reason is None:
             reason = await github_approval_service.restored_ack_failure(db, item, scope)
         await self._record_fenced_note(db, item, began,
-            f"Auto-merge blocked: {reason or 'the restored approval, acceptance or merge policy changed'}.")
+            f"Restored approval blocks merge: {reason or 'the restored approval, acceptance or merge policy changed'}.")
 
     async def _record_initial_path_hold(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem, client: GithubClient,
