@@ -31,11 +31,21 @@ from .pane_input import InputItem
 from .pane_tmux import BoundPane, PaneInputRefused, PaneTmux, SupervisorTmux, send_input
 from .tmux import PaneProbe
 
-SUBSCRIBER_BYTES = 256 * 1024
+# The largest screen must fit. At 200 by 60, with other colours and styles in each cell, tmux gave 933,925 bytes (#3673).
+SUBSCRIBER_BYTES = 1024 * 1024
 PING_SECONDS = 20
 PONG_TIMEOUT_SECONDS = 60
 PANE_GONE_CODE = 4404
 PANE_GONE_REASON = "supervisor_pane_gone"
+# Chat needs 80 columns, and reading the screen for chat was measured up to the largest size (#3563).
+DEFAULT_SIZE = (80, 24)
+LARGEST_SIZE = (200, 60)
+# The harness draws its whole screen again after a new size. Until then no chat message is typed.
+REDRAW_SECONDS = 1
+# The end for a client that does not know the size of the pane, and its last output. The released Android app connects
+# again after every code but 4401, 4403 and 4404.
+UPDATE_NEEDED = (4403, "update_needed",
+                 b"\x1b[0m\r\n\x1b[JThis terminal needs a newer version of the app. Please update it.\r\n")
 _REFUSAL = "S5_BOUND_PANE_REFUSED"
 _READ_BYTES = 64 * 1024
 _SIZE = "#{pane_width} #{pane_height}"
@@ -69,8 +79,9 @@ class StreamFolderRefused(OSError):
 
 
 class Subscriber:
-    def __init__(self, clock: Callable[[], float]) -> None:
+    def __init__(self, clock: Callable[[], float], *, knows_sizes: bool = True) -> None:
         self._clock = clock
+        self.knows_sizes = knows_sizes
         self._last_pong = clock()
         self._pending_bytes = 0
         self._queue: asyncio.Queue[tuple[Frame, int]] = asyncio.Queue()
@@ -105,8 +116,11 @@ class Subscriber:
         self.discard()
         return self.offer(frame)
 
-    def close(self, code: int, reason: str) -> None:
-        self.replace({"type": "closed", "code": code, "reason": reason})
+    def close(self, code: int, reason: str, last_output: bytes = b"") -> None:
+        self.discard()
+        if last_output:
+            self.offer(last_output)
+        self.offer({"type": "closed", "code": code, "reason": reason})
 
 
 def _stream_owner(layout: InstallationLayout) -> tuple[int, int | None]:
@@ -367,10 +381,14 @@ class _Screen:
     size: tuple[int, int]
     content: bytes
 
-    def frames(self) -> tuple[Frame, Frame]:
-        """The size comes right before the screen: a viewer that keeps another size puts later output in the wrong row."""
+    def frames(self) -> tuple[Frame, ...]:
+        """The size comes right before the screen: a viewer that keeps another size puts later output in the wrong row.
+
+        The terminal client takes no message above 64 KiB, so a large screen comes in parts.
+        """
         cols, rows = self.size
-        return {"type": "size", "cols": cols, "rows": rows}, self.content
+        parts = (self.content[start:start + _READ_BYTES] for start in range(0, len(self.content), _READ_BYTES))
+        return {"type": "size", "cols": cols, "rows": rows}, *parts
 
 
 @dataclass(frozen=True)
@@ -402,8 +420,10 @@ class _Pane:
             pass
         raise PaneGone(PANE_GONE_REASON)
 
-    async def command(self, command: str) -> bytes:
+    async def command(self, command: str, last_check: Callable[[], Awaitable[None]] | None = None) -> bytes:
         await self.verify_process()
+        if last_check is not None:
+            await last_check()
         pane = self.bound
         identity = f"#{{&&:#{{==:#{{pane_id}},{pane.pane_id}}},#{{==:#{{pane_pid}},{pane.pane_pid}}}}}"
         condition = f"#{{&&:{identity},#{{==:#{{pane_dead}},0}}}}"
@@ -442,6 +462,10 @@ class _Pane:
         off = shlex.join(("pipe-pane", "-t", target))
         on = shlex.join(("pipe-pane", "-O", "-t", target, f"exec /bin/cat > {shlex.quote(str(path))}"))
         await self.command(f"{off} ; {on}")
+
+    async def resize(self, size: tuple[int, int], last_check: Callable[[], Awaitable[None]]) -> None:
+        cols, rows = map(str, size)
+        await self.command(shlex.join(("resize-window", "-t", self.bound.pane_id, "-x", cols, "-y", rows)), last_check)
 
     async def stop_pipe(self) -> None:
         await self.command(shlex.join(("pipe-pane", "-t", self.bound.pane_id)))
@@ -491,8 +515,10 @@ class PaneHub:
         self._unavailable: Frame | None = None
         # The pane size that every viewer has (#3385).
         self._size: tuple[int, int] | None = None
+        self._resized_at: float | None = None
 
-    async def subscribe(self, conn_id: str) -> Subscriber:
+    async def subscribe(self, conn_id: str, *, knows_sizes: bool = True) -> Subscriber:
+        """An old client does not know the size of the pane. It is served only at 80 by 24 (#3563)."""
         async with self._lock:
             if self._closed:
                 raise PaneGone(PANE_GONE_REASON)
@@ -522,9 +548,10 @@ class PaneHub:
                 if not self._subscribers:
                     await self._stop_stream()
                 raise
-            subscriber = Subscriber(self._clock)
-            if not all(map(subscriber.offer, snapshot.frames())):
-                subscriber.close(1001, "snapshot_too_large")
+            subscriber = Subscriber(self._clock, knows_sizes=knows_sizes)
+            old = not knows_sizes and snapshot.size != DEFAULT_SIZE
+            if old or not all(map(subscriber.offer, snapshot.frames())):
+                subscriber.close(*UPDATE_NEEDED if old else (1001, "snapshot_too_large"))
                 await self._discard_stream(opened)
                 if not self._subscribers:
                     await self._stop_stream()
@@ -547,12 +574,23 @@ class PaneHub:
 
     def _show(self, screen: _Screen, viewers: dict[str, Subscriber], *notices: Frame) -> None:
         """Send the notices, the size and the screen to these viewers. They stay together in this order."""
+        self._refuse_old_viewers(screen.size)
         frames = (*notices, *screen.frames())
         for conn_id, viewer in tuple(viewers.items()):
+            if conn_id not in self._subscribers:
+                continue
             if not all(map(viewer.offer, frames)):
                 viewer.discard()
                 if not all(map(viewer.offer, frames)):
                     self._subscribers.pop(conn_id).close(1001, "snapshot_too_large")
+
+    def _refuse_old_viewers(self, size: tuple[int, int]) -> None:
+        """Before anything that was drawn for this size."""
+        if size == DEFAULT_SIZE:
+            return
+        for conn_id, viewer in tuple(self._subscribers.items()):
+            if not viewer.knows_sizes:
+                self._subscribers.pop(conn_id).close(*UPDATE_NEEDED)
 
     async def _refresh(self, viewers: dict[str, Subscriber]) -> None:
         """Send the current screen to these viewers, and to all of them when the pane has a new size."""
@@ -623,6 +661,7 @@ class PaneHub:
                     if not data:
                         raise PaneGone(PANE_GONE_REASON)
                     size = tuple(await self._pane.numbers(""))
+                    self._refuse_old_viewers(size)
                     await self._distribute(data)
                     if size != self._size:
                         await self._refresh(self._subscribers)
@@ -661,6 +700,64 @@ class PaneHub:
             await self._heartbeat()
             if asyncio.current_task() not in self._tasks:
                 return
+
+    async def _distribute_waiting(self) -> None:
+        if self._stream is not None:
+            with suppress(BlockingIOError):
+                await self._distribute(os.read(self._stream.reader, _READ_BYTES))
+
+    async def _show_redrawn(self) -> None:
+        """The screen right after a new size can hold a part of the redraw that also comes as output. Show it again."""
+        await asyncio.sleep(REDRAW_SECONDS)
+        async with self._lock:
+            try:
+                await self._distribute_waiting()
+                await self._refresh(self._subscribers)
+            except PaneGone:
+                await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
+
+    async def resize(
+        self, reservation: SupervisorWriterReservation, cols: int, rows: int, *, end_old_viewers: bool,
+        authorize: Callable[[], Awaitable[bool]], still_typing: Callable[[], bool],
+    ) -> bool:
+        """Give the pane the size of the window of the person who types (#3563).
+
+        False says that an old client is connected, so nothing changed. ``end_old_viewers`` ends it instead. The lock
+        keeps the size during a chat delivery. When tmux refuses, the pane keeps its size and every viewer stays.
+        """
+        async with self._lock:
+            if self._closed:
+                raise PaneGone(PANE_GONE_REASON)
+            size = tuple(min(max(side, least), most)
+                         for side, least, most in zip((cols, rows), DEFAULT_SIZE, LARGEST_SIZE))
+            try:
+                if tuple(await self._pane.numbers("")) == size:
+                    return True
+                if not end_old_viewers and not all(viewer.knows_sizes for viewer in self._subscribers.values()):
+                    return False
+                await self._distribute_waiting()  # drawn for the size that viewers still have
+
+                async def last_check() -> None:
+                    """Directly before tmux gets the command: the right to type can end during each step before."""
+                    if reservation.supervisor_session_id != self._pane.bound.session_id or not await authorize():
+                        raise writer.WriterLost()
+                    async with self._session_factory() as db:
+                        held = await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow())
+                    if not held or not still_typing():  # a takeover can finish while the session closes
+                        raise writer.WriterLost()
+                    self.last_input_at = self._resized_at = self._clock()  # as after a key, chat waits
+
+                with suppress(PaneGone):  # a lost pane also refuses the next command
+                    await self._pane.resize(size, last_check)
+                await self._refresh(self._subscribers)
+            except PaneGone:
+                await self._close_locked(PANE_GONE_CODE, PANE_GONE_REASON, release_writer=True)
+                raise
+            if self._tasks:  # without a viewer there is no monitor, and nobody to show it to
+                self._tasks = *(task for task in self._tasks if not task.done()), asyncio.create_task(self._show_redrawn())
+            if self._size != size:
+                logger.warning("tmux kept the size of the Supervisor pane session=%s", self._pane.bound.session_id)
+            return True
 
     async def write(
         self, reservation: SupervisorWriterReservation, items: Iterable[InputItem], *,
@@ -724,6 +821,8 @@ class PaneHub:
         async with self._lock:
             if self._closed:
                 return stopped(progress, "pane_gone")
+            if self._resized_at is not None and self._clock() - self._resized_at < REDRAW_SECONDS:
+                return stopped(progress, "not_now")
             try:
                 return await ChatDelivery(
                     pane=self._pane, tmux=_InputTransport(self._pane, hold), sessions=self._session_factory,

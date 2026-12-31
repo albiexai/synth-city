@@ -94,7 +94,8 @@ func (c *Client) OpenSupervisorTerminal(ctx context.Context, id int64, typing bo
 		location.Scheme = "wss"
 	}
 	location.Path = supervisorSessionsPath + "/" + strconv.FormatInt(id, 10) + "/terminal"
-	location.RawQuery = url.Values{"purpose": {purpose}}.Encode() // the ticket is bound to its purpose
+	// The ticket is bound to its purpose. sizes says that this client follows the pane's size (#3563).
+	location.RawQuery = url.Values{"purpose": {purpose}, "sizes": {"1"}}.Encode()
 	cfg := websocket.Config{Location: &location, Origin: &url.URL{Scheme: c.base.Scheme, Host: c.base.Host}, Version: websocket.ProtocolVersionHybi13, Protocol: []string{"deck-terminal." + ticket}}
 	conn, err := cfg.DialContext(setup)
 	if err != nil {

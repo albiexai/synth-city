@@ -7,6 +7,7 @@ from functools import partial
 import logging
 import shlex
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -63,6 +64,10 @@ class Terminal:
             return 0, b""
         assert args[:4] == ("if-shell", "-F", "-t", "%7")
         command = shlex.split(args[5])
+        if command[0] == "resize-window":
+            self.width, self.height = command[4], command[6]
+            self.steps.append("resize")
+            return 0, b""
         name = {"paste-buffer": "paste", "send-keys": command[-1]}.get(command[0], "read" if ";" in command else "mode")
         await self.step(name)
         if not allows_write(args[4], self.pane):
@@ -480,3 +485,28 @@ async def test_the_operation_ends_after_its_time(chat, monkeypatch, step, outcom
     assert await asyncio.wait_for(chat.deliver(), 30) == DeliveryResult(outcome, "timeout")
     assert not chat.hub._closed and not chat.hub._lock.locked()
     assert not any(live for live, _ in (await rows(chat.env)).values())
+
+
+async def test_the_size_changes_after_a_delivery_and_the_next_one_waits(chat, monkeypatch):
+    """#3563: a new size in the middle of a delivery could make it unclear."""
+    reservation = await chat.owner()
+    monkeypatch.setattr(pane_hub._Pane, "numbers", AsyncMock(return_value=[120, 40]))
+    monkeypatch.setattr(chat.hub, "_refresh", AsyncMock())
+    asked = []
+
+    def ask():
+        asked.append(asyncio.create_task(chat.hub.resize(
+            reservation, 200, 50, end_old_viewers=True, authorize=AsyncMock(return_value=True), still_typing=lambda: True)))
+
+    chat.terminal.at["paste", 1] = ask
+    assert await chat.deliver() == DELIVERED
+    assert await asked[0]
+    assert chat.terminal.steps[-1] == "resize" and chat.terminal.steps.count("resize") == 1  # after the last look
+    # The harness draws again. This does not depend on somebody who still types.
+    chat.terminal.steps.clear()
+    assert await chat.deliver(DeliveryProgress()) == DeliveryResult("wait", "not_now") and chat.terminal.steps == []
+    chat.clock.now += pane_hub.REDRAW_SECONDS
+    assert await chat.deliver(DeliveryProgress()) == DeliveryResult("wait", "typing")
+    chat.clock.now += 59
+    chat.terminal.show("idle-200x50")
+    assert await chat.deliver(DeliveryProgress()) == DELIVERED

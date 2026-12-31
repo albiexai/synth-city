@@ -52,6 +52,7 @@ class FakeTmux:
         self.output_pipe = None
         self.screen = b"fixture screen\n"
         self.size = (80, 24)
+        self.keeps_size = False
         self.attachments = 0
         self.refuse = False
         self.exit_code = 0
@@ -81,6 +82,11 @@ class FakeTmux:
                 self.output_pipe = Path(shell[3])
                 self.piped = True
                 self.attachments += 1
+        elif cmd[0] == "resize-window":
+            assert cmd[1:4:2] == ["-t", "-x"] and cmd[2] == self.target and cmd[5] == "-y"
+            if self.keeps_size:
+                return 1, b""
+            self.size, self.screen = (int(cmd[4]), int(cmd[6])), b"redrawn screen\n"
         elif cmd[0] == "capture-pane":
             assert cmd == ["capture-pane", "-p", "-e", "-N", "-t", self.target]
             return 0, self.screen
@@ -124,19 +130,23 @@ async def harness(layout, monkeypatch):
     tmux, probe = FakeTmux(), FakeProbe()
     clock = SimpleNamespace(now=0.0)
     db = SimpleNamespace(get=AsyncMock(return_value=record), commit=AsyncMock())
+    db.close = AsyncMock()
 
     @asynccontextmanager
     async def session_factory():
         yield db
+        await db.close(db)
 
     hold = AsyncMock(return_value=True)
     release = AsyncMock()
     monkeypatch.setattr(pane_hub.writer, "hold", hold)
     monkeypatch.setattr(pane_hub.writer, "release_for_session", release)
+    monkeypatch.setattr(pane_hub, "REDRAW_SECONDS", 600)  # the later picture comes only where a test asks for it
     hub = pane_hub.PaneHub(
         record, layout, session_factory=session_factory, tmux=tmux, probe=probe, clock=lambda: clock.now,
     )
-    yield SimpleNamespace(hub=hub, tmux=tmux, probe=probe, clock=clock, record=record, hold=hold, release=release)
+    yield SimpleNamespace(hub=hub, tmux=tmux, probe=probe, clock=clock, record=record, hold=hold, release=release,
+                          authorize=AsyncMock(return_value=True), typing=SimpleNamespace(return_value=True), db=db)
     await hub.close(1001, "fixture_done")
 
 
@@ -997,3 +1007,174 @@ async def test_layout_reach_probe_requires_the_lexical_prefixes(tmp_path, layout
         await test_layout_check_requires_agent_reach_to_the_stream_root(
             tmp_path, layout, monkeypatch, "symlinked-0700-parent", "fail",
         )
+
+
+def resizes(harness):
+    return [shlex.split(args[5])[4::2] for args, _ in harness.tmux.calls
+            if args[0] == "if-shell" and args[5].startswith("resize-window")]
+
+
+async def assert_told_to_update(viewer):
+    """The line and the end, and nothing of the screen (#3563)."""
+    line = await receive(viewer)
+    assert b"This terminal needs a newer version of the app. Please update it." in line
+    assert b"screen" not in line and b"drawn" not in line
+    # The released Android app connects again after every code but 4401, 4403 and 4404.
+    assert await receive(viewer) == {"type": "closed", "code": 4403, "reason": "update_needed"}
+    assert viewer._queue.empty()
+
+
+async def old_and_new(harness):
+    viewers = await harness.hub.subscribe("old", knows_sizes=False), await harness.hub.subscribe("new")
+    for viewer in viewers:
+        await shown(viewer)
+    return viewers
+
+
+async def resize(harness, reservation, cols=120, rows=40, end_old_viewers=False):
+    return await harness.hub.resize(reservation, cols, rows, end_old_viewers=end_old_viewers,
+                                    authorize=harness.authorize, still_typing=lambda: harness.typing.return_value)
+
+
+@pytest.mark.parametrize(("wanted", "size"), [
+    ((120, 40), (120, 40)), ((200, 60), (200, 60)), ((201, 61), (200, 60)), ((79, 23), (80, 24)), ((1, 10**9), (80, 60)),
+])
+async def test_typing_person_changes_the_size_within_the_limits(harness, reservation, wanted, size):
+    harness.tmux.size = (100, 30)
+    viewers = [await harness.hub.subscribe(name) for name in ("typist", "watcher")]
+    for viewer in viewers:
+        await shown(viewer, 100, 30)
+    harness.clock.now = 500
+    assert await resize(harness, reservation, *wanted)
+    for viewer in viewers:
+        assert b"redrawn screen" in await shown(viewer, *size)
+    assert harness.hub.last_input_at == 500  # chat waits, as after a key
+    # The same size again changes nothing and does not hold chat back.
+    harness.clock.now = 600
+    assert await resize(harness, reservation, *wanted)
+    assert len(resizes(harness)) == 1 and harness.hub.last_input_at == 500
+    assert all(viewer._queue.empty() for viewer in viewers)
+
+
+async def test_output_of_the_old_size_comes_before_the_new_size(harness, reservation, monkeypatch):
+    monkeypatch.setattr(pane_hub, "REDRAW_SECONDS", 0.05)
+    viewer = await harness.hub.subscribe("viewer")
+    await shown(viewer)
+    async with harness.hub._lock:  # the pump cannot read it first
+        harness.tmux.emit(b"drawn for 80 by 24")
+        waiting = asyncio.create_task(resize(harness, reservation))
+        await asyncio.sleep(0)
+    assert await waiting
+    assert await receive(viewer) == b"drawn for 80 by 24"
+    await shown(viewer, 120, 40)
+    # The harness redraws a moment later, and then everybody gets the finished screen.
+    harness.tmux.screen = b"finished screen\n"
+    assert b"finished screen" in await shown(viewer, 120, 40)
+
+
+@pytest.mark.parametrize(("step", "lost"), [("close", "typing"), *(
+    (step, lost) for step in ("numbers", "_distribute", "verify_process") for lost in ("hold", "authorize", "typing"))])
+async def test_resize_needs_the_typing_right_and_the_access_right_before_the_change(
+        harness, reservation, monkeypatch, step, lost):
+    """Another person can take over in each step before tmux gets the command. The last one closes the database session."""
+    viewers = await old_and_new(harness)
+    harness.clock.now = 5
+    owner = {"_distribute": pane_hub.PaneHub, "close": harness.db}.get(step, pane_hub._Pane)
+    real, done = getattr(owner, step), []
+
+    async def lose(self, *args):
+        result = await real(self, *args)
+        done.append(step)
+        if step != "verify_process" or len(done) == 2:  # the first one belongs to the read of the size
+            getattr(harness, lost).return_value = False
+        return result
+
+    async with harness.hub._lock:  # the pump cannot read it first
+        harness.tmux.emit(b"waiting")
+        monkeypatch.setattr(owner, step, lose)
+        waiting = asyncio.create_task(resize(harness, reservation, end_old_viewers=True))
+        await asyncio.sleep(0)
+    with pytest.raises(writer.WriterLost):
+        await waiting
+    assert resizes(harness) == [] and harness.hub.last_input_at == 0 and harness.tmux.size == (80, 24)
+    assert [await receive(viewer) for viewer in viewers] == [b"waiting"] * 2 and len(harness.hub._subscribers) == 2
+
+
+async def test_refusal_by_tmux_keeps_the_size_and_every_viewer(harness, reservation):
+    harness.tmux.keeps_size = True
+    viewers = await old_and_new(harness)
+    assert await resize(harness, reservation, end_old_viewers=True)
+    for viewer in viewers:
+        await shown(viewer)
+    assert not harness.hub._closed and len(harness.hub._subscribers) == 2
+
+
+async def test_resize_after_the_last_viewer_left_keeps_the_heartbeat_of_the_next_one(harness, reservation):
+    assert await resize(harness, reservation)
+    await harness.hub.subscribe("next")
+    assert "PaneHub._monitor" in [task.get_coro().__qualname__ for task in harness.hub._tasks]
+
+
+@pytest.mark.parametrize("change", ["pane_pid", "pane_dead"])
+async def test_resize_never_reaches_another_pane(harness, reservation, change):
+    viewer = await harness.hub.subscribe("viewer")
+    await shown(viewer)
+    harness.tmux.pane = replace(harness.tmux.pane, **{change: 1})
+    with pytest.raises(pane_hub.PaneGone):
+        await resize(harness, reservation)
+    assert harness.tmux.size == (80, 24)
+    assert (await receive(viewer))["code"] == pane_hub.PANE_GONE_CODE
+
+
+@pytest.mark.parametrize("size", [(120, 40), (70, 24), (80, 25)])
+async def test_an_old_client_gets_no_screen_of_another_size(harness, size):
+    harness.tmux.size = size
+    old = await harness.hub.subscribe("old", knows_sizes=False)
+    await assert_told_to_update(old)
+    assert harness.hub._subscribers == {} and not harness.tmux.piped and not harness.hub._tasks
+    await shown(await harness.hub.subscribe("new"), *size)
+
+
+@pytest.mark.parametrize("leaves", [True, False])
+async def test_an_old_client_holds_the_size_until_it_leaves_or_its_time_is_over(harness, reservation, leaves):
+    old, new = await old_and_new(harness)
+    assert not await resize(harness, reservation)
+    assert resizes(harness) == [] and old._queue.empty()
+    assert await resize(harness, reservation, 80, 24)  # nothing to wait for
+    if leaves:
+        await harness.hub.unsubscribe("old")
+    assert await resize(harness, reservation, end_old_viewers=not leaves)
+    await shown(new, 120, 40)
+    if not leaves:
+        await assert_told_to_update(old)
+    assert list(harness.hub._subscribers) == ["new"]
+
+
+@pytest.mark.parametrize("found_by", ["output", "heartbeat", "new viewer"])
+async def test_a_size_from_the_host_ends_old_clients_before_its_output(harness, found_by):
+    old, new = await old_and_new(harness)
+    harness.tmux.size = (100, 30)
+    if found_by == "heartbeat":
+        await harness.hub._heartbeat()
+    elif found_by == "new viewer":
+        await shown(await harness.hub.subscribe("another"), 100, 30)
+    else:
+        harness.tmux.emit(b"drawn for 100 by 30")
+        assert await receive(new) == b"drawn for 100 by 30"
+    await shown(new, 100, 30)
+    await assert_told_to_update(old)
+
+
+async def test_the_largest_screen_reaches_every_viewer_in_parts_that_every_client_takes(harness):
+    """At 200 by 60, measured with tmux: 492,060 bytes with two colours in each cell, 933,925 with changing styles too."""
+    connected = await harness.hub.subscribe("connected")
+    await shown(connected)
+    harness.tmux.size = (200, 60)
+    harness.tmux.screen = b"".join(b"%078d" % cell for cell in range(200 * 60)) + b"\n"
+    await harness.hub._heartbeat()
+    for viewer in connected, await harness.hub.subscribe("new"):
+        assert await receive(viewer) == {"type": "size", "cols": 200, "rows": 60}
+        frames = [await receive(viewer) for _ in range(viewer._queue.qsize())]
+        parts = [frame for frame in frames if frame != {"type": "ping"}]
+        assert max(map(len, parts)) <= 65536  # the limit of the terminal client
+        assert harness.tmux.screen[:-1] in b"".join(parts)

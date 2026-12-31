@@ -24,6 +24,12 @@ A delivered message cannot be taken back. Editing or deleting a message that sti
 
 **You learn which messages never arrived.** After a longer interruption, Slack no longer sends them. About 10 minutes after the new connection, the factory looks for your messages that it does not have. One notice in each chat says how many there are and from when. The factory does not deliver them.
 
+## The size of the terminal
+
+While you type in the web app, the terminal takes the size of your browser window: from 80 columns and 24 rows to 200 columns and 60 rows. It keeps that size when you stop. The Android app and the terminal client show the same size and do not change it.
+
+Versions of the Android app and the terminal client before v4.8 work only at 80 by 24. At another size they show a line that asks for an update, and disconnect. While you type in a larger window, such an app can hold the old size for at most 60 seconds. Update them together with the factory.
+
 ## Images and files
 
 You and your Supervisor can send images, PDF and plain text files in the chat.
@@ -68,7 +74,7 @@ You see a state through its notice and through the Supervisor's answer. In Slack
 | There is unsent text in the terminal | Send or clear that text |
 | Someone is typing in the terminal | Wait. Delivery follows 60 seconds after the last key |
 | The Supervisor is stopped | Start it |
-| The terminal is too narrow | Make it at least 80 columns wide |
+| The terminal is too narrow | Type in it in the web app: it then gets at least 80 columns |
 | Chat needs tmux 3.7 or newer | [Upgrade tmux](/guide/connect-slack#when-it-does-not-work) on the factory |
 | It cannot read messages right now | Look at the terminal, for example for an open menu or copy mode |
 | The text is still in the terminal's input line | Open the terminal. Send or clear it there. There is one notice and the factory does not press Enter again |
