@@ -338,7 +338,7 @@ async def test_emergency_takeover_does_not_wait_for_a_delivery(stage, monkeypatc
     await asyncio.wait_for(barrier.reached.wait(), 5)
     taken = await asyncio.wait_for(take(stage.env, "emergency", kind="emergency", at=datetime.utcnow()), 10)
     assert taken.displaced == ("chat-1",) and not delivery.done()
-    typed = asyncio.create_task(stage.hub.write(taken.reservation, [("key", "Up")]))
+    typed = asyncio.create_task(stage.hub.write(taken.reservation, [("key", "Up")], still_typing=None))
     while not stage.hub._lock._waiters:
         await asyncio.sleep(0)
     assert "Up" not in stage.terminal.steps

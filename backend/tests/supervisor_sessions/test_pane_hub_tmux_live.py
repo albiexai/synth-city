@@ -101,7 +101,7 @@ async def test_private_pipe_stays_on_the_bound_pane_and_keeps_its_size(server, l
         await expect_text(first, b"fixture ready")
         await expect_text(second, b"fixture ready")
         literal = "literal; #{pane_id} fixture"
-        await hub.paste_text(reservation, literal, submit=False)
+        await hub.paste_text(reservation, literal, submit=False, still_typing=None)
         await expect_text(first, literal.encode())
         await expect_text(second, literal.encode())
         assert literal.encode() not in server.run("capture-pane", "-p", "-t", other.pane_id)
@@ -125,7 +125,7 @@ async def test_viewers_get_the_size_of_a_real_pane_and_its_change(server, layout
         assert await viewer.receive() == (before := real_size())
         await expect_text(viewer, b"fixture ready")
         server.run("resize-window", "-t", record.pane_id, "-x", "100", "-y", "30")
-        await hub.paste_text(reservation, "typed after the change", submit=False)
+        await hub.paste_text(reservation, "typed after the change", submit=False, still_typing=None)
         async with asyncio.timeout(3):
             while isinstance(frame := await viewer.receive(), bytes):
                 pass
@@ -166,7 +166,7 @@ async def test_restarted_hub_replaces_the_stale_pipe_and_receives_output(server,
     try:
         watcher = await new_hub.subscribe("replacement")
         await expect_text(watcher, b"fixture ready")
-        await new_hub.paste_text(reservation, "output after restart", submit=False)
+        await new_hub.paste_text(reservation, "output after restart", submit=False, still_typing=None)
         await expect_text(watcher, b"output after restart")
     finally:
         await new_hub.close(1001, "fixture_done", release_writer=False)

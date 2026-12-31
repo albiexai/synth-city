@@ -39,6 +39,7 @@ class FixtureHub:
         self.knows_sizes = []
         self.resizes = []
         self.old_viewers = False
+        self.takeovers = 0
 
     async def subscribe(self, connection_id, *, knows_sizes):
         self.subscriptions += 1
@@ -50,7 +51,9 @@ class FixtureHub:
     async def unsubscribe(self, connection_id):
         self.watchers.pop(connection_id)
 
-    async def write(self, reservation, items):
+    async def write(self, reservation, items, *, still_typing):
+        assert still_typing()
+        self.still_typing = still_typing
         self.writes.extend(items)
         self.watchers[reservation.holder_ref].offer({"type": "fixture_written"})
 
@@ -62,8 +65,9 @@ class FixtureHub:
         self.watchers[reservation.holder_ref].offer({"type": "fixture_resized", "done": not self.old_viewers})
         return not self.old_viewers
 
-    async def paste_text(self, reservation, text, *, submit, authorize):
-        assert await authorize()
+    async def paste_text(self, reservation, text, *, submit, authorize, still_typing):
+        assert await authorize() and (still_typing is None or still_typing())
+        self.still_typing = still_typing
         self.writes.append(("text", text))
         if submit:
             self.writes.append(("key", "Enter"))
@@ -513,6 +517,20 @@ async def test_an_old_client_that_types_never_changes_the_size(env, terminal_cli
         await asyncio.sleep(0.3)
         assert mode(socket, True) == {"type": "mode", "readOnly": True}
     assert hub.resizes == [] and hub.writes == [("text", "fixture input")]
+
+
+async def test_a_key_needs_the_open_connection_and_its_own_reservation(env, terminal_client):
+    client, hub = terminal_client
+    with connect(client, issue(client, headers(env), "type"), "type") as socket:
+        socket.receive_bytes()
+        for ends in (False, True):
+            assert mode(socket, False) == {"type": "mode", "readOnly": False}
+            socket.send_bytes(b"a")
+            assert socket.receive_json() == {"type": "fixture_written"} and hub.still_typing()
+            if not ends:
+                assert mode(socket, True) == {"type": "mode", "readOnly": True} and not hub.still_typing()
+        one = next(iter(routes._terminal_connections.values()))  # ended, but not cleaned up yet:
+        assert client.portal.call(lambda: (one.end(1001, "end"), bool(one.reservation), hub.still_typing())) == (None, True, False)
 
 
 async def test_only_the_person_who_types_changes_the_size(env, terminal_client):

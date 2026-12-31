@@ -1,9 +1,12 @@
 """Supervisor attachment routes with isolated storage, identities, and panes."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -32,7 +35,7 @@ from app.services.user_sessions import USER_SESSION_HEADER, create_session
 from tests.supervisor_sessions.test_pane_hub import FakeProbe, FakeTmux, layout
 from tests.supervisor_sessions.test_terminal_authority import ADMIN, BOTH, OWNER, PID, START, env, signin_config
 from tests.supervisor_sessions.test_terminal_route import (
-    PATH, chat_takes_the_pane, connect, current_writers, during_the_wait, end_chat, headers, mobile_config, mode,
+    PATH, chat_takes_the_pane, connect, current_writers, during_the_wait, end_chat, headers, issue, mobile_config, mode,
     terminal_client,
 )
 from tests.test_agent_bridge_attachments import PNG_BYTES
@@ -393,9 +396,10 @@ async def test_paste_requires_the_callers_live_connection(env, terminal_client, 
             assert response.json() == {"detail": "supervisor_writer_busy"}
         assert hub.writes == []
         assert client.post(path, headers=identity, json={"connection_id": first["connection_id"]}).status_code == 200
-        assert hub.writes == [("text", item["prompt_text"])]
+        assert hub.writes == [("text", item["prompt_text"])] and hub.still_typing()
         [after] = await current_writers(env)
         assert (after.id, after.holder_ref) == (before.id, first["connection_id"])
+        assert mode(socket, True) == {"type": "mode", "readOnly": True} and not hub.still_typing()
     assert await current_writers(env) == []
     closed = client.post(path, headers=identity, json={"connection_id": first["connection_id"]})
     assert closed.status_code == 409
@@ -478,3 +482,54 @@ async def test_paste_rechecks_own_connection_before_using_buffer(
     assert any(argv[0] == "delete-buffer" for argv, _ in transport.calls)
     assert all("paste-buffer" not in arg and "send-keys" not in arg for argv, _ in transport.calls for arg in argv)
     assert await current_writers(env) == []
+
+
+@pytest.mark.parametrize("use", ["key", "paste over the connection", "paste without a connection"])
+async def test_nothing_reaches_the_pane_after_a_takeover_in_the_last_wait(
+        env, terminal_client, attachment_root, bound_pane, monkeypatch, use):
+    """The emergency key takes over while the last check before the paste closes its database session (#3692)."""
+    client, _ = terminal_client
+    identity, hub, transport = headers(env), bound_pane.hub, bound_pane.transport
+    item = upload(client, identity).json()
+    ticket = client.get(f"{PATH}/1/terminal-ticket", params={"purpose": "type"}, headers=identity).json()
+    emergency = {"X-Synth-City-Operator-Token": env.signin.operator_token}
+    waiting, go_on = Event(), Event()
+
+    @asynccontextmanager
+    async def sessions():
+        async with env.sessions() as db:
+            yield db
+        if transport.calls[-1][0][0] == "load-buffer" and not waiting.is_set():
+            waiting.set()
+            assert await asyncio.to_thread(go_on.wait, 10)
+
+    def sent():
+        return [args[5].split()[0] for args, _ in transport.calls
+                if args[0] == "if-shell" and args[5].startswith(("paste-buffer", "send-keys"))]
+
+    with (connect(client, ticket["token"], "type") as first, connect(client, issue(client, emergency, "type"), "type") as other,
+          ThreadPoolExecutor(1) as pool):
+        for socket in first, other:
+            assert socket.receive_json()["type"] == "size" and socket.receive_bytes()
+        if use != "paste without a connection":
+            assert mode(first, False) == {"type": "mode", "readOnly": False}
+        monkeypatch.setattr(hub, "_session_factory", sessions)
+        if use == "key":
+            first.send_bytes(b"typed too late\r")
+        else:
+            payload = {"submit": True} | ({"connection_id": ticket["connection_id"]} if use == "paste over the connection" else {})
+            answer = pool.submit(client.post, f"{ATTACHMENTS}/{item['id']}/paste", headers=identity, json=payload)
+        assert await asyncio.to_thread(waiting.wait, 10)
+        assert mode(other, False) == {"type": "mode", "readOnly": False}
+        if use != "paste without a connection":
+            assert first.receive_json() == {"type": "writer_lost"}
+        go_on.set()
+        if use != "key":
+            response = await asyncio.to_thread(answer.result, 10)
+            assert (response.status_code, response.json()) == (409, {"detail": "supervisor_writer_busy"})
+        other.send_bytes(b"\r")  # the new person's key arrives, and nothing before it
+        async with asyncio.timeout(10):
+            while not sent():
+                await asyncio.sleep(0.01)
+        assert mode(other, True) == {"type": "mode", "readOnly": True}
+    assert sent() == ["send-keys"] and [args[0] for args, _ in transport.calls].count("delete-buffer") == 1

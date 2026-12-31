@@ -486,10 +486,10 @@ class _InputTransport:
 
     async def run(self, *args: str, stdin: bytes | None = None) -> tuple[int, bytes]:
         # A failed paste still owns the temporary buffer, even after pane loss.
-        if args[0] == "if-shell":
-            await self.hold()
         if args[0] != "delete-buffer":
             await self.pane.verify_process()
+        if args[0] == "if-shell":
+            await self.hold()  # last: a takeover can finish during each wait before it (#3692)
         return await self.pane.tmux.run(*args, stdin=stdin)
 
 
@@ -511,6 +511,8 @@ class PaneHub:
         self._closed = False
         # The last input from a terminal, on this hub's clock. Not the writer's heartbeat, which also runs without a keystroke.
         self.last_input_at = clock()
+        # Goes up when somebody takes the pane from a live holder. Input compares it without a wait (#3692).
+        self.takeovers = 0
         # The output_unavailable frame in force for this stream, if any (#2568).
         self._unavailable: Frame | None = None
         # The pane size that every viewer has (#3385).
@@ -761,8 +763,10 @@ class PaneHub:
 
     async def write(
         self, reservation: SupervisorWriterReservation, items: Iterable[InputItem], *,
-        authorize: Callable[[], Awaitable[bool]] | None = None, typing: bool = True,
+        still_typing: Callable[[], bool] | None, authorize: Callable[[], Awaitable[bool]] | None = None, typing: bool = True,
     ) -> None:
+        """``still_typing`` says that the holder's connection is open and holds the same reservation. None: it has none."""
+        takeovers = self.takeovers
         async with self._lock:
             if self._closed:
                 raise PaneGone(PANE_GONE_REASON)
@@ -773,9 +777,11 @@ class PaneHub:
                 if authorize is not None and not await authorize():
                     raise writer.WriterLost()
                 async with self._session_factory() as db:
-                    if not await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow(),
-                                             typing=typing):
-                        raise writer.WriterLost()
+                    held = await writer.hold(db, reservation.id, holder_ref=reservation.holder_ref, now=datetime.utcnow(),
+                                             typing=typing)
+                # Without a wait, because the close of the database session was one more.
+                if not held or self.takeovers != takeovers or (still_typing is not None and not still_typing()):
+                    raise writer.WriterLost()
 
             await hold()
             if reservation.holder_kind in ("terminal", "emergency"):
@@ -800,12 +806,12 @@ class PaneHub:
 
     async def paste_text(
         self, reservation: SupervisorWriterReservation, text: str, *, submit: bool,
-        authorize: Callable[[], Awaitable[bool]] | None = None,
+        still_typing: Callable[[], bool] | None, authorize: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         items: list[InputItem] = [("text", text)]
         if submit:
             items.append(("key", "Enter"))
-        await self.write(reservation, items, authorize=authorize, typing=False)
+        await self.write(reservation, items, authorize=authorize, still_typing=still_typing, typing=False)
 
     async def deliver_chat(
         self, *, provider: str, holder_ref: str, reserve: Callable[[], Awaitable[str | None]],
@@ -816,9 +822,15 @@ class PaneHub:
         ``reserve`` commits the message as in delivery and returns its text, or None. ``recheck`` gives a reason to stop.
         """
         async def hold() -> None:
-            """The owner's reservation is borrowed. A renewal would keep a dead terminal's reservation alive."""
+            """The owner's reservation is borrowed. A renewal would keep a dead terminal's reservation alive.
+
+            The delivery reads the database itself. Here a wait could let a prompt open after its last look.
+            """
+            if self.takeovers != takeovers:
+                raise writer.WriterLost()
 
         async with self._lock:
+            takeovers = self.takeovers
             if self._closed:
                 return stopped(progress, "pane_gone")
             if self._resized_at is not None and self._clock() - self._resized_at < REDRAW_SECONDS:

@@ -268,7 +268,7 @@ async def test_typed_text_stands_in_no_argument_log_or_audit_record(server, star
                                             actor=factory_audit_service.derive_actor(actor_kind="system"))).reservation
     marker = "typed-marker-é9"
     await hub.subscribe("viewer")  # the client stays, and tmux's own log can be asked
-    await hub.write(reservation, [("text", marker)])
+    await hub.write(reservation, [("text", marker)], still_typing=None)
     await until(lambda: kept.read_bytes() == marker.encode())
     log = server("show-messages", "-t", server("list-clients", "-F", "#{client_name}").decode().strip()).decode()
     await hub.unsubscribe("viewer")
@@ -280,7 +280,7 @@ async def test_typed_text_stands_in_no_argument_log_or_audit_record(server, star
     for form in (marker, "typed-marker", quote(marker.encode()), quote(marker.encode()).strip('"')):
         assert not [place for place in places if form in place]
     await until(lambda: not server("list-clients"))
-    await hub.write(reservation, [("key", "Enter")])
+    await hub.write(reservation, [("key", "Enter")], still_typing=None)
     await until(lambda: not server("list-clients"))  # a write without a viewer leaves no client
     await hub.close(1000, "done", release_writer=False)
 
@@ -314,10 +314,10 @@ async def test_a_hub_write_checks_as_often_as_before_and_a_paste_saves(server, l
                                             user_id=record.owner_user_id, now=datetime.utcnow(),
                                             actor=factory_audit_service.derive_actor(actor_kind="system"))).reservation
     calls, authorize = spy_on_hold(monkeypatch), AsyncMock(return_value=True)
-    await hub.write(reservation, [("text", "a")], authorize=authorize)
+    await hub.write(reservation, [("text", "a")], still_typing=None, authorize=authorize)
     assert calls == [True, True] and authorize.await_count == 2  # before the write, and before the paste
     calls.clear()
-    await hub.paste_text(reservation, "pasted", submit=False, authorize=authorize)
+    await hub.paste_text(reservation, "pasted", submit=False, still_typing=None, authorize=authorize)
     assert calls == [False, False] and authorize.await_count == 4
     await hub.close(1000, "done", release_writer=False)
 
