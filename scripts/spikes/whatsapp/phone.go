@@ -60,7 +60,9 @@ var openReal = func(ctx context.Context, s *spike, eventBuffer bool) (library, e
 
 func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) {
 	at := url.URL{Scheme: "file", Path: filepath.Join(s.dir, sessionFile),
-		RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"}
+		// The library cleans old buffer rows beside a decryption. A transaction that takes the
+		// write lock at its start waits for that, instead of failing.
+		RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"}
 	db, err := sql.Open("sqlite", at.String())
 	if err != nil {
 		return nil, err
@@ -73,10 +75,11 @@ func openPhone(ctx context.Context, s *spike, eventBuffer bool) (*phone, error) 
 	if err != nil {
 		return nil, err
 	}
-	client := whatsmeow.NewClient(device, nil)
+	s.stores(device)
+	client := whatsmeow.NewClient(device, sourceLog{&s.direct})
 	client.SynchronousAck = true            // the receipt waits for the handler
 	client.ManualHistorySyncDownload = true // no history download
-	client.EnableDecryptedEventBuffer = eventBuffer
+	client.EnableDecryptedEventBuffer = eventBuffer || s.ownStore
 	// 32 bytes more than the limit: a file on the server has padding and a check value.
 	client.SetMediaHTTPClient(mediaClient(s.maxDownload+32, http.DefaultTransport.(*http.Transport).Clone()))
 	p := &phone{spike: s, client: client, db: db, up: make(chan struct{}), wait: 2 * time.Minute, show: os.Stdout,
@@ -95,7 +98,18 @@ func (p *phone) handle(evt any) bool {
 		}
 		return p.spike.message(m)
 	case *events.UndecryptableMessage:
+		if p.spike.own {
+			return p.spike.message(incoming{Version: "unread"}) // counted only
+		}
 		p.spike.note("undecryptable", e.Info.ID, "")
+	case *events.FBMessage:
+		// Protocol 3. The library hands over no transport part, which names the destination
+		// of a device-sent message. The own store sees it, but its buffer gets no message id,
+		// so no safe link leads to this handler. The mode for an own number accepts none.
+		if p.spike.own {
+			return p.spike.message(incoming{Version: "v3"})
+		}
+		p.spike.note("FBMessage", "", "")
 	case *events.LoggedOut: // the phone removed the link: forget the chat too
 		p.spike.note("LoggedOut", "", "")
 		if err := p.spike.forgetPeer(); err != nil {
@@ -128,7 +142,11 @@ func convert(e *events.Message) incoming {
 		alt = info.RecipientAlt
 	}
 	m := incoming{ID: info.ID, Chat: info.Chat.ToNonAD().String(), Alt: alt.ToNonAD().String(),
-		Sent: info.Timestamp, FromMe: info.IsFromMe, Group: info.IsGroup, Kind: "other"}
+		Sent: info.Timestamp, FromMe: info.IsFromMe, Group: info.IsGroup, Kind: "other",
+		Sender: info.Sender.ToNonAD().String()}
+	if info.DeviceSentMeta != nil {
+		m.SentTo = bare(info.DeviceSentMeta.DestinationJID)
+	}
 	m.Shape, m.QuotedID, m.Forwarded, _ = shapeOf(e)
 	switch {
 	case msg.GetProtocolMessage() != nil:
@@ -203,13 +221,7 @@ func (p *phone) Connect(ctx context.Context) error {
 	}
 }
 
-func (p *phone) Own() []string {
-	own := []string{p.client.Store.GetJID().ToNonAD().String()}
-	if lid := p.client.Store.GetLID(); !lid.IsEmpty() {
-		own = append(own, lid.ToNonAD().String())
-	}
-	return own
-}
+func (p *phone) Own() []string { return ownIDs(p.client.Store) }
 
 func (p *phone) NewID() string { return p.client.GenerateMessageID() }
 

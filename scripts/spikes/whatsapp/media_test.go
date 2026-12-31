@@ -93,7 +93,7 @@ func TestDownloadUsesAnUnlinkedFile(t *testing.T) {
 
 func TestDownloadErrorTextIsNotRecorded(t *testing.T) {
 	s, _ := start(t, t.TempDir(), true)
-	s.message(incoming{ID: "A", Chat: fakeSelf, Kind: "other", FromMe: true, fetch: func(context.Context, *os.File) error {
+	s.message(incoming{ID: "A", Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, Kind: "other", FromMe: true, fetch: func(context.Context, *os.File) error {
 		return errors.New("GET https://host/MARKER?hash=MARKER failed")
 	}})
 	s.downloads.Wait()
@@ -108,7 +108,7 @@ func TestDownloadWaitsAndStopEndsTheWait(t *testing.T) {
 	fetch := func(context.Context, *os.File) error { at = time.Now(); return nil }
 	begin := time.Now()
 	s.downloadAfter = 50 * time.Millisecond
-	s.message(incoming{ID: "A", Chat: fakeSelf, FromMe: true, fetch: fetch})
+	s.message(incoming{ID: "A", Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true, fetch: fetch})
 	s.downloads.Wait()
 	if at.Sub(begin) < s.downloadAfter {
 		t.Errorf("downloaded after %v", at.Sub(begin))
@@ -116,7 +116,7 @@ func TestDownloadWaitsAndStopEndsTheWait(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	stop()
 	s.ctx, s.downloadAfter, at = ctx, time.Hour, time.Time{}
-	s.message(incoming{ID: "B", Chat: fakeSelf, FromMe: true, fetch: fetch})
+	s.message(incoming{ID: "B", Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true, fetch: fetch})
 	s.downloads.Wait()
 	if got := results(t, s); !at.IsZero() || !strings.Contains(got, `"result":"cancelled"`) {
 		t.Errorf("fetched at %v:\n%s", at, got)
@@ -150,7 +150,7 @@ func TestEachMadeFileIsWhatItSays(t *testing.T) {
 func TestNoDownloadStartsWhileTheProgramCloses(t *testing.T) {
 	s, _ := start(t, t.TempDir(), true)
 	release := make(chan struct{})
-	s.message(incoming{ID: "A", Chat: fakeSelf, FromMe: true,
+	s.message(incoming{ID: "A", Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true,
 		fetch: func(context.Context, *os.File) error { <-release; return nil }})
 	done := make(chan struct{})
 	go func() { s.finishDownloads(); close(done) }()
@@ -160,7 +160,7 @@ func TestNoDownloadStartsWhileTheProgramCloses(t *testing.T) {
 		s.mu.Unlock()
 	}
 	fetched := false
-	s.message(incoming{ID: "B", Chat: fakeSelf, FromMe: true,
+	s.message(incoming{ID: "B", Chat: fakeSelf, Sender: fakeSelf, SentTo: fakeSelf, FromMe: true,
 		fetch: func(context.Context, *os.File) error { fetched = true; return nil }})
 	select {
 	case <-done:
