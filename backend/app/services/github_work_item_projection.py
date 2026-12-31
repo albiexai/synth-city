@@ -211,6 +211,7 @@ class _WorkItemAuthorityProjection(NamedTuple):
     active_revision: GithubAttemptScopeRevision | None
     pending_approval: GithubApprovalRequest | None
     pending_revision: GithubAttemptScopeRevision | None
+    approved_continuation: GithubAttemptScopeRevision | None
     revision_count: int
     failed_head_count: int
     display_state: WorkItemDisplayState | None
@@ -274,6 +275,10 @@ async def _load_work_item_authority(
             active_revision = revision_by_attempt.get(
                 (item.id, item.dispatch_nonce, item.active_scope_revision)
             )
+        approved = approved_by_attempt.get((item.id, item.dispatch_nonce)) if item.dispatch_nonce is not None else None
+        # A settled baseline can remain selected while its successor awaits delivery.
+        approved_continuation = (approved if approved is not None and approved.origin_kind == "continuation"
+                                 and approved.revision > item.active_scope_revision else None)
         pending_approval = approval_by_item.get(item.id)
         pending_revision = None
         if (
@@ -282,11 +287,12 @@ async def _load_work_item_authority(
         ):
             pending_revision = revision_by_id.get(pending_approval.scope_revision_id)
         elif active_revision is None and item.dispatch_nonce is not None:
-            pending_revision = approved_by_attempt.get((item.id, item.dispatch_nonce))
+            pending_revision = approved
         projections[item.id] = _WorkItemAuthorityProjection(
             active_revision=active_revision,
             pending_approval=pending_approval,
             pending_revision=pending_revision,
+            approved_continuation=approved_continuation,
             display_state=display_states.get(item.id),
             revision_count=(
                 revision_count_by_attempt.get((item.id, item.dispatch_nonce), 0)

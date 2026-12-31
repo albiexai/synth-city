@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from enum import Enum
 
+from app.services import end_times
 from app.services.github_coordination_service import external_hold_code
 from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_recovery_gate import GithubRecoveryOnlyAttempt, configured_recovery_only_attempt
@@ -46,11 +47,26 @@ def operator_checkpoint_required(item, revision) -> bool:
             and revision.recovery_checkpoint_stage in _OPERATOR_CHECKPOINTS)
 
 
+def _current_continuation(item, revision, now: datetime) -> bool:
+    return (_bound_revision(item, revision) and revision.origin_kind == "continuation"
+            and revision.originating_escalation_reason == item.escalation_reason
+            and revision.owner_slot_id == item.owner_slot_id
+            and (revision.expires_at is None or revision.expires_at > now))
+
+
+def approved_continuation_awaits_delivery(item, pending, revision, hold: str | None, *, now: datetime) -> bool:
+    """The public host wait applies only while a current approved delivery can proceed."""
+    return (item.dispatch_status == "escalated" and hold is None
+            and item.escalation_reason not in _OPERATOR_STOPS
+            and _current_continuation(item, revision, end_times.open_after(now))
+            and revision.status == "approved" and pending is None
+            and revision.recovery_checkpoint_stage in {None, "ack_open"}
+            and revision.delivery_message_id is None and revision.delivered_at is None
+            and revision.acknowledged_at is None)
+
+
 def _continuation_step(item, pending, revision, now: datetime) -> StoppedAttemptStep | None:
-    if (not _bound_revision(item, revision) or revision.origin_kind != "continuation"
-            or revision.originating_escalation_reason != item.escalation_reason
-            or revision.owner_slot_id != item.owner_slot_id
-            or (revision.expires_at is not None and revision.expires_at <= now)):
+    if not _current_continuation(item, revision, now):
         return None
     stage = revision.recovery_checkpoint_stage
     if (stage in {None, "decision_open"} and revision.status == "proposed"
