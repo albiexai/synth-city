@@ -648,6 +648,18 @@ it('shows a team with another Supervisor as taken and starts on a free one', asy
   await waitFor(() => expect(writes(calls)[0]?.body).toMatchObject({ preset_id: 11, scope_id: 31 }))
 })
 
+it('offers no form when another Supervisor has each of your teams', async () => {
+  serve({ rows: [], teams: [bound(7, 'Night watch', { taken: true }), bound(11, 'Fallback', { taken: true })] })
+  const actor = show()
+
+  await actor.click(await screen.findByRole('button', { name: 'Launch' }))
+  const dialog = await screen.findByRole('dialog')
+
+  await waitFor(() => expect(dialog).toHaveTextContent('Core team (taken: Night watch), Docs team (taken: Fallback)'))
+  expect(within(dialog).queryByLabelText('Team')).toBeNull()
+  expect(within(dialog).getByRole('button', { name: 'Launch' })).toBeDisabled()
+})
+
 it('offers only the teams you direct, and says so when there is none', async () => {
   auth.canAct = () => false
   serve({ rows: [] })

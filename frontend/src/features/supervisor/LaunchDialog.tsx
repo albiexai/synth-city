@@ -71,6 +71,13 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
   const retiredMode = modes.length > 0 && mode === undefined ? chosenMode : undefined
   const ready = presetId !== null && chosenScope !== undefined && unavailablePreviousModel === null && retiredMode === undefined
 
+  // Why there is no form: there is no team to launch for.
+  const noTeam = teams.length === 0
+    ? loading ? 'Reading your teams…' : 'You are not a Director of any team yet, so there is nothing to launch for.'
+    : free.length === 0
+      ? `Each team that you direct has another Supervisor: ${teams.map((team) => `${team.name} (taken: ${team.takenBy})`).join(', ')}. A Director changes that on the team page.`
+      : null
+
   async function submit() {
     if (!ready) return
     setRefusal(null)
@@ -85,15 +92,13 @@ export function LaunchDialog({ teams, initial, loading, busy, onSubmit, onClose 
           <DialogTitle>Launch your Supervisor</DialogTitle>
           <DialogDescription>It runs on this factory with the harness and model you choose.</DialogDescription>
         </DialogHeader>
-        {teams.length === 0 ? <p role="status" className="text-sm text-muted-foreground">{loading ? 'Reading your teams…' : 'You are not a Director of any team yet, so there is nothing to launch for.'}</p> : (
+        {noTeam ? <p role="status" className="text-sm text-muted-foreground">{noTeam}</p> : (
           <div className="space-y-3 text-sm font-medium">
             <label className="block">Team
               <select className={FIELD} value={presetId ?? ''} onChange={(event) => { setChosenTeam(Number(event.target.value)); setScopeId(null); setSelectedModel(null) }}>
-                {free.length === 0 && <option value="">No free team</option>}
                 {teams.map((team) => <option key={team.id} value={team.id} disabled={team.takenBy !== undefined}>{team.takenBy === undefined ? team.name : `${team.name} (taken: ${team.takenBy})`}</option>)}
               </select>
             </label>
-            {free.length === 0 && <p role="status" className="text-xs font-normal text-muted-foreground">Each of your teams has another Supervisor. A Director changes that on the team page.</p>}
             <label className="block">Repository
               <select className={FIELD} value={chosenScope?.id ?? ''} disabled={repositories.length === 0} onChange={(event) => setScopeId(Number(event.target.value))}>
                 {repositories.length === 0 && <option value="">{scopes.data ? 'This team has no repository' : 'Reading the repositories…'}</option>}
