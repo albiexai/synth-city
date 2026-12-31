@@ -20,6 +20,7 @@ from sqlalchemy import delete, select
 
 from app.database import AsyncSessionLocal
 from app.models.database import HostHold, HostLevel, HostReading
+from app.services import host_settings
 from app.services.host_monitoring_storage import prepare_host_monitoring_start, prune_host_readings
 from app.services.conversation.tasks import stop_if_cancelled
 from app.services.host_reader import STALE_SECONDS
@@ -30,8 +31,6 @@ from app.services.operations_health_service import HostStart, operations_health_
 logger = logging.getLogger(__name__)
 
 GIB = 1024**3
-# A level starts below the number of bytes or below the share, whichever is less. Files have only the share.
-LIMITS = (("critical", 5 * GIB, 3), ("warning", 20 * GIB, 10))  # level, bytes, percent; the worst first
 BETTER_SECONDS = 300  # a level ends, or steps down, after this long with better readings only
 FIRST_READ_SECONDS = 20.0  # the longest time that the start of the controller waits for the restore and the host
 QUEUE_SECONDS = 600.0  # rounds that are not stored yet are kept and tried again for this long
@@ -46,9 +45,12 @@ def _now() -> datetime:
 
 
 def levels_of(space: Space) -> dict[str, str]:
-    """The level of each condition that a known reading shows."""
+    """A level starts below the configured bytes or share, whichever is less. Files have only the share."""
     found = {}
-    for level, free_bytes, percent in reversed(LIMITS):  # a worse level replaces the warning
+    policy = host_settings.current()
+    limits = (("warning", policy.free_warning_gib * GIB, policy.free_warning_percent),
+              ("critical", policy.free_critical_gib * GIB, policy.free_critical_percent))
+    for level, free_bytes, percent in limits:  # a worse level replaces the warning
         if space.free_bytes < min(free_bytes, space.total_bytes * percent / 100):
             found["free_space"] = level
         if space.total_files and space.free_files * 100 < space.total_files * percent:
@@ -106,8 +108,10 @@ class HostLevels:
 
     def holds(self) -> Holds:
         """What holds new work. It asks no database. While `restoring`, more holds can still come."""
+        policy = host_settings.current()
         return Holds(self._restoring, frozenset(
-            key for key, level in self._levels.items() if level.level == "critical" and level.read_at))
+            key for key, level in self._levels.items() if level.level == "critical" and level.read_at
+            and getattr(policy, f"hold_{key[1]}", True)))
 
     def observe(self, readings: tuple[DiskReading, ...]) -> None:
         """Take one round of the reader, empty when it failed. An unknown reading starts no level and ends none."""
@@ -267,10 +271,11 @@ class HostLevels:
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
             await db.execute(delete(HostLevel).where(HostLevel.factory_id == factory_id))
             await db.execute(delete(HostHold).where(HostHold.factory_id == factory_id))
+            policy = host_settings.current()
             for (disk, reason), level in levels.items():
                 db.add(HostLevel(factory_id=factory_id, source_key=disk, reason=reason, level=level.level,
                                  started_at=level.started_at, start_id=level.start_id))
-                if level.level == "critical" and level.read_at:
+                if level.level == "critical" and level.read_at and getattr(policy, f"hold_{reason}", True):
                     db.add(HostHold(factory_id=factory_id, disk_key=disk, reason=reason,
                                     started_at=level.started_at, last_read_at=level.read_at))
             db.add_all(HostReading(factory_id=factory_id, **reading) for reading in readings)

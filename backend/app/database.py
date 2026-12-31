@@ -1984,5 +1984,8 @@ async def init_db() -> None:
             async with AsyncSession(engine) as db, db.begin():
                 await supersede_stale_revisions_at_upgrade(db)
         # #1243: once, at the first start of this version, the teams that get a campaign on upgrade.
+        from app.services import host_settings
+
         async with AsyncSession(engine, expire_on_commit=False) as db:
             await install_campaign_upgrade(db)
+            await host_settings.load(db)

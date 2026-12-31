@@ -32,6 +32,9 @@ SHARE_LIMIT = timedelta(seconds=40)  # Slack answers after it has processed and 
 SEEN_LIMIT = timedelta(seconds=10)  # for the whole search. A share was not shown after 0.3 seconds, but after 0.9.
 SEEN_PAUSE = timedelta(seconds=1)
 HISTORY_PAGES = 5
+HISTORY_PAGE = 100  # messages
+# The subtypes of a message that a person writes. Each one has the id of its own time.
+_WRITTEN = (None, "file_share", "thread_broadcast", "me_message")
 PART_EVENT = "synth_city_part"
 TOKEN_REFUSED = frozenset({"invalid_auth", "account_inactive", "token_revoked", "not_allowed_token_type"})
 _NOT_ACCEPTED = frozenset({"no_connection", "ratelimited", "rate_limited"})  # Slack has two names for it
@@ -46,7 +49,9 @@ _KNOWN = TOKEN_REFUSED | _NOT_ACCEPTED | _UNCLEAR | {
 _FILES = "https://files.slack.com/"  # With the slash, nothing can follow the name of the host.
 _FILE_ID = re.compile(r"[A-Z0-9]{1,40}")
 # Only the factory's exact date syntax can be restored after escaping a notice.
-_NOTICE_DATE = re.compile(r"&lt;(!date\^-?[0-9]{1,14}\^\{time\}\|(?:[01][0-9]|2[0-3]):[0-5][0-9] UTC)&gt;")
+_NOTICE_DATE = re.compile(
+    r"&lt;(!date\^-?[0-9]{1,14}\^(?:\{date_short\} )?\{time\}\|"
+    r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2} )?(?:[01][0-9]|2[0-3]):[0-5][0-9] UTC)&gt;")
 _T = TypeVar("_T")
 
 
@@ -73,6 +78,21 @@ class SlackFile:
     size: int
     kind: FileKind  # as Slack says. The bytes must agree.
     address: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Listed:
+    """A message of a chat's history, without its content."""
+
+    ts: str
+    sent_at: datetime
+    sender: str | None  # the person of this workspace who wrote it; None for anything else
+    has_replies: bool
+
+
+def _ts(at: datetime) -> str:
+    seconds, rest = divmod(at - datetime(1970, 1, 1), timedelta(seconds=1))
+    return f"{seconds}.{rest.microseconds:06}"
 
 
 def _rate_limited(answer: httpx.Response) -> SlackError:
@@ -229,6 +249,34 @@ class SlackClient:
         except (SlackError, TimeoutError):
             pass
         return None
+
+    async def history(
+        self, channel: str, *, oldest: datetime, latest: datetime, cursor: str = "", thread: str | None = None,
+    ) -> tuple[list[Listed], str]:
+        """One page of the chat, or of one thread, and the cursor of the next page. ``SlackError`` when not read."""
+        fields = {"channel": channel, "limit": str(HISTORY_PAGE), "oldest": _ts(oldest), "latest": _ts(latest)}
+        if thread:
+            fields["ts"] = thread
+        if cursor:
+            fields["cursor"] = cursor
+        team = (self._identity or await self.auth_test()).team_id
+        body = await self._call(
+            "conversations.replies" if thread else "conversations.history", self._bot_token, **fields)
+        messages, more = body.get("messages"), body.get("response_metadata")
+        if not isinstance(messages, list):
+            raise SlackError("no_clear_answer")
+        listed = []
+        for message in messages:
+            sent_at = _time_of(message.get("ts")) if isinstance(message, dict) else None
+            if sent_at is None:
+                continue
+            user, replies = message.get("user"), message.get("reply_count")
+            person = (not message.get("bot_id") and message.get("subtype") in _WRITTEN
+                      and message.get("user_team") in (None, team) and isinstance(user, str))
+            listed.append(Listed(message["ts"], sent_at, user if person else None,
+                                 type(replies) is int and replies > 0))
+        cursor = more.get("next_cursor") if isinstance(more, dict) else None
+        return listed, cursor if isinstance(cursor, str) else ""
 
     async def file_info(self, file_id: str, *, owner: str) -> SlackFile:
         """The file that this user put into the chat. ``SlackError`` when it may not or cannot be loaded."""

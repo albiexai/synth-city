@@ -1182,6 +1182,15 @@ class FactoryInstance(Base):
     instance_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
 
 
+class HostPolicyOverride(Base):
+    """Only values explicitly set by an admin; other settings inherit configuration."""
+
+    __tablename__ = "host_monitoring_policy"
+
+    factory_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    values: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class HostReading(Base):
     """A sample from a disk or another host signal. Times are stored in UTC."""
 

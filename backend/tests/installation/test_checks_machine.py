@@ -559,3 +559,21 @@ async def test_a_quick_start_has_a_supervisor_server_with_plain_tmux(
         machine.layout.layout.mode = mode
         row = await check(machine, "permissions.tmux_socket_reachable")
         assert (row.state, row.summary) == ("unknown", "The tmux server could not be reached")
+
+
+@pytest.mark.asyncio
+async def test_installation_memory_effective_policy(machine, monkeypatch):
+    from app.config import Settings
+    from app.services import host_settings
+
+    machine.settings = Settings(_env_file=None, github_min_available_memory_mb=3500)
+    monkeypatch.setattr(host_settings, "_overrides", {})
+    monkeypatch.setattr(resources, "_memory_mib", lambda: 3600)
+    result = await check(machine, "resources.memory")
+    assert result.state == "pass" and result.evidence["threshold_MiB"] == "3500"
+    monkeypatch.setattr(host_settings, "_overrides", {"memory_min_mb": 4000, "hold_memory": False})
+    result = await check(machine, "resources.memory")
+    assert result.state == "warn" and result.evidence["threshold_MiB"] == "4000"
+    assert result.evidence["hold_new_work"] == "false" and "hold disabled" in result.summary
+    monkeypatch.setattr(resources, "_memory_mib", lambda: 4100)
+    assert (await check(machine, "resources.memory")).state == "pass"

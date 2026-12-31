@@ -2,7 +2,7 @@
 
 Each call is one transaction under the policy lock. The channel confirms receipt only after the call has returned.
 """
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
@@ -14,9 +14,10 @@ from sqlalchemy.orm import aliased
 
 from app.models.database import ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage
 from app.services.conversation import limits, signals
+from app.services.conversation.authority import resolve_link
 from app.services.conversation.images import images_available, images_in_a_day
 from app.services.conversation.links import is_code_text, redeem_code, users_supervisors
-from app.services.conversation.notices import notify
+from app.services.conversation.notices import missed_notice, notify
 from app.services.conversation.outbound import enqueue, lock_transaction
 from app.services.conversation.states import move
 from app.services.conversation.store import add_message, guarded_write
@@ -232,6 +233,75 @@ async def receive(db: AsyncSession, event: InboundEvent, *, now: datetime) -> In
         if event.images:
             signals.wake_loader()
     return result
+
+
+# A message that never came, and that no notice has counted yet. Internal: the second one is of a chat read in part.
+_UNTOLD, _UNTOLD_PART = "missed_untold", "missed_untold_part"
+
+
+async def _proved_link(
+    db: AsyncSession, link_id: int, proved: Callable[[ConversationLink], bool], now: datetime,
+) -> ConversationLink | None:
+    if isinstance(await resolve_link(db, link_id, now=now), str):
+        return None
+    link = await db.get_one(ConversationLink, link_id, populate_existing=True)
+    return link if proved(link) else None
+
+
+async def unstored(db: AsyncSession, link_id: int, found: Sequence[tuple[str, datetime]]) -> list:
+    """The messages without a row, read without the lock. ``store_missed`` looks again."""
+    link = await db.get_one(ConversationLink, link_id)
+    table = ConversationMessage
+    known = set(await db.scalars(select(table.external_message_id).where(
+        table.channel == link.channel, table.account_key == link.account_key, table.chat_key == link.chat_key,
+        table.external_message_id.in_([message_id for message_id, _ in found]))))
+    return [entry for entry in found if entry[0] not in known]
+
+
+async def store_missed(
+    db: AsyncSession, link_id: int, group: Sequence[tuple[str, datetime]], *, partial: bool,
+    proved: Callable[[ConversationLink], bool], now: datetime,
+) -> bool:
+    """Store these messages that never came, so that none is delivered. Then commit. False: the link is not valid."""
+    async with _transaction(db):
+        if (link := await _proved_link(db, link_id, proved, now)) is None:
+            return False
+        for message_id, sent_at in group:
+            event = InboundEvent(
+                channel=link.channel, account_key=link.account_key, chat_key=link.chat_key,
+                sender_key=link.sender_key, sender_alt_key=link.sender_alt_key, external_message_id=message_id,
+                sent_at=sent_at, content_kind="other", entry_method="unknown", text=None)
+            if await _known(db, event) is None and not await _sent_before_link(db, link, sent_at):
+                # As any message, it can take a "yes" back.
+                await _store(db, link, event, state="failed", reason=_UNTOLD_PART if partial else _UNTOLD, now=now)
+    return True
+
+
+async def tell_missed(
+    db: AsyncSession, link_id: int, *, partial: bool, oldest: datetime,
+    proved: Callable[[ConversationLink], bool], now: datetime,
+) -> int:
+    """Tell the owner once how many stored messages no notice has counted, and mark them as told. Then commit.
+
+    Some can be from a search that stopped. "At least": a chat was read in part, or a row is from before this
+    search's time, so there can be more.
+    """
+    async with _transaction(db):
+        if (link := await _proved_link(db, link_id, proved, now)) is None:
+            return 0
+        table = ConversationMessage
+        untold = (
+            table.link_id == link.id, table.channel == link.channel, table.account_key == link.account_key,
+            table.chat_key == link.chat_key, table.direction == "in", table.state == "failed",
+            table.state_reason.in_((_UNTOLD, _UNTOLD_PART)))
+        count, first, last, in_part = (await db.execute(select(
+            func.count(), func.min(table.sent_at), func.max(table.sent_at),
+            func.count().filter(table.state_reason == _UNTOLD_PART)).where(*untold))).one()
+        if count:
+            body = missed_notice(count, first, last, at_least=partial or bool(in_part) or first < oldest)
+            await enqueue(db, link, kind="notice", body=body, now=now)
+            await db.execute(update(table).where(*untold).values(state_reason="not_connected"))
+    return count
 
 
 async def _change(db: AsyncSession, given: InboundEvent, change: Change, now: datetime) -> int | None:

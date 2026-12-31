@@ -2798,6 +2798,39 @@ async def test_a_changed_binding_keeps_the_later_revision_stopped_and_says_why(d
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["base_approval", "base_decision_mail"])
+async def test_an_ended_amendment_stops_active_work_without_a_pull_request(db, healthy_attempt, binding):
+    a = healthy_attempt
+    a.scope.max_scope_amendments = a.scope.max_scope_amendment_requests = 9
+    a.scope.max_continuation_revisions = a.scope.max_continuation_failed_heads = 19
+    a.base, a.base_approval = await _first_plan_amendment(db, a)
+    await approve_and_activate_revision(db, a, a.base, a.base_approval)
+    await db.refresh(a.item)
+    assert a.item.pr_number is None and a.base.status == "active"
+    revision, request = await _request_another(db, a)
+    await _change_binding(db, a, binding)
+    await _end_unacknowledged(db, a, revision, request, "withdrawn")
+    client = _HoldClient(pull=a.pull)
+    client.get_pull = AsyncMock(side_effect=AssertionError("no PR to read"))
+    await _poll(db, a, client)
+    assert a.item.ack_received_at is None and a.item.dispatch_status == "dispatched"
+    assert "Work is stopped: scope amendment revision 2 was superseded." in a.item.status_note
+    assert "revision 1 is not an approved and acknowledged revision" in a.item.status_note
+    noted_at = a.item.updated_at
+    await _poll(db, a, client)
+    assert a.item.updated_at == noted_at
+    if binding == "base_approval":
+        a.base_approval.status = "approved"
+    else:
+        (await db.get(MailMessage, a.base_approval.decision_message_id)).decision = "approved"
+    await db.commit()
+    await _poll(db, a, client)
+    assert a.item.ack_received_at is not None and "earlier approval is valid again" in a.item.status_note
+    client.get_pull.assert_not_awaited()
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
 async def test_an_amendment_stored_before_the_upgrade_stays_stopped(db, healthy_attempt, monkeypatch):
     a = healthy_attempt
     client = await _on_a_later_revision(db, a, monkeypatch)
@@ -2821,9 +2854,29 @@ async def test_the_merge_gate_reads_the_proof_of_a_later_revision_again(db, heal
     await _end_unacknowledged(db, a, *await _request_another(db, a))
     assert await github_verification_service._approval_gate_reason(db, a.scope, a.item) is None
     await _change_binding(db, a, binding)
-    assert await github_verification_service._approval_gate_reason(db, a.scope, a.item) is not None
+    reason = await github_verification_service._approval_gate_reason(db, a.scope, a.item)
+    assert reason is not None and BINDINGS[binding] in reason
     await _poll(db, a, client)
     assert a.item.dispatch_status != "merged" and client.merge_calls == 0
+    if binding == "owner":
+        assert "Waiting for reviewer acceptance" in a.item.status_note
+    else:
+        assert reason in a.item.status_note
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_a_missing_restored_merge_fence_keeps_its_refusal_on_the_item(db, healthy_attempt, monkeypatch):
+    a = healthy_attempt
+    client = await _on_a_later_revision(db, a, monkeypatch)
+    await _end_unacknowledged(db, a, *await _request_another(db, a))
+    with monkeypatch.context() as patch:
+        patch.setattr(github_verification_service, "_restored_merge_fence", AsyncMock(return_value=None))
+        await _poll(db, a, client)
+        assert a.item.dispatch_status == "ready_for_review" and client.merge_calls == 0
+        assert "the exact-head acceptance could not be verified" in a.item.status_note
+    await _poll(db, a, client)
+    assert a.item.dispatch_status == "merged" and client.merge_calls == 1
 
 
 async def _accept_head(db, a, reviewed=0, verdict="accepted"):
@@ -2896,6 +2949,8 @@ async def test_the_restored_authority_is_the_last_check_before_the_merge(db, hea
     assert len(calls) == 2 and client.merge_calls == 0 and a.item.dispatch_status == "ready_for_review"
     attempt = (await db.execute(select(GithubMergeAttempt))).scalar_one()
     assert (attempt.status, attempt.reason) == ("refused", "hold" if change == "hold" else "authority_changed")
+    if change != "hold":
+        assert "Restored approval blocks merge:" in a.item.status_note
 
 
 @pytest.mark.invariant
