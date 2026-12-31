@@ -116,14 +116,14 @@ async def add_team(session, supervisor=None, *, autonomy=False, work=None):
         return SimpleNamespace(id=team.id, leader=slots[0].id, builder=slots[1].id)
 
 
-async def answer(session, slot_id, at, *, inbox=True, seen=None, **fields):
+async def answer(session, slot_id, at, *, inbox=True, **fields):
     """The agent of the slot registers a new Mail session, and reads its inbox."""
     async with session.begin() as db:
         member = await db.scalar(select(MailTeamMember).where(MailTeamMember.team_slot_id == slot_id))
         db.add(MailAgentSession(**{
             "member_id": member.id, "provider": "claude-code", "source": "mcp", "session_key": uuid4().hex,
             "pid": os.getpid(), "team_preset_id": member.team_preset_id, "team_slot_id": slot_id,
-            "last_seen_at": seen or at, **fields}))
+            "last_seen_at": at, **fields}))
         if inbox:
             member.last_inbox_checked_at = at
 
@@ -138,6 +138,11 @@ async def run(session, host):
 
 async def started(session):
     return [row.started_at for row in await rows(session, HostGapTeam, HostGapTeam.gap_id, HostGapTeam.preset_id)]
+
+
+async def reminders(session):
+    return [row.payload["gap_id"] for row in await rows(session, MailMessage)
+            if row.payload["notice"] == "host_team_not_started"]
 
 
 OUTAGES = {
@@ -242,16 +247,35 @@ async def test_a_restart_with_an_old_note_or_a_wrong_clock(away_db, host, second
     assert (gap.kind, gap.ended_at - gap.started_at) == ("computer", away)
 
 
-async def test_unreadable_clocks_record_nothing(away_db, host, monkeypatch, tmp_path):
+@pytest.mark.parametrize(("outage", "new_controller", "reasons"), [
+    (lambda host: None, False, []), (lambda host: host.sleep(HOUR), False, ["sleep"]),
+    (lambda host: host.run(HOUR), True, ["controller"]), (lambda host: host.restart(HOUR), True, ["computer"]),
+], ids=["no outage", "sleep", "stop of the controller", "restart of the computer"])
+async def test_checks_without_clocks_are_no_outage_and_hide_none(
+        away_db, host, monkeypatch, tmp_path, outage, new_controller, reasons):
     session, _ = away_db
+    await add_team(session, 6)
     monkeypatch.setattr(module, "BOOT_ID", tmp_path / "missing")
-    controller = TimeAway(session, lambda: module.read_clocks() if hidden else host())
     hidden = False
-    await controller.check()
+
+    def clocks():
+        return module.read_clocks() if hidden else host()
+
+    controller = await run(session, clocks)
+    outage(host)
+    controller = TimeAway(session, clocks) if new_controller else controller
     hidden = True
-    await controller.check()
-    await TimeAway(session, module.read_clocks).check()
+    for _ in range(10):
+        host.run(30)
+        await controller.check()
     assert not await rows(session, HostGap)
+    hidden = False
+    host.run(30)
+    for _ in range(2):
+        await controller.check()
+    gaps = await rows(session, HostGap)
+    assert [gap.kind for gap in gaps] == reasons and len(await rows(session, MailMessage)) == len(reasons)
+    assert all(abs((gap.ended_at - gap.started_at).total_seconds() - HOUR) <= 330 for gap in gaps)
 
 
 async def test_a_database_that_fails_is_no_outage_and_loses_none(away_db, host):
@@ -323,7 +347,6 @@ STARTS = {
     "one did not read its inbox": ("verifying", lambda *args: _both_but(*args, inbox=False), False),
     "one ended again": ("verifying", lambda *args: _both_but(*args, pid=2**30), False),
     "one was closed": ("verifying", lambda *args: _both_but(*args, closed_at=datetime(2027, 1, 1)), False),
-    "one session is old": ("verifying", lambda *args: _both_but(*args, seen=datetime(2026, 12, 31, 11)), False),
     "both": ("dispatched", _both_but, True),
     "the Leader, and no open work": ("merged", _leader, True),
 }
@@ -343,6 +366,52 @@ async def test_a_team_is_started_when_the_leader_and_each_agent_with_work_answer
     host.run(30)
     await controller.check()
     assert await started(session) == [host.now.wall if complete else None, None]
+
+
+@pytest.mark.parametrize("evidence", ["session", "inbox"])
+async def test_an_answer_from_before_the_restart_never_counts(away_db, host, evidence):
+    """The clock is set back, so the old times look new. An old session can look alive: its process ID is used again."""
+    session, _ = away_db
+    team = await add_team(session, 6, work="dispatched")
+    await _both_but(session, team, host.now.wall)
+    await run(session, host)
+    host.restart(-HOUR)
+    controller = await run(session, host)
+    assert await started(session) == [None]
+    host.run(30)
+    if evidence == "session":
+        await _both_but(session, team, host.now.wall, inbox=False)
+    else:
+        async with session.begin() as db:
+            await db.execute(update(MailTeamMember).values(last_inbox_checked_at=host.now.wall))
+    await controller.check()
+    assert await started(session) == [None]
+    host.set_clock(-HOUR)
+    await _both_but(session, team, host.now.wall)
+    await controller.check()
+    assert await started(session) == [host.now.wall]
+
+
+@pytest.mark.parametrize("work", [None, "dispatched"], ids=["no work", "open work"])
+@pytest.mark.parametrize("change", [
+    lambda team, on: update(AgentTeamPreset).values(leader_slot_id=team.leader if on else None),
+    lambda team, on: update(AgentTeamSlot).where(AgentTeamSlot.id == team.leader).values(enabled=on),
+], ids=["not assigned", "disabled"])
+async def test_a_team_without_a_leader_is_not_started(away_db, host, change, work):
+    session, _ = away_db
+    team = await add_team(session, 6, work=work)
+    async with session.begin() as db:
+        await db.execute(change(team, False))
+    await run(session, host)
+    host.restart(HOUR)
+    controller = await run(session, host)
+    await _both_but(session, team, host.now.wall)
+    await controller.check()
+    assert await started(session) == [None]
+    async with session.begin() as db:
+        await db.execute(change(team, True))
+    await controller.check()
+    assert await started(session) == [host.now.wall]
 
 
 async def test_after_two_restarts_only_an_answer_after_the_last_one_counts(away_db, host):
@@ -367,30 +436,48 @@ async def test_after_two_restarts_only_an_answer_after_the_last_one_counts(away_
     assert len(await rows(session, MailMessage)) == 2  # one for each restart
 
 
-@pytest.mark.parametrize(("team", "answers", "reminders"), [
+@pytest.mark.parametrize(("team", "answers", "expected"), [
     ({"autonomy": True}, False, 1), ({"work": "dispatched"}, False, 1), ({}, False, 0), ({"work": "merged"}, False, 0),
     ({"autonomy": True}, True, 0), ({"autonomy": True, "supervisor": None}, False, 0),
 ], ids=["autonomy", "open work", "not in use", "work is done", "started", "no Supervisor"])
-async def test_one_more_message_after_24_hours(away_db, host, team, answers, reminders):
+async def test_one_more_message_after_24_hours(away_db, host, team, answers, expected):
     session, _ = away_db
     ids = await add_team(session, **{"supervisor": 6, **team})
     await run(session, host)
     host.restart(HOUR)
 
     async def told():
+        controller = await run(session, host)
         if answers:
             await answer(session, ids.leader, host.now.wall)
-        await run(session, host)
-        return sum(row.payload["notice"] == "host_team_not_started" for row in await rows(session, MailMessage))
+        await controller.check()
+        return len(await reminders(session))
 
     assert await told() == 0
     host.restart(24 * HOUR - 1)
     assert await told() == 0
     host.run(1)
-    assert await told() == reminders  # the second restart did not delay it
+    assert await told() == expected  # the second restart did not delay it
     for _ in range(2):
         host.restart(24 * HOUR)
-        assert await told() == reminders  # and further ones do not repeat it
+        assert await told() == expected  # and further ones do not repeat it
+
+
+@pytest.mark.parametrize("new_controller", [False, True], ids=["running", "new controller"])
+@pytest.mark.parametrize("seconds", [24 * HOUR, -HOUR], ids=["set forward", "set back"])
+async def test_a_changed_clock_does_not_move_the_24_hours(away_db, host, seconds, new_controller):
+    session, _ = away_db
+    await add_team(session, 6, autonomy=True)
+    await run(session, host)
+    host.restart(HOUR)
+    controller = await run(session, host)
+    for move, value, expected in ((host.run, 30, 0), (host.set_clock, seconds, 0), (host.sleep, 24 * HOUR - 31, 0),
+                                  (host.run, 1, 1)):
+        move(value)
+        controller = TimeAway(session, host) if new_controller else controller
+        for _ in range(2):
+            await controller.check()
+        assert len(await reminders(session)) == expected
 
 
 async def test_a_team_in_use_only_later_is_reminded_after_its_next_restart(away_db, host):
@@ -407,8 +494,7 @@ async def test_a_team_in_use_only_later_is_reminded_after_its_next_restart(away_
         async with session.begin() as db:  # its use is checked when the 24 hours are over, not later
             await db.execute(update(AgentTeamPreset).values(autonomy_enabled=True))
         await controller.check()
-        return [row.payload["gap_id"] for row in await rows(session, MailMessage)
-                if row.payload["notice"] == "host_team_not_started"]
+        return await reminders(session)
 
     assert await after_a_day() == []
     assert len(await after_a_day()) == 1

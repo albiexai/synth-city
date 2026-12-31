@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from itertools import groupby
@@ -37,7 +36,7 @@ SOURCE_KEY = "controller"
 INTERVAL_SECONDS = 30.0
 RECORD_SECONDS = 120  # a normal restart of the controller is shorter
 TELL_SECONDS = 300
-REMIND_AFTER = timedelta(hours=24)
+REMIND_SECONDS = 24 * 3600
 SUBJECT = "Time away"
 _WORDS = {"computer": "The computer of the factory restarted.", "sleep": "The computer of the factory slept.",
           "controller": "The controller of the factory did not run."}
@@ -54,11 +53,11 @@ class Gap(NamedTuple):
     reason: str
     before: Clocks
     after: Clocks
-    started_at: datetime
+    seconds: float
 
     @property
     def told(self) -> bool:
-        return self.reason == "computer" or self.after.boot - self.before.boot >= TELL_SECONDS
+        return self.reason == "computer" or self.seconds >= TELL_SECONDS
 
 
 def read_clocks() -> Clocks | None:
@@ -70,37 +69,43 @@ def read_clocks() -> Clocks | None:
         return None
 
 
-def find_gap(before: Clocks, after: Clocks) -> Gap | None:
+def find_gap(before: Clocks, after: Clocks, unread: int = 0) -> Gap | None:
+    """``unread``: the checks between the two that ran, but could not read the clocks."""
     if before.boot_id != after.boot_id:
         # The two boots share only the wall clock. The factory was at least away until this boot.
-        return Gap("computer", before, after, min(before.wall, after.wall - timedelta(seconds=after.boot)))
+        return Gap("computer", before, after, max((after.wall - before.wall).total_seconds(), after.boot))
     away = after.boot - before.boot
     jump = (after.wall - before.wall).total_seconds() - away
     if jump >= TELL_SECONDS:
         logger.warning("The wall clock jumped forward by %.0f seconds. This is not recorded as time away.", jump)
+    slept = away - (after.awake - before.awake)
+    # The controller ran at each unread check. Two intervals for each, because a busy computer makes them late.
+    away = max(slept, away - unread * 2 * INTERVAL_SECONDS)
     if away < RECORD_SECONDS:
         return None
-    slept = away - (after.awake - before.awake)
-    return Gap("sleep" if slept * 2 >= away else "controller", before, after, after.wall - timedelta(seconds=away))
+    return Gap("sleep" if slept * 2 >= away else "controller", before, after, away)
 
 
 class TimeAway:
     def __init__(self, sessions, clocks=read_clocks) -> None:
         self._sessions, self._clocks = sessions, clocks
-        self._first: Clocks | None = None  # of this controller, until it is compared with the stored note
+        self._first: tuple[Clocks, int] | None = None  # and the unread checks before; until compared with the note
         self._last: Clocks | None = None
+        self._unread = 0
+        self._earlier = 0.0  # The counter of elapsed seconds is this plus the seconds since the boot.
         self._unstored: list[Gap] = []
 
     async def check(self) -> None:
         """Note the clocks and store each gap once. A failure is logged, and the next check stores what is missing."""
         now = self._clocks()
         if now is None:
+            self._unread += 1
             return
         if self._last is None:
-            self._first = now
-        elif gap := find_gap(self._last, now):
+            self._first = now, self._unread
+        elif gap := find_gap(self._last, now, self._unread):
             self._unstored.append(gap)
-        self._last = now
+        self._last, self._unread = now, 0
         try:
             await self._store(now)
         except Exception:
@@ -111,40 +116,52 @@ class TimeAway:
             factory_id = await read_factory_instance_id(db)
             note = (HostReading.factory_id == factory_id, HostReading.kind == CLOCKS_KIND)
             if self._first is not None:
+                first, unread = self._first
                 stored = (await db.execute(select(HostReading.values, HostReading.observed_at).where(*note))).first()
                 if stored is not None:
                     values, wall = stored
                     before = Clocks(UUID(values["boot_id"]), values["boot"], values["awake"], wall)
-                    if gap := find_gap(before, self._first):
+                    self._earlier = values["earlier"]
+                    if gap := find_gap(before, first, unread):
                         self._unstored.insert(0, gap)
+                        if gap.reason == "computer":
+                            self._earlier += before.boot + gap.seconds - first.boot
                 self._first = None
                 if not self._unstored:
                     return  # a start without a gap changes nothing in the database (T-G2)
             await db.commit()  # SQLite does not wait for a busy database when a transaction reads and then writes
-            values = {"boot_id": str(now.boot_id), "boot": now.boot, "awake": now.awake}
+            values = {"boot_id": str(now.boot_id), "boot": now.boot, "awake": now.awake, "earlier": self._earlier}
             if not (await db.execute(update(HostReading).where(*note).values(
                     values=values, observed_at=now.wall))).rowcount:
                 db.add(HostReading(factory_id=factory_id, source_key=SOURCE_KEY, kind=CLOCKS_KIND,
                                    observed_at=now.wall, values=values))
             for gap in self._unstored:
                 await self._record(db, factory_id, gap)
-            await self._follow_teams(db, factory_id, now.wall)
+            await self._follow_teams(db, factory_id, now)
             await db.commit()
         self._unstored = []
 
     async def _record(self, db, factory_id: UUID, gap: Gap) -> None:
-        row = HostGap(factory_id=factory_id, kind=gap.reason, started_at=gap.started_at, ended_at=gap.after.wall,
-                      previous_boot_id=gap.before.boot_id, boot_id=gap.after.boot_id)
+        row = HostGap(factory_id=factory_id, kind=gap.reason, ended_at=gap.after.wall,
+                      started_at=gap.after.wall - timedelta(seconds=gap.seconds), boot_id=gap.after.boot_id,
+                      previous_boot_id=gap.before.boot_id)
         db.add(row)
         await db.flush()
+        inbox = {str(member): str(read) for member, read in await db.execute(
+            select(MailTeamMember.id, MailTeamMember.last_inbox_checked_at))}
+        sessions = (await db.execute(select(AgentTeamSlot.preset_id, MailAgentSession.id, MailAgentSession.last_seen_at)
+                    .join(AgentTeamSlot, AgentTeamSlot.id == MailAgentSession.team_slot_id)
+                    .where(MailAgentSession.source == "mcp", MailAgentSession.closed_at.is_(None)))).all()
         for team in (await db.scalars(select(AgentTeamPreset).order_by(AgentTeamPreset.id))).all():
             if gap.reason == "computer":  # sleep and a stop of the controller end no agent
-                db.add(HostGapTeam(gap_id=row.id, preset_id=team.id))
+                signs = {str(session): str(sign) for preset, session, sign in sessions if preset == team.id}
+                db.add(HostGapTeam(gap_id=row.id, preset_id=team.id, elapsed=self._earlier + gap.after.boot,
+                                   seen={"inbox": inbox, "sessions": signs}))
             if gap.told:
                 self._tell(db, "host_time_away", row, team)
         await db.flush()  # _follow_teams must see this restart: an answer from before it does not count
 
-    async def _follow_teams(self, db, factory_id: UUID, now: datetime) -> None:
+    async def _follow_teams(self, db, factory_id: UUID, now: Clocks) -> None:
         """Note which teams are started after a restart of the computer. After 24 hours, remind once of the others."""
         waiting = (await db.execute(
             select(HostGapTeam, HostGap, AgentTeamPreset).join(HostGap, HostGap.id == HostGapTeam.gap_id)
@@ -157,38 +174,40 @@ class TimeAway:
             owners = set(await db.scalars(select(GithubWorkItem.owner_slot_id).join(
                 TeamGithubScope, TeamGithubScope.id == GithubWorkItem.scope_id).where(
                 TeamGithubScope.preset_id == team.id, GithubWorkItem.dispatch_status.in_(_LIVE_ATTEMPT_STATUSES))))
-            if await self._answers(db, team, owners, since=rows[-1][1].ended_at):
+            if await self._answers(db, team, owners, rows[-1][0].seen):
                 for row, _, _ in rows:
-                    row.started_at = now
+                    row.started_at, row.seen = now.wall, {}
                 continue
             reminded = any(row.reminder == "sent" for row, _, _ in rows)
             for row, gap, _ in rows:
-                if row.reminder is None and now >= gap.ended_at + REMIND_AFTER:
+                if row.reminder is None and self._earlier + now.boot - row.elapsed >= REMIND_SECONDS:
                     needed = not reminded and (team.autonomy_enabled or bool(owners))
                     reminded |= needed
                     sent = needed and self._tell(db, "host_team_not_started", gap, team)
                     row.reminder = "sent" if sent else "not_needed"
 
-    async def _answers(self, db, team: AgentTeamPreset, owners: set, *, since: datetime) -> bool:
-        """The Leader and each owner of open work read their inbox after ``since``, and their session is connected.
+    async def _answers(self, db, team: AgentTeamPreset, owners: set, seen: dict) -> bool:
+        """The Leader and each owner of open work read their inbox since the restart, and their session is connected.
 
+        Both must differ from what was ``seen`` at the restart: the wall clock can be set, so its order proves nothing.
         A connected session alone is not enough: its heartbeat also comes while the agent waits at a sign-in.
         """
-        slots = list(await db.scalars(select(AgentTeamSlot.id).where(
-            AgentTeamSlot.preset_id == team.id, AgentTeamSlot.enabled.is_(True)).order_by(AgentTeamSlot.position)))
-        if not slots:
+        slots = set(await db.scalars(select(AgentTeamSlot.id).where(
+            AgentTeamSlot.preset_id == team.id, AgentTeamSlot.enabled.is_(True))))
+        if team.leader_slot_id not in slots:
             return False
-        leader = team.leader_slot_id if team.leader_slot_id in slots else slots[0]
-        sessions = defaultdict(list)
-        for session in await db.scalars(select(MailAgentSession).join(
+        needed = {team.leader_slot_id, *(owners & slots)}
+        now, answered = datetime.utcnow(), set()
+        for session, member in await db.execute(select(MailAgentSession, MailTeamMember).join(
                 MailTeamMember, MailTeamMember.id == MailAgentSession.member_id).where(
-                MailTeamMember.team_slot_id.in_(slots), MailTeamMember.last_inbox_checked_at >= since,
+                MailTeamMember.team_slot_id.in_(needed), MailTeamMember.last_inbox_checked_at.is_not(None),
                 MailAgentSession.team_slot_id == MailTeamMember.team_slot_id, MailAgentSession.source == "mcp",
-                MailAgentSession.last_seen_at >= since)):
-            sessions[session.team_slot_id].append(session)
-        now = datetime.utcnow()
-        return all(any(agent_mail_service._effective_status(session, now) == "connected" for session in sessions[slot])
-                   for slot in {leader, *(owners & set(slots))})
+                MailAgentSession.closed_at.is_(None))):
+            if (seen["inbox"].get(str(member.id)) != str(member.last_inbox_checked_at)
+                    and seen["sessions"].get(str(session.id)) != str(session.last_seen_at)
+                    and agent_mail_service._effective_status(session, now) == "connected"):
+                answered.add(session.team_slot_id)
+        return needed <= answered
 
     @staticmethod
     def _tell(db, notice: str, gap: HostGap, team: AgentTeamPreset) -> bool:
