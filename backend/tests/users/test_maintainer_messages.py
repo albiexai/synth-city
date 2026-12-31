@@ -16,6 +16,7 @@ from app.models.database import (
 )
 from app.services import maintainer_messages as messages
 from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_team_service import agent_team_service
 from app.services.conversation.worker import ConversationWorker
 from app.services.maintainer_caller import MAINTAINER_TOKEN_HEADER
 from app.services.user_sessions import USER_SESSION_HEADER
@@ -299,3 +300,22 @@ async def test_messages_go_90_days_after_the_reading_or_the_end(client, store):
     worker = ConversationWorker(store, clock=lambda: now)
     await worker._delete_old()
     assert [each.id for each in await rows(store)] == [2, 3, 5, 6]
+
+
+@pytest.mark.parametrize("deleted_with", ["its team", "its age"])
+async def test_a_late_mark_does_not_reach_a_newer_message(client, store, deleted_with):
+    """Without the option of the table, SQLite gives the number of the last message again after a deletion."""
+    old = datetime.utcnow() - timedelta(days=91)
+    await add(store, AgentTeamPreset(id=14, name="Without work"))
+    await add(store, row("to_maintainer", team=14, read_at=old if deleted_with == "its age" else None))
+    [first] = await rows(store)
+    if deleted_with == "its age":
+        await ConversationWorker(store, clock=datetime.utcnow)._delete_old()
+    else:
+        async with store() as db:
+            await agent_team_service.delete_preset(db, 14)
+    assert await rows(store) == []
+    await add(store, row("to_maintainer"))
+    late = await client.post(f"{ONE}/{first.id}/read", headers=KEY)
+    assert refusal(late) == (404, "maintainer_message_not_found")
+    assert await unread(client, ONE, KEY) == ["Stored"]

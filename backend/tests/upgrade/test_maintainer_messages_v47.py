@@ -44,8 +44,13 @@ asyncio.run(main())
 """
 NOW_READS = START + """
 async def step(db):
+    new = models.MaintainerMessage(preset_id=3, maintainer_id=1, direction="to_supervisor", text="New",
+                                   idempotency_key="fixture-key", created_at=datetime.utcnow())
+    db.add(new)
+    await db.flush()
+    assert new.id == 3  # not 2, the number of the message that v4.7 deleted with its team
     print([*await db.scalars(select(models.AgentTeamPreset.name).order_by(models.AgentTeamPreset.id))],
-          [*await db.scalars(select(models.MaintainerMessage.preset_id))],
+          [*await db.scalars(select(models.MaintainerMessage.preset_id).order_by(models.MaintainerMessage.id))],
           (await db.execute(text("PRAGMA foreign_key_check"))).all())
 asyncio.run(main())
 """
@@ -69,4 +74,4 @@ def test_v47_works_on_a_database_with_maintainer_messages(tmp_path):
 
     run(BACKEND, NOW_WRITES)
     run(tmp_path / "v4.7.0/backend", V47_WORKS)
-    assert run(BACKEND, NOW_READS).splitlines()[-1] == "['Stays', 'Made by v4.7'] [1] []"
+    assert run(BACKEND, NOW_READS).splitlines()[-1] == "['Stays', 'Made by v4.7'] [1, 3] []"

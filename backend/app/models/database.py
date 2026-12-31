@@ -1153,6 +1153,7 @@ class MaintainerMessage(Base):
     __table_args__ = (
         UniqueConstraint("maintainer_id", "preset_id", "direction", "idempotency_key"),
         Index("ix_maintainer_messages_recent", "preset_id", "direction", "created_at"),
+        {"sqlite_autoincrement": True},  # no number twice, or a late "read" would reach a newer message
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
