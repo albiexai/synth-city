@@ -402,7 +402,7 @@ void main() {
           ),
         ),
       );
-      await _tap(tester, find.text('Restart Supervisor'));
+      await _tap(tester, find.text('Start again'));
       await _tap(tester, find.text('Start fresh'));
       if (launched) {
         factory

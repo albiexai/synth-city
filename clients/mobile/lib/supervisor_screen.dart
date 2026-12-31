@@ -39,6 +39,7 @@ final class SupervisorDesk extends TerminalDesk {
   bool _input(List<int> bytes) {
     final sent = _send?.call(bytes) ?? false;
     _set(_step, sent ? null : 'Not sent. The input was dropped.');
+    if (sent) onInput?.call();
     return sent;
   }
 
@@ -62,6 +63,7 @@ final class SupervisorDesk extends TerminalDesk {
       onType: watching && !_refused ? _type : null,
       onSignIn: watching && _refused ? signInAgain : null,
       onSend: typing ? _input : null,
+      onNote: (note) => _set(_step, note),
       onStop: watching ? null : _stop,
     );
   }
