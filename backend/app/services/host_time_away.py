@@ -89,17 +89,27 @@ def find_gap(before: Clocks, after: Clocks, unknown: bool = False) -> Gap | None
     return Gap("sleep" if slept * 2 >= away else "controller", before, after, away)
 
 
-def _read_note(stored: bytes | None, observed_at: bytes) -> tuple[dict, Clocks] | None:
-    """The values and the clocks of the stored note, or None when it cannot be read."""
+def _note_columns(dialect: str) -> list:
+    """SQLite can hold damaged text, so there the columns are read as bytes, which cannot fail. PostgreSQL checks
+    JSON and times itself, and has no cast from them to bytes."""
+    columns = [HostReading.values, HostReading.observed_at]
+    return [cast(column, LargeBinary) for column in columns] if dialect == "sqlite" else columns
+
+
+def _read_note(values, observed_at) -> tuple[dict, Clocks] | None:
+    """The values and the clocks of the stored note, or None when it cannot be read. Takes bytes or finished values."""
     try:
-        values = json.loads(stored)
-        before = Clocks(UUID(values["boot_id"]), float(values["boot"]), float(values["awake"]),
-                        datetime.fromisoformat(observed_at.decode()))
+        if isinstance(values, bytes):
+            values = json.loads(values)
+        if isinstance(observed_at, bytes):
+            observed_at = datetime.fromisoformat(observed_at.decode())
+        before = Clocks(UUID(values["boot_id"]), float(values["boot"]), float(values["awake"]), observed_at)
         values["earlier"] = float(values["earlier"])
-    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+    except (AttributeError, KeyError, OverflowError, RecursionError, TypeError, ValueError):
         return None
-    if not all(0 <= number < math.inf for number in (before.boot, before.awake, values["earlier"])):
-        return None
+    numbers = before.boot, before.awake, values["earlier"]
+    if before.wall.tzinfo or not all(0 <= number < math.inf for number in numbers):
+        return None  # a time with a zone cannot be subtracted from the time of a check
     return values, before
 
 
@@ -133,10 +143,7 @@ class TimeAway:
             note = (HostReading.factory_id == factory_id, HostReading.kind == CLOCKS_KIND)
             if self._first is not None:
                 if self._found is None:  # before anybody can answer
-                    # As bytes: damaged data must not fail the read, only _read_note.
-                    row = (await db.execute(select(
-                        cast(HostReading.values, LargeBinary), cast(HostReading.observed_at, LargeBinary),
-                    ).where(*note))).first()
+                    row = (await db.execute(select(*_note_columns(db.get_bind().dialect.name)).where(*note))).first()
                     self._found = (row is not None, row and _read_note(*row), *await self._answers_until_now(db))
                 stored, last_note = self._found[:2]
                 if now.boot_id is None:  # Compare later. The next controller must know that this one ran.

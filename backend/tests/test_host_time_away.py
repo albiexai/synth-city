@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from sqlalchemy import event, select, text, update
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.database import (
@@ -592,6 +593,7 @@ DAMAGED = {
     "no values": (None,), "an empty object": ("{}",), "not an object": ("[1]",), "not JSON": ("private",), "not UTF-8": (b"\xff",),
     "a wrong boot ID": (readable(boot_id="private"),), "a negative number": (readable(boot=-1),),
     "not a number": (readable(earlier=float("nan")),), "no time": ("private", "observed_at"),
+    "a time with a zone": ("2026-12-31 08:00:00+00:00", "observed_at"), "nested too deeply": ("[" * 100_000,),
 }
 
 
@@ -652,3 +654,20 @@ async def test_the_24_hours_go_on_after_a_damaged_note(away_db, host, restarts, 
     host.run(24 * HOUR)
     await controller.check()
     assert len(await reminders(session)) == len(due)  # and each only once
+
+
+async def test_postgresql_reads_the_plain_columns(away_db, host, monkeypatch, caplog):
+    """PostgreSQL has no cast from JSON or a time to bytes, and it checks both itself. No server runs here."""
+    statement = select(*module._note_columns("postgresql")).compile(dialect=postgresql.dialect())
+    assert "CAST" not in str(statement)
+    session, _ = away_db
+    await run(session, host)
+    columns = module._note_columns
+    monkeypatch.setattr(module, "_note_columns", lambda _: columns("postgresql"))  # finished values, not bytes
+    host.restart(HOUR)
+    await run(session, host)
+    assert [gap.kind for gap in await rows(session, HostGap)] == ["computer"]
+    assert "host_time_away_note_unreadable" not in caplog.text
+    await damage(session, "{}")
+    await TimeAway(session, host).check()
+    assert "host_time_away_note_unreadable" in caplog.text
