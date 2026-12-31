@@ -41,6 +41,20 @@ class Office:
 
         monkeypatch.setattr(missed, "_pause", pause)
         monkeypatch.setattr(missed.MissedSearch, "run", idle)
+        self.monkeypatch = monkeypatch
+
+    def after_group(self, number: int, then):
+        """Run ``then`` once, between the commit of this group and the next transaction."""
+        pause, left = missed._pause, [number]
+
+        async def and_then(seconds):
+            await pause(seconds)
+            if seconds == limits.MISSED_GROUP_PAUSE.total_seconds():
+                left[0] -= 1
+                if not left[0]:
+                    await then()
+
+        self.monkeypatch.setattr(missed, "_pause", and_then)
 
     @asynccontextmanager
     async def connected(self):
@@ -232,7 +246,8 @@ async def test_slack_refuses_or_limits_the_search(office, answers, told, waits):
     assert [len(await office.told(link)) for link in (1, 2)] == told
     assert [round(seconds) for seconds in office.waits if seconds > 2] == waits
     if told == [1, 1]:
-        assert office.waits[-1] == limits.MISSED_READ_PAUSE.total_seconds()  # between two reads without a limit
+        # Between two reads without a limit: the rest of the pause, after the pause that follows the storage.
+        assert (limits.MISSED_READ_PAUSE - limits.MISSED_GROUP_PAUSE).total_seconds() in office.waits
 
 
 @pytest.mark.parametrize(("pages", "threads", "count", "at_least"), [
@@ -252,6 +267,87 @@ async def test_answers_in_threads_and_later_pages_count(office, monkeypatch, pag
 
     [notice] = await office.told()
     assert notice.startswith(f"Synth City: {'At least ' if at_least else ''}{count} messages from you")
+
+
+@pytest.mark.parametrize(("method", "answers", "count", "others"), [
+    ("conversations.history", [{"ok": False, "error": "missing_scope"}], 2, 1),
+    ("conversations.replies", [{"ok": False, "error": "thread_not_found"}], 3, 1),
+    ("conversations.history", [(429, "", {})] * 5, 2, 1),
+    ("conversations.history", [(429, "Retry-After: 3601\r\n", {})], 2, 0),
+], ids=["a later page", "a thread", "the fifth try", "a wait of more than an hour"])
+async def test_a_chat_that_is_read_in_part_is_told_with_at_least(office, method, answers, count, others):
+    chats = office.chats
+    chats.page = 2
+    chats.write("D1", NOW + 30 * MINUTE, user="UBOT", bot_id="B1", reply_count=1)
+    lost = [chats.write("D1", NOW + HOUR + number * MINUTE) for number in range(3)]
+    chats.write("D2", NOW + HOUR)
+    answer, left = office.slack.answers[method], list(answers)
+    later = method == "conversations.replies"  # the first page of the history is read
+    office.slack.answers[method] = lambda form: (
+        left.pop(0) if left and form["channel"] == "D1" and (later or form.get("cursor")) else answer(form))
+    async with office.connected():
+        await office.searches()
+
+    [notice] = await office.told()
+    assert notice.startswith(f"Synth City: At least {count} messages from you")
+    assert len(await office.told(2)) == others  # a long wait still ends the search of the other chats
+    async with office.desk.sessions() as db:
+        assert await intake.receive(db, event(lost[-1], NOW + HOUR + 2 * MINUTE), now=office.desk.now) == "repeated"
+
+
+@pytest.mark.parametrize(("group", "pages", "too_late", "told"), [
+    (1, 5, False, "5 messages"),
+    (3, 5, False, "5 messages"),
+    (3, 1, False, "At least 5 messages"),
+    (1, 5, True, "At least 2 messages"),
+], ids=["after the first group", "before the notice", "the first search read a part", "too late for the rest"])
+async def test_after_a_stop_one_notice_counts_what_was_stored(office, monkeypatch, group, pages, too_late, told):
+    desk, chats = office.desk, office.chats
+    chats.page = 5
+    monkeypatch.setattr(limits, "MISSED_GROUP", 2)
+    monkeypatch.setattr(limits, "MISSED_HISTORY_PAGES", pages)
+    chats.write("D1", NOW + 30 * MINUTE, user="UBOT", bot_id="B1")  # on the second page
+    lost = [chats.write("D1", NOW + HOUR + number * MINUTE) for number in range(5)]
+
+    async def stop():
+        raise asyncio.CancelledError
+
+    office.after_group(group, stop)
+    async with office.connected():
+        with pytest.raises(asyncio.CancelledError):
+            await office.searches()
+        assert await office.named() == lost[:2 * group] and await office.told() == []
+        async with desk.sessions() as db:  # stored and not yet told: Slack's repeat is not delivered
+            assert await intake.receive(db, event(lost[0], NOW + HOUR), now=desk.now) == "repeated"
+        monkeypatch.setattr(limits, "MISSED_HISTORY_PAGES", 5)
+        if too_late:
+            desk.now = BACK + 30 * HOUR
+            await office.reconnects()
+        await office.searches()  # the next controller
+        await office.searches()
+
+    [notice] = await office.told()
+    assert notice.startswith(f"Synth City: {told} from you")
+    rows = await office.rows(ConversationMessage.direction == "in")
+    assert {row.state_reason for row in rows} == {"not_connected"}
+
+
+@pytest.mark.parametrize("group", [1, 3], ids=["between two groups", "before the notice"])
+async def test_a_link_that_is_removed_during_the_storage_is_not_told(office, monkeypatch, group):
+    monkeypatch.setattr(limits, "MISSED_GROUP", 1)
+    lost = [office.chats.write("D1", NOW + HOUR + number * MINUTE) for number in range(3)]
+    office.chats.write("D2", NOW + HOUR)
+
+    async def remove():
+        async with office.desk.sessions.begin() as db:
+            (await db.get_one(ConversationLink, 1)).removed_at = office.desk.now
+
+    office.after_group(group, remove)
+    async with office.connected():
+        await office.searches()
+
+    assert await office.named() == lost[:group] and await office.told() == []
+    assert len(await office.told(2)) == 1
 
 
 async def test_a_message_from_before_the_link_is_not_named(office):
