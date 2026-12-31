@@ -300,6 +300,7 @@ class TeamGithubScope(Base):
     max_approval_rounds: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     max_concurrent_dispatched: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     max_verification_retries: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    max_review_rounds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_auto_merges_per_day: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     max_item_effort_minutes: Mapped[int] = mapped_column(Integer, default=120, server_default="120", nullable=False)
     merge_check_wait_minutes: Mapped[int] = mapped_column(Integer, default=60, server_default="60", nullable=False)
@@ -450,6 +451,7 @@ class GithubWorkItem(Base):
     approval_round_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    review_round_state: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     last_verified_sha: Mapped[str | None] = mapped_column(String, nullable=True)
     verification_head_sha: Mapped[str | None] = mapped_column(String, nullable=True)
     verification_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -1257,6 +1259,22 @@ class HostGap(Base):
     ended_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     previous_boot_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
     boot_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+
+
+class HostGapTeam(Base):
+    """A team after a restart of the computer: it is away until all its agents that are needed answer again."""
+
+    __tablename__ = "host_monitoring_gap_teams"
+
+    gap_id: Mapped[int] = mapped_column(ForeignKey("host_monitoring_gaps.id", ondelete="CASCADE"), primary_key=True)
+    preset_id: Mapped[int] = mapped_column(ForeignKey("agent_team_presets.id", ondelete="CASCADE"), primary_key=True)
+    # The counter of host_time_away.py at the end of the gap. It grows during sleep too, and nobody can set it.
+    elapsed: Mapped[float] = mapped_column(Float, nullable=False)
+    # The last inbox read of each member and the last sign of each Mail session at the restart. Empty after the start.
+    seen: Mapped[dict] = mapped_column(JSON, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # The result of the check after 24 hours: "sent" or "not_needed".
+    reminder: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class FactoryUser(Base):

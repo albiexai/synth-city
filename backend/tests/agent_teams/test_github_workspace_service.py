@@ -2296,3 +2296,31 @@ async def test_git_timeout_diagnostic_redacts_the_workspace_lease(monkeypatch):
     assert return_code == 124
     assert "lease-secret-value" not in diagnostic
     assert "--lease <redacted>" in diagnostic
+
+
+@pytest.mark.invariant
+@pytest.mark.asyncio
+async def test_review_round_stop_retains_lease_until_resolved(db, tmp_path):
+    scope, slot, item = await _context(db, tmp_path / "repo")
+    item.dispatch_status = "escalated"
+    item.escalation_reason = "review_rounds_exhausted"
+    workspace = GithubWorkspace(
+        scope_id=scope.id, path=str(tmp_path / "ws"), leased_item_id=item.id,
+        leased_at=datetime.utcnow() - timedelta(days=1), lease_token="review-stop",
+    )
+    db.add(workspace)
+    await db.commit()
+    service = GithubWorkspaceService(runner=FakeGitRunner())
+    arguments = dict(lease_token=workspace.lease_token, workspace_id=workspace.id,
+                     scope_id=scope.id, owner_slot_id=slot.id, expected_leased_at=workspace.leased_at)
+    item_id = item.id
+    assert await service.reclaim_stale(db, scope) == 0
+    assert await service.release_by_owner(db, item_id, **arguments) is False
+    await db.refresh(item)
+    await db.refresh(workspace)
+    assert workspace.leased_item_id == item_id
+    item.escalation_reason = "plan_blocked"
+    await db.commit()
+    assert await service.release_by_owner(db, item_id, **arguments) is True
+    await db.refresh(workspace)
+    assert workspace.leased_item_id is None

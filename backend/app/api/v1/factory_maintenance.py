@@ -21,8 +21,10 @@ from app.services.accepted_source_imports import SourceImportRequest, register_s
 from app.services.github_accepted_delivery_service import merge_accepted_delivery
 from app.services.github_approval_service import GithubApprovalError
 from app.services.github_client import GithubClientResponseError, github_client
+from app.services.github_app_auth_service import GithubAppAuthError
 from app.services.github_check_observation import GithubCheckObservationError
 from app.services.github_end_stopped_item_service import EndStoppedItemRequest, end_stopped_item
+from app.services.github_review_round_service import ReviewRoundDecision, decide as decide_review_rounds
 from app.services.owner_observation_pause import resume_observation_pause
 from app.services.maintenance_operations import digest
 from app.services.principal import Principal
@@ -128,6 +130,29 @@ async def end_stopped_route(preset_id: int, item_id: int, request: EndStoppedIte
     except (IntegrityError, OperationalError):
         await db.rollback()
         raise HTTPException(status_code=409, detail="end_stopped_item_context_changed") from None
+
+
+@router.post("/presets/{preset_id}/work-items/{item_id}/review-round-decision")
+async def review_round_decision(preset_id: int, item_id: int, request: ReviewRoundDecision,
+                                http_request: Request, response: Response, db: AsyncSession = Depends(get_db),
+                                write_context: dict | None = Depends(operator_write_context)):
+    response.headers["Cache-Control"] = "no-store"
+    await serialize_policy_write(db)
+    item, scope = await context(db, preset_id, item_id)
+    await check_recovery_caller(
+        db, http_request, route_principal(http_request), preset_id, allow_admin_without_directorship=True,
+    )
+    try:
+        return await decide_review_rounds(db, item, scope, request, actor=operator_audit_actor(write_context))
+    except GithubApprovalError as error:
+        await db.rollback()
+        raise HTTPException(status_code=error.status_code, detail=error.args[0]) from None
+    except ValueError as error:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=str(error)) from None
+    except (GithubAppAuthError, httpx.HTTPError, GithubClientResponseError, IntegrityError, OperationalError):
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="review_round_context_changed") from None
 
 
 @router.get("/presets/{preset_id}/terminal-revisions")

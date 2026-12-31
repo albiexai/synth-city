@@ -359,7 +359,7 @@ class GithubCoordinationService:
                               for w in shared_leases],
             "scope_policy": {k: getattr(scope, k) for k in (
                 "base_ref", "dispatch_label", "merge_policy", "max_approval_rounds",
-                "max_verification_retries", "max_auto_merges_per_day", "continuation_enabled",
+                "max_verification_retries", "max_review_rounds", "max_auto_merges_per_day", "continuation_enabled",
                 "max_build_parallelism",
             )},
             "leader": [leader.id, leader.member_id, leader.bound_pane_pid, leader.bound_pane_proc_start,

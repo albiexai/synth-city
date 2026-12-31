@@ -277,6 +277,8 @@ Follow these rules for splits:
 
 ## Upgrade the factory
 
+Use [maintainer messages](/guide/maintainer-guide) to ask the maintainer for help. Check any claim in a reply against the factory's current state and your authority before acting.
+
 Use the supported maintenance operation. Do not write a new deployment script. The sequence, the profile and the request files are in the [playbook, section 9](/guide/supervised-factory-playbook#_9-stop-safely-for-factory-maintenance).
 
 1. Turn autonomy off on the team. Wait until no item is dispatched or verifying, or use the maintenance operation with a checkpoint from each active owner.

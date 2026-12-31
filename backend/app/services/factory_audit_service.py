@@ -51,7 +51,7 @@ SAFE_VALUE_FIELDS = {
     "continuation_allowed_reasons", "verifier_roles",
     # R05: every audited finite scope policy setting. Command hints and
     # templates are free text that can hold commands; they stay excluded.
-    "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries",
+    "max_approval_rounds", "max_concurrent_dispatched", "max_verification_retries", "max_review_rounds",
     "max_auto_merges_per_day", "max_build_parallelism", "builds_out_of_tree",
     "max_item_effort_minutes", "max_plan_estimate_minutes", "initial_paths_required", "review_hold_label", "github_auth_mode",
     "merge_check_wait_minutes", "effort_extension_cap_minutes", "effort_extension_cap_percent",
@@ -60,7 +60,7 @@ SAFE_VALUE_FIELDS = {
     "github_owner_idle_timeout_seconds", "github_nudge_grace_seconds",
     "wake_followup_enabled", "wake_followup_delay_seconds",
     "origin_kind", "previous_scope_revision", "review_id", "reviewer_member_id",
-    "head_sha", "verdict", "outcome",
+    "head_sha", "verdict", "outcome", "rounds", "additional_rounds", "stop_head_sha",
     "target_milestone", "superseding_pr_number", "merge_commit_sha", "parent_check",
     # #945: a campaign change stores the milestone title and only the number of planned decisions.
     "backlog_milestone", "planned_decisions_count",
@@ -288,6 +288,7 @@ def derive_actor(
     scheduler: str | None = None,
     via: str | None = None,
     external_actor_id: int | None = None,
+    maintainer_id: int | None = None,
 ) -> dict[str, Any]:
     """Derive the recorded actor from actual authentication context.
 
@@ -295,10 +296,11 @@ def derive_actor(
     resolved one. ``member`` records an authenticated member reference.
     ``scheduler`` records the scheduler identity used by scheduled work.
     ``external_actor`` records an external actor (such as a Supervisor) by its actor id.
+    ``maintainer`` records the separately authenticated maintainer registration.
     ``via`` records the access path (#945). An operator write may carry a Mail
     session id only through ``mail_tool``, where the server derived it.
     """
-    if actor_kind not in {"operator", "member", "scheduler", "system", "external_actor"}:
+    if actor_kind not in {"operator", "member", "scheduler", "system", "external_actor", "maintainer"}:
         raise ValueError(f"unsupported actor kind: {actor_kind}")
     if via is not None and via not in ACCESS_PATHS:
         raise ValueError(f"unsupported access path: {via}")
@@ -309,9 +311,14 @@ def derive_actor(
     if actor_kind == "external_actor" and (
             external_actor_id is None or member_id is not None or session_id is not None):
         raise ValueError("external_actor_requires_actor_id_only")
+    if actor_kind == "maintainer" and (
+            maintainer_id is None or any(value is not None for value in (member_id, session_id, external_actor_id))):
+        raise ValueError("maintainer_requires_registration_id_only")
     reference = None
     if actor_kind == "external_actor":
         reference = f"external_actor:{external_actor_id}"
+    elif actor_kind == "maintainer":
+        reference = f"maintainer:{maintainer_id}"
     elif actor_kind == "operator":
         reference = "shared-operator-credential"
     elif actor_kind == "scheduler":

@@ -514,6 +514,7 @@ export interface TeamGithubScope extends TeamGithubScopeSafetyBounds {
   max_approval_rounds: number
   max_concurrent_dispatched: number
   max_verification_retries: number
+  max_review_rounds?: number | null
   max_auto_merges_per_day: number
   auto_merges_last_24h?: number | null
   base_ref: string
@@ -553,6 +554,7 @@ export interface TeamGithubScopeInput {
   max_approval_rounds?: number
   max_concurrent_dispatched?: number
   max_verification_retries?: number
+  max_review_rounds?: number | null
   max_auto_merges_per_day?: number
   initial_paths_required?: boolean
   base_ref?: string

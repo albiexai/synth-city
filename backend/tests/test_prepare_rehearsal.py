@@ -89,6 +89,7 @@ ALIVE = {
     "host_monitoring_holds": {"disk_key": ("old-disk", GONE)},
     "host_monitoring_exceptions": {"disk_key": ("old-disk", GONE)},
     "host_monitoring_gaps": {"kind": ("controller_restart", GONE)},
+    "host_monitoring_gap_teams": {"reminder": ("sent", GONE)},
 }
 # What the checks and the credentials of the application need. The rest of a row is made up.
 VALUES = {
@@ -247,8 +248,9 @@ def test_repositories_and_paths_point_to_the_rehearsal_and_other_values_stay(pre
         github_repository_names github_issue_links github_milestone_waits campaign_backlog_readings github_team_progress
         dependency_display_decisions github_work_progress_snapshots github_owner_followups campaign_design_reviews
         campaign_design_findings github_required_check_watches github_required_check_recipients
-        github_revision_reviews host_monitoring_exceptions host_monitoring_gaps host_monitoring_holds
-        host_monitoring_levels host_monitoring_mail_count_watermarks host_monitoring_readings""".split())
+        github_revision_reviews host_monitoring_exceptions host_monitoring_gap_teams host_monitoring_gaps
+        host_monitoring_holds host_monitoring_levels host_monitoring_mail_count_watermarks
+        host_monitoring_readings""".split())
     for table in script.TABLES:
         for old, new in zip(prepared.before[table].values(), after[table].values()):
             assert {k: v for k, v in old.items() if (table, k) not in named} == {

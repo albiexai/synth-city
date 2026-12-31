@@ -16,6 +16,7 @@ from app.models.schemas import GithubWorkItemResponse, InitialPathComparison, Wo
 from app.services.github_approval_service import continuation_reasons
 from app.services.github_dispatch_difficulty import project_issue_difficulty
 from app.services.github_dispatch_service import HANDOFF_QUEUE_TTL, github_dispatch_service
+from app.services.github_review_round_service import round_evidence
 from app.services.github_effort_limit_service import approximate_minutes, effort_limit_service
 from app.services.github_rate_limit_service import github_rate_limit_service
 from app.services.github_work_item_disposition_service import load_deferred_displays, load_display_states
@@ -127,6 +128,7 @@ def _work_item_response(
         dispatch_head_ref=item.dispatch_head_ref,
         pr_number=item.pr_number,
         retry_count=item.retry_count,
+        review_rounds=round_evidence(item),
         last_verified_sha=item.last_verified_sha,
         retry_requested_at=item.retry_requested_at,
         escalation_reason=item.escalation_reason,

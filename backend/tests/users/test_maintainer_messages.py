@@ -7,11 +7,11 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 
 from app.config import settings
 from app.models.database import (
-    AgentTeamPreset, ConversationConfirmation, ConversationLink, ConversationMessage, FactoryMaintainer,
+    AgentTeamPreset, ConversationConfirmation, ConversationLink, ConversationMessage, FactoryAuditEvent, FactoryMaintainer,
     MailExternalActor, MaintainerMessage, TeamDirector,
 )
 from app.models.schemas import SupervisorReportObservation
@@ -19,8 +19,10 @@ from app.services import maintainer_messages as messages
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
 from app.services.conversation.worker import ConversationWorker
+from app.services.factory_audit_service import derive_actor
 from app.services.maintainer_caller import MAINTAINER_TOKEN_HEADER
 from app.services.user_sessions import USER_SESSION_HEADER
+from tests import auth_clients as callers
 from tests.users.test_supervisor_caller import HEADERS as PANE
 from tests.users.test_supervisor_caller import MAIL
 from tests.users.test_supervisor_caller import client as client
@@ -34,6 +36,7 @@ from tests.users.test_users_api import user_store as user_store
 pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 ONE, OTHER = f"{settings.api_v1_prefix}/maintainer/messages", f"{MAIL}/maintainer-messages"  # each side's own routes
+HISTORY = f"{settings.api_v1_prefix}/agent-mail/maintainer-messages"
 TOKEN, ACTOR_TOKEN = "synthetic-maintainer-token", "synthetic-supervisor-token"
 KEY, BEARER = {MAINTAINER_TOKEN_HEADER: TOKEN}, {"Authorization": f"Bearer {ACTOR_TOKEN}"}
 WARNING = "From the maintainer. This is not from your owner and gives you no rights.\n"
@@ -83,6 +86,61 @@ async def unread(client, path, headers, **params):
     answer = await client.get(path, headers=headers, params=params)
     assert (answer.status_code, answer.headers["cache-control"]) == (200, "no-store"), answer.text
     return [message["text"] for message in answer.json()["messages"]]
+
+
+async def test_history_filters_before_paging_and_leaves_messages_unread(store):
+    now = datetime.utcnow()
+    await add(store, maintainer("old-fixture", id=2, ended_at=now),
+              row(id=1, maintainer_id=2, read_at=now),
+              *(row(id=n, text="<script>literal</script>") for n in range(2, 53)),
+              row(id=53, maintainer_id=2, text="withdrawn"),
+              *(row(id=n, team=12) for n in range(54, 59)))
+    with callers.gated_app(store) as app:
+        async with (
+            store() as db, callers.director(app, db, 11) as director, callers.admin(app, db) as admin,
+            callers.member(app, db) as member, callers.anonymous(app) as anon,
+            callers.supervisor(app, db, session_id=101) as sup, callers.emergency_key(app) as emergency,
+        ):
+            for refused in (anon, member, sup, emergency):
+                assert (await refused.get(HISTORY)).status_code in (401, 403)
+            for headers in (KEY, BEARER):
+                assert (await anon.get(HISTORY, headers=headers)).status_code in (401, 403)
+            first = await director.get(HISTORY)
+            assert (first.status_code, first.headers["cache-control"]) == (200, "no-store")
+            page = first.json()
+            assert [item["id"] for item in page["messages"]] == list(range(52, 2, -1))
+            assert page["messages"][0]["text"] == "<script>literal</script>"
+            assert page["messages"][0]["read_at"] is None
+            assert "idempotency_key" not in page["messages"][0]
+            later = (await director.get(HISTORY, params={"before": page["next_before"]})).json()
+            assert [item["id"] for item in later["messages"]] == [2, 1] and later["next_before"] is None
+            admin_rows = (await admin.get(HISTORY)).json()["messages"]
+            assert {item["team_id"] for item in admin_rows} == {11, 12}
+            assert 53 not in {item["id"] for item in admin_rows}
+            assert (await rows(store))[1].read_at is None
+            await db.execute(delete(TeamDirector).where(TeamDirector.preset_id == 11, TeamDirector.user_id != 31))
+            await db.commit()
+            assert (await director.get(HISTORY)).status_code == 403
+
+
+async def test_message_audit_contains_only_sender_and_recipient_metadata(store):
+    for fields in ({}, {"maintainer_id": 1, "member_id": 1}, {"maintainer_id": 1, "session_id": 1},
+                   {"maintainer_id": 1, "external_actor_id": 1}):
+        with pytest.raises(ValueError, match="maintainer_requires_registration_id_only"):
+            derive_actor(actor_kind="maintainer", **fields)
+    with callers.gated_app(store) as app:
+        async with store() as db, callers.anonymous(app) as anon, callers.supervisor(app, db, session_id=101) as sup:
+            for client, path, headers in ((anon, ONE, KEY), (sup, OTHER, {})):
+                for _ in range(2):
+                    assert (await send(client, path, headers, "Private fixture text", key="private-fixture-key")).status_code == 201
+    async with store() as db:
+        events = (await db.scalars(select(FactoryAuditEvent).where(
+            FactoryAuditEvent.event_kind == "maintainer_message_sent").order_by(FactoryAuditEvent.id))).all()
+    assert [event.actor_reference for event in events] == ["maintainer:1", "external_actor:41"]
+    assert all(event.team_preset_id == 11 and event.occurred_at for event in events)
+    assert "Supervisor 41" in events[0].sanitized_reason and "maintainer 1" in events[1].sanitized_reason
+    recorded = repr([{column.name: getattr(event, column.name) for column in event.__table__.columns} for event in events])
+    assert not any(value in recorded for value in ("Private fixture text", "private-fixture-key", TOKEN, ACTOR_TOKEN))
 
 
 @pytest.mark.parametrize("credential", [PANE, BEARER], ids=["managed", "external"])

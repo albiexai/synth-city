@@ -419,3 +419,26 @@ async def test_amendment_origin_upgrade_preserves_legacy_rows_and_is_idempotent(
         columns = {r[1] for r in (await conn.execute(text('PRAGMA table_info(github_revision_reviews)')))}
         assert {'revision_id', 'head_sha', 'reviewer_member_id', 'watch_id', 'status'} <= columns
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_review_rounds_default_new_scope_and_preserve_unset_update(db):
+    from app.api.v1.agent_teams import _apply_scope_create, _scope_response
+
+    preset = AgentTeamPreset(name="Review limit configuration")
+    db.add(preset)
+    await db.flush()
+    scope = TeamGithubScope(preset_id=preset.id, repo_owner="o", repo_name="r", repo_path="/tmp/r")
+    db.add(scope)
+    await db.commit()
+    assert _scope_response(scope).max_review_rounds is None
+    _apply_scope_create(scope, TeamGithubScopeCreate(repo_owner="o", repo_name="r", repo_path="/tmp/r"),
+                        normalized_repo_path="/tmp/r")
+    assert scope.max_review_rounds == 4
+    _apply_scope_create(scope, TeamGithubScopeUpdate())
+    assert scope.max_review_rounds == 4
+    _apply_scope_create(scope, TeamGithubScopeUpdate(max_review_rounds=None))
+    await db.commit()
+    assert _scope_response(scope).max_review_rounds is None
+    with pytest.raises(ValidationError):
+        TeamGithubScopeUpdate(max_review_rounds=0)

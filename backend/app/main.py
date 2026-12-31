@@ -30,6 +30,7 @@ from app.services.host_response_times import TimeRequests, response_times
 from app.services.installation.runner import installation_runner_lifespan
 from app.services.host_levels import host_levels
 from app.services.host_reader import host_reader
+from app.services.host_time_away import time_away
 from app.services.memory_diagnostics import memory_diagnostics
 from app.services.campaign_finish_service import poller as campaign_finish_poller
 from app.services.campaign_reading_job import campaign_reading_job
@@ -103,6 +104,7 @@ async def lifespan(app: FastAPI):
             logger.warning("Test instance: dispatch scheduler and relay cleanup are off")
             await test_instance_campaign_poller.start()
         else:
+            await cleanup.enter_async_context(time_away.running())  # first: the timers of the scheduler need it
             await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
             slack = SlackChannel(SlackClient(
                 settings.slack_bot_token.strip(), settings.slack_app_token.strip())) if slack_set_up(settings) else None

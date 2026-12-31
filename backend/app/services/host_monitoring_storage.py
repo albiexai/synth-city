@@ -12,6 +12,7 @@ from app.services.instance_identity import read_factory_instance_id
 
 READING_RETENTION = timedelta(hours=48)
 STARTUP_HOLD_MAX_AGE = timedelta(minutes=10)
+CLOCKS_KIND = "clocks"  # the last note of the clocks (#3448): one row, needed also after a longer time away
 
 
 def _utc_for_storage(value: datetime) -> datetime:
@@ -19,9 +20,9 @@ def _utc_for_storage(value: datetime) -> datetime:
 
 
 async def prune_host_readings(db: AsyncSession, factory_id: UUID, *, now: datetime) -> None:
-    """Remove only this factory's readings older than the retention window."""
+    """Remove only this factory's readings older than the retention window. The last note of the clocks stays."""
     await db.execute(delete(HostReading).where(
-        HostReading.factory_id == factory_id,
+        HostReading.factory_id == factory_id, HostReading.kind != CLOCKS_KIND,
         HostReading.observed_at < _utc_for_storage(now) - READING_RETENTION,
     ))
 

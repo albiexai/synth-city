@@ -37,11 +37,11 @@ import type {
 export type ScopeDialogState = { mode: 'add' | 'edit'; scope?: TeamGithubScope } | null
 export type PolicyDialogState = { scope: TeamGithubScope } | null
 
-type ScopeNumberKey = 'max_approval_rounds' | 'max_concurrent_dispatched' | 'max_verification_retries' | 'max_auto_merges_per_day' | 'max_build_parallelism'
+type ScopeNumberKey = 'max_approval_rounds' | 'max_concurrent_dispatched' | 'max_verification_retries' | 'max_review_rounds' | 'max_auto_merges_per_day' | 'max_build_parallelism'
 type PolicyNumberKey = Exclude<keyof TeamGithubContinuationPolicyUpdate, 'continuation_enabled'>
 
 const scopeNumberKeys: ScopeNumberKey[] = [
-  'max_approval_rounds', 'max_concurrent_dispatched', 'max_verification_retries', 'max_auto_merges_per_day', 'max_build_parallelism',
+  'max_approval_rounds', 'max_concurrent_dispatched', 'max_verification_retries', 'max_review_rounds', 'max_auto_merges_per_day', 'max_build_parallelism',
 ]
 const policyNumberKeys: PolicyNumberKey[] = [
   'max_continuation_revisions', 'max_continuation_failed_heads', 'max_failed_heads_per_revision',
@@ -64,13 +64,14 @@ function parsedLimit(value: string, label: string, minimum: number, maximum?: nu
 }
 
 // Changes retain the editing string; only blur or an explicit save normalizes it.
-function LimitInput({ id, label, value, minimum, maximum, disabled, onChange }: {
+function LimitInput({ id, label, value, minimum, maximum, disabled, allowBlank, onChange }: {
   id: string
   label: string
   value: string
   minimum: number
   maximum?: number
   disabled?: boolean
+  allowBlank?: boolean
   onChange: (value: string) => void
 }) {
   const [error, setError] = useState<string | null>(null)
@@ -90,6 +91,10 @@ function LimitInput({ id, label, value, minimum, maximum, disabled, onChange }: 
         onChange(event.target.value)
       }}
       onBlur={(event) => {
+        if (allowBlank && !event.target.value.trim()) {
+          setError(null)
+          return
+        }
         try {
           const normalized = parsedLimit(event.target.value, label, minimum, maximum)
           setError(null)
@@ -114,6 +119,7 @@ const emptyScope: TeamGithubScopeInput = {
   max_approval_rounds: 3,
   max_concurrent_dispatched: 3,
   max_verification_retries: 2,
+  max_review_rounds: 4,
   max_auto_merges_per_day: 5,
   base_ref: 'origin/HEAD',
   builds_out_of_tree: false,
@@ -138,6 +144,7 @@ function scopeToInput(scope: TeamGithubScope): TeamGithubScopeInput {
     max_approval_rounds: scope.max_approval_rounds,
     max_concurrent_dispatched: scope.max_concurrent_dispatched,
     max_verification_retries: scope.max_verification_retries,
+    max_review_rounds: scope.max_review_rounds ?? null,
     max_auto_merges_per_day: scope.max_auto_merges_per_day,
     base_ref: scope.base_ref,
     builds_out_of_tree: scope.builds_out_of_tree,
@@ -167,6 +174,7 @@ export function ScopeDialog({
     max_approval_rounds: '3',
     max_concurrent_dispatched: '3',
     max_verification_retries: '2',
+    max_review_rounds: '4',
     max_auto_merges_per_day: '5',
     max_build_parallelism: '4',
   })
@@ -180,7 +188,7 @@ export function ScopeDialog({
       const initial = state.scope ? scopeToInput(state.scope) : emptyScope
       setForm(initial)
       setViewportInput((initial.design_review ?? DEFAULT_REPOSITORY_DESIGN_REVIEW).viewports.join(', '))
-      setNumberInputs(Object.fromEntries(scopeNumberKeys.map((key) => [key, String(initial[key])])) as Record<ScopeNumberKey, string>)
+      setNumberInputs(Object.fromEntries(scopeNumberKeys.map((key) => [key, String(initial[key] ?? '')])) as Record<ScopeNumberKey, string>)
       setErrorMessage(null)
     })
   }, [state])
@@ -219,6 +227,9 @@ export function ScopeDialog({
         max_approval_rounds: parsedLimit(numberInputs.max_approval_rounds, 'max approval rounds', 1),
         max_concurrent_dispatched: parsedLimit(numberInputs.max_concurrent_dispatched, 'max concurrent dispatched', 1),
         max_verification_retries: parsedLimit(numberInputs.max_verification_retries, 'max verification retries', 0),
+        max_review_rounds: numberInputs.max_review_rounds.trim()
+          ? parsedLimit(numberInputs.max_review_rounds, 'max review rounds', 1)
+          : null,
         max_auto_merges_per_day: parsedLimit(numberInputs.max_auto_merges_per_day, 'max auto-merges per day', 0),
         max_build_parallelism: parsedLimit(numberInputs.max_build_parallelism, 'max build parallelism', 1),
         repo_owner: form.repo_owner.trim(),
@@ -230,7 +241,7 @@ export function ScopeDialog({
         dispatch_label: form.dispatch_label?.trim() || 'albiex-synth-city-ready',
         design_label: form.design_label?.trim() || 'albiex-synth-city-design',
       }
-      setNumberInputs(Object.fromEntries(scopeNumberKeys.map((key) => [key, String(input[key])])) as Record<ScopeNumberKey, string>)
+      setNumberInputs(Object.fromEntries(scopeNumberKeys.map((key) => [key, String(input[key] ?? '')])) as Record<ScopeNumberKey, string>)
       if (state?.mode === 'edit' && state.scope) {
         const original = scopeToInput(state.scope)
         const changes = Object.fromEntries(
@@ -435,6 +446,18 @@ export function ScopeDialog({
             <p className="text-xs text-muted-foreground">Distinct failing PR heads allowed before escalation.</p>
           </div>
           <div className="grid gap-2">
+            <Label htmlFor="review-rounds">Max review rounds</Label>
+            <LimitInput
+              id="review-rounds"
+              label="Max review rounds"
+              minimum={1}
+              allowBlank
+              value={numberInputs.max_review_rounds}
+              onChange={(value) => setNumberInputs((current) => ({ ...current, max_review_rounds: value }))}
+            />
+            <p className="text-xs text-muted-foreground">Counts exact PR heads that a reviewer asks to change. Leave blank for no limit.</p>
+          </div>
+          <div className="grid gap-2">
             <Label htmlFor="auto-merges">Max auto-merges per day</Label>
             <LimitInput
               id="auto-merges"
@@ -561,7 +584,7 @@ export function ContinuationPolicyDialog({
         max_scope_commands: scope.max_scope_commands,
       }
       setForm(initial)
-      setNumberInputs(Object.fromEntries(policyNumberKeys.map((key) => [key, String(initial[key])])) as Record<PolicyNumberKey, string>)
+      setNumberInputs(Object.fromEntries(policyNumberKeys.map((key) => [key, String(initial[key] ?? '')])) as Record<PolicyNumberKey, string>)
       setErrorMessage(null)
       setConfirmLiveEnable(false)
     })
