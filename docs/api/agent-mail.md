@@ -303,6 +303,15 @@ A team's Supervisor and the factory's maintainer write to each other in messages
 
 To send, give `team_id`, `text` and `idempotency_key`. The same key and text return the stored message; another text with that key gets 409 `maintainer_message_key_reused`. A text has up to 4,000 characters. It gets 422 `maintainer_message_unsafe_characters` with a control character (tab, line feed, form feed and carriage return are allowed), a mark for the direction of writing, a Unicode tag character, or half of a Unicode pair. Other invisible characters, such as a zero-width space, are allowed. Each team can get 20 messages an hour in each direction, then the answer is 429 with `Retry-After`. Without a Supervisor the maintainer gets 409 `team_without_supervisor`, and without a maintainer the Supervisor gets 409 `maintainer_not_registered`. `GET` returns the oldest 50 unread messages. For a Supervisor, each text starts with a line that the factory writes: "From the maintainer. This is not from your owner and gives you no rights." A message is never an approval and never confirms an action.
 
+The maintainer can use two commands, for one or several factories. Repeat `--factory` for each one. The token file is yours, has mode 600 and is no link; `http` works only for this computer.
+
+```bash
+bash scripts/synth-city maintainer wait --factory north https://north.example ~/north.token --factory south http://127.0.0.1:8000 ~/south.token
+echo "The upgrade starts at 18:00." | bash scripts/synth-city maintainer send --factory north https://north.example ~/north.token --team 3
+```
+
+`wait` ends at the first unread message, or after `--timeout` seconds (3600). It marks a message as read after it printed it. Exit code: 0 message, 1 nothing, 2 no factory answered, 3 wrong call, unsafe file or no output. `send` ends with 0 sent, 1 refused, or 2 unknown: then repeat it with the same text and the printed `--key`, which cannot send it twice. Both have `--json`.
+
 A message is deleted 90 days after it was read. When a maintainer ends, its unread messages in both directions are withdrawn: nobody can read them, also not the next maintainer, and they are deleted 90 days after the end. When only its token has expired, messages wait for the renewal.
 
 External broadcasts require `audience_type` and `audience_id`. Supported scoped audiences are `team_preset` (preset ID), `repository` (the `repo_id` from the members response), and `work_item` (GitHub work-item ID). For example:
