@@ -419,6 +419,7 @@ describe("guided repository setup", () => {
     ],
   };
   const readyPlan = {
+    host_warning: "The host is low on memory. New work waits.",
     can_launch: true, spawn_count: 0, reuse_count: 2, blocked_count: 0, plan_hash: "synthetic-plan",
     items: [
       { slot_id: 101, slot_name: "Leader", action: "reuse", block_code: null, reasons: [], matching_session: { id: 1 } },
@@ -1013,6 +1014,7 @@ describe("guided repository setup", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: /Worker A/ }));
     fireEvent.click(screen.getByRole("button", { name: "Review current launch plan" }));
     await screen.findByText(/Plan ready/);
+    expect(screen.getByText(readyPlan.host_warning)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Launch reviewed slots" }));
   }
 

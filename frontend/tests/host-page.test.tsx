@@ -124,6 +124,9 @@ describe('Host page', () => {
     { 'Windows drive': 'Critical', 'Temporary files': 'Critical' }],
     ['memory hold', report([root], { current_holds: { restoring: false, held: [['memory', 'memory']] } }),
       ['New work is on hold: memory is low'], { 'Main disk': 'OK' }],
+    ['an exception for the memory, before its level', report([root], { readings: [stored(root, 0), memory],
+      current_holds: { restoring: false, held: [], excepted: [{ id: 'x', source_key: 'memory', reason: 'memory', expires_at: ago(-4) }] } }),
+      ['Memory is low', 'An admin lets new work start anyway.'], { 'Main disk': 'OK' }],
     ['fast growth', report([root], { current_levels: [level(root, 'growth', 'warning')] }),
       ['The main disk fills unusually fast', 'New work continues.'], { 'Main disk': 'Warning' }],
     ['a critical level that holds nothing', report([windows], { current_levels: [level(windows, 'free_space', 'critical')] }),
@@ -188,6 +191,57 @@ describe('Host page', () => {
     expect(rows[1]).toContain('No reading')  // 48 hours ago: before the first reading
     expect(rows.filter(row => row?.includes('621 GiB'))).toHaveLength(1)
     expect(rows[11]).toContain('612 GiB')
+  })
+
+  it('starts new work despite one problem after a confirmation, and ends that again', async () => {
+    const button = (name: string) => screen.queryByRole('button', { name })
+    const start = 'Start new work anyway: The disk for temporary files is almost full'
+    const end = 'End now: The disk for temporary files is almost full'
+    const excepted = [{ id: 'one', source_key: '8:2', reason: 'free_space', expires_at: ago(-4) }]
+    const holds = (held: string[][], more: unknown[] = [], restoring = false) =>
+      report([root, full], { current_levels: [level(full, 'free_space', 'critical')], current_holds: { restoring, held, excepted: more } })
+    const both = [['8:2', 'free_space'], ['memory', 'memory']]
+    let body: unknown = holds(both), answer = () => jsonResponse({}, 201)
+    const writes: string[] = []
+    fixtureFetch((path, _query, init) => {
+      if (init?.method && init.method !== 'GET') {
+        writes.push(`${init.method} ${path} ${init.body ?? ''}`)
+        return answer()
+      }
+      if (path === 'health/host/settings') return jsonResponse(limits)
+      return body instanceof Response ? body : new Response(JSON.stringify(body), { headers: { Date: new Date().toUTCString() } })
+    })
+    open()
+    await pass(0)
+    expect(button('Start new work anyway: Memory is low')).toBeEnabled()
+    fireEvent.click(button(start)!)
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('for 4 hours at most')
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(writes).toEqual([])
+
+    fireEvent.click(button(start)!)
+    body = holds([both[1]], excepted)
+    fireEvent.click(screen.getByRole('button', { name: 'Start new work' }))
+    expect(screen.getByRole('button', { name: start, hidden: true })).toBeDisabled()  // until the next report
+    await pass(0)
+    expect(writes).toEqual(['POST health/host/exceptions {"source_key":"8:2","reason":"free_space"}'])
+    expect(band()).toHaveTextContent('New work is on hold: memory is low')
+    expect(screen.getByRole('group', { name: 'Problems that hold new work' })).toHaveTextContent('New work starts anyway until')
+
+    answer = () => jsonResponse({ detail: 'This exception does not run any more.' }, 404)
+    body = holds(both)
+    fireEvent.click(button(end)!)
+    await pass(0)
+    expect(writes[1]).toBe('DELETE health/host/exceptions/one ')
+    expect(screen.getByText('This exception does not run any more.')).toHaveAttribute('role', 'alert')
+    expect(button(start)).toBeEnabled()
+
+    for (const next of [holds(both, [], true), jsonResponse({ detail: 'database is not available' }, 503)]) {
+      body = next  // a restore, and a read that failed: no action on what is not known
+      fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+      await pass(0)
+      expect(button(start)).toBeNull()
+    }
   })
 
   it('reads again only a bounded report, and never shows an old or failed read as healthy', async () => {

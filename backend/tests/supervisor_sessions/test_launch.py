@@ -240,13 +240,13 @@ async def test_launch_options_describe_the_actual_first_enabled_slot(env, defaul
         expected_choices.append({"model": "fixture-other", "slot_names": ["Builder", "Reviewer"], "selectable": compatible})
         assert preview.model_dump() == {
             "default_model": expected_model, "default_effort": expected_effort, "team_models": expected_choices,
-            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"], "host_warning": None,
         }
         empty = await service.launch_options(db, env.principal, 1, "claude-code")
         assert empty.model_dump() == {
             "default_model": "fixture-claude", "default_effort": None,
             "team_models": [{"model": "fixture-claude", "slot_names": ["Different provider"], "selectable": True}],
-            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh", "max"], "host_warning": None,
         }
     row = await _launch(env)
     assert (row.model, row.effort) == (expected_model, expected_effort)
@@ -278,7 +278,7 @@ async def test_launch_options_disable_models_with_incompatible_platform_settings
             {"model": "fixture-other-profile", "slot_names": ["Other profile"], "selectable": False},
             {"model": "fixture-shared", "slot_names": ["Other platform duplicate", "Matching"], "selectable": True},
         ],
-        "permission_modes": ["unattended", "ask"], "efforts": list(PROVIDER_REASONING_EFFORTS[provider]),
+        "permission_modes": ["unattended", "ask"], "efforts": list(PROVIDER_REASONING_EFFORTS[provider]), "host_warning": None,
     }
 
 
@@ -842,7 +842,7 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         response = await client.get(launch_options_url, headers=owner)
         assert response.status_code == 200 and response.json() == {
             "default_model": None, "default_effort": None, "team_models": [],
-            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"], "host_warning": None,
         }
         async with env.sessions() as db:
             db.add(_model_slot(env, 1, "Disabled", {"model": "fixture-disabled", "prompt": "internal fixture prompt"}, enabled=False))
@@ -850,7 +850,7 @@ async def test_api_launch_and_reads_require_the_expected_authority(env, monkeypa
         response = await client.get(launch_options_url, headers=owner)
         assert response.status_code == 200 and response.json() == {
             "default_model": None, "default_effort": None, "team_models": [],
-            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"],
+            "permission_modes": ["unattended", "ask"], "efforts": ["low", "medium", "high", "xhigh"], "host_warning": None,
         }
         for headers in (admin, other):
             response = await client.get(launch_options_url, headers=headers)
@@ -1090,3 +1090,27 @@ async def test_unknown_choices_get_a_fixed_answer_without_the_input(env, monkeyp
             assert "fixture-input" not in response.text and "7654321" not in response.text
     env.checkout.assert_not_awaited()
     assert not env.spawner.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [None, ("8:1", "free_space"), ("memory", "memory"), "restoring", "restoring, memory"])
+async def test_a_hold_of_the_host_warns_and_does_not_stop_a_launch(env, monkeypatch, held):
+    """#3705. The Director learns the kind of the problem, never a folder or a number, and can go on."""
+    from app.services import host_levels
+
+    levels = host_levels.HostLevels(None)
+    monkeypatch.setattr("app.services.github_dispatch_service.host_levels", levels)
+    monkeypatch.setattr(levels, "holds", lambda: host_levels.Holds(
+        "restoring" in (held or ""), frozenset({("memory", "memory")} if held == "restoring, memory" else
+                                               {held} if isinstance(held, tuple) else ())))
+    async with env.sessions() as db:
+        warning = (await service.launch_options(db, env.principal, 1, "codex-cli")).host_warning
+    assert warning == {
+        None: None,
+        ("8:1", "free_space"): "A disk of the host is low on space, filling fast, or read-only."
+                               " New work waits until this ends. You can start anyway.",
+        ("memory", "memory"): "The host is low on memory. New work waits until this ends. You can start anyway.",
+        "restoring": "The factory still reads the host after its start. New work waits until this ends. You can start anyway.",
+        "restoring, memory": "The host is low on memory. New work waits until this ends. You can start anyway.",
+    }[held]
+    assert (await _launch(env)).state == "running"

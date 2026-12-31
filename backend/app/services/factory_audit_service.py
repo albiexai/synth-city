@@ -82,7 +82,7 @@ SAFE_VALUE_FIELDS = {
     "channel",
     # #2897: the user who receives an external actor.
     "owner_user_id",
-    "host_setting", "host_setting_value",
+    "host_setting", "host_setting_value", "host_condition",
 }
 
 # C10: typed, named fields for event-time snapshots. Values are primitive

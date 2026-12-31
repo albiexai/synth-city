@@ -821,6 +821,8 @@ export interface AgentTeamLaunchPlan {
   plan_hash: string
   generated_at: string
   can_launch: boolean
+  /** A problem of the host holds new work (#3705). The launch can go on. An older factory does not send it. */
+  host_warning?: string | null
   items: AgentTeamLaunchPlanItem[]
   reuse_count: number
   adopt_count: number

@@ -1589,12 +1589,25 @@ class GithubDispatchService:
         reason = None
         if holds.restoring or holds.held - {MEMORY_KEY}:
             reason = "queued_low_disk"
-        elif policy.hold_memory and (MEMORY_KEY in holds.held or
-                                    (available is not None and available < policy.memory_min_mb)):
+        elif policy.hold_memory and MEMORY_KEY not in host_levels.exceptions() and (
+                MEMORY_KEY in holds.held or (available is not None and available < policy.memory_min_mb)):
             reason = "queued_low_memory"
         if observe:
             end_times.observe_host_hold(reason is not None)
         return reason
+
+    def host_warning(self) -> str | None:
+        """For a person who starts a team or a Supervisor (#3705): never a folder or a number, and it stops nothing."""
+        reason, holds = self._host_wait_reason(observe=False), host_levels.holds()
+        if reason is None:
+            return None
+        if holds.restoring and not holds.held:
+            why = "The factory still reads the host after its start."
+        elif holds.held - {MEMORY_KEY}:  # the reason of the dispatcher is the disk also while the holds are restored
+            why = "A disk of the host is low on space, filling fast, or read-only."
+        else:
+            why = "The host is low on memory."
+        return f"{why} New work waits until this ends. You can start anyway."
 
     async def _refuse_host_start(
         self, db: AsyncSession, scope: TeamGithubScope, item: GithubWorkItem,

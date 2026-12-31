@@ -609,7 +609,7 @@ describe('Claude model and effort', () => { // invariant
       })
       vi.mocked(planAgentTeamLaunch).mockResolvedValueOnce({
         preset_id: 1, plan_hash: 'h', generated_at: stamp, can_launch: true, reuse_count: 0, adopt_count: 0, spawn_count: 3,
-        skipped_count: 0, blocked_count: 0, warnings: [],
+        skipped_count: 0, blocked_count: 0, warnings: [], host_warning: 'The host is low on memory. New work waits.',
         items: [
           item(11, 'Opus builder', { model: 'claude-opus-5-5', reasoning_effort: 'xhigh' }),
           item(12, 'Default builder', {}),
@@ -623,6 +623,8 @@ describe('Claude model and effort', () => { // invariant
 
       expect(await screen.findByText('Model: claude-opus-5-5 · xhigh effort')).toBeInTheDocument()
       expect(screen.getByText(`Model: ${ARN}`)).toBeInTheDocument()
+      expect(within(screen.getByRole('dialog')).getByRole('status')).toHaveTextContent('New work waits.')
+      expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' })).toBeEnabled()
       const defaultRow = screen.getByText('Default builder').closest('div.rounded-lg') as HTMLElement
       expect(within(defaultRow).queryByText(/^Model:/)).not.toBeInTheDocument()
     }
