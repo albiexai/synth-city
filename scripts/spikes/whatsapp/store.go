@@ -15,7 +15,6 @@ import (
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -115,26 +114,30 @@ func (o ownSecrets) PutMessageSecrets(ctx context.Context, all []store.MessageSe
 	return o.MsgSecretStore.PutMessageSecrets(ctx, kept)
 }
 
-// sourceLog writes nothing. Before each decryption the library names the source in a debug
-// line, and only there can the own store learn that a message came in a group. The library
-// then decrypts and stores on the same goroutine, so the note is kept for that goroutine.
-type sourceLog struct{ direct *sync.Map }
+// sourceLog is the library's log. It writes none of its text. Before each decryption the
+// library names the source in a debug line, and only there can the own store learn that a
+// message came in a group. The library then decrypts and stores on the same goroutine, so the
+// note is kept for that goroutine. Warnings, errors and repeats are in library.go.
+type sourceLog struct{ s *spike }
 
 func (l sourceLog) Debugf(format string, args ...any) {
 	if format == "Decrypting message from %s" && len(args) == 1 {
 		source, _ := args[0].(string) // "chat", or "sender in chat"
 		chat := source[strings.LastIndex(source, " ")+1:]
 		if strings.HasSuffix(chat, "@"+types.DefaultUserServer) || strings.HasSuffix(chat, "@"+types.HiddenUserServer) {
-			l.direct.Store(goroutine(), true)
+			l.s.direct.Store(goroutine(), true)
 		} else {
-			l.direct.Delete(goroutine())
+			l.s.direct.Delete(goroutine())
 		}
+		if l.s.own && !slices.Contains(l.s.lib.Own(), bare(chat)) {
+			l.s.others.Store(goroutine(), true)
+		} else {
+			l.s.others.Delete(goroutine())
+		}
+		return
 	}
+	l.s.interrupted(format, args)
 }
-func (sourceLog) Infof(string, ...any)      {}
-func (sourceLog) Warnf(string, ...any)      {}
-func (sourceLog) Errorf(string, ...any)     {}
-func (l sourceLog) Sub(string) waLog.Logger { return waLog.Noop }
 
 // goroutine is the number of this goroutine, from the first line of its stack.
 func goroutine() string {

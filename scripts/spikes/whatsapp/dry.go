@@ -54,7 +54,7 @@ func (f *fake) buffered(m incoming) bool {
 		return append(data, 1), err // one byte of padding
 	}
 	// The library names the source before each decryption: the own store needs that line.
-	sourceLog{&f.spike.direct}.Debugf("Decrypting message from %s", m.Chat)
+	sourceLog{f.spike}.Debugf("Decrypting message from %s", m.Chat)
 	_, hash, err := f.phone.client.DangerousInternals().BufferedDecrypt(ctx, []byte(m.ID), m.Sent, decrypt)
 	switch {
 	case errors.Is(err, whatsmeow.ErrEventAlreadyProcessed):

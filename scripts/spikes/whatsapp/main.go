@@ -8,7 +8,8 @@
 //	go run . -dry -state DIR -send 3              # fake library, no phone
 //	go run . -dry -state DIR -send 3 -own         # the "message yourself" chat
 //	go run . -dry -state DIR -send 3 -twice       # one more, sent twice with one id
-//	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, in-handler
+//	go run . -dry -state DIR -send 3 -kill before-send # also: after-send, before-store, in-handler
+//	go run . -dry -state DIR -files -kill during-upload
 //	go run . -dry -state DIR -files               # a picture, a PDF and the text files
 //	go run . -dry -state DIR -send 3 -lose-answer 1
 //	go run . -dry -state DIR -own -own-store -send 3 # also -kill before-commit
@@ -112,6 +113,8 @@ type spike struct {
 	own      bool
 	ownStore bool     // the buffer with our own store
 	direct   sync.Map // see sourceLog
+	others   sync.Map // goroutines that handle a message of another chat
+	logMu    sync.Mutex
 	killAt   string
 	die      func()
 	lib      library
@@ -296,32 +299,19 @@ func replace(path, text string) error {
 // count adds one delivery in the mode for an own number, by buffer mode and protocol version.
 // Of a message that is not accepted, nothing else is kept. The caller holds mu.
 func (s *spike) count(m incoming, accepted bool) error {
-	path := filepath.Join(s.dir, countFile)
-	n := map[string]int{}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(data, &n)
-	}
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
 	key := "off"
 	if s.ownStore {
 		key = "own_store"
 	}
 	key += " " + cmp.Or(m.Version, "v2")
-	if accepted {
-		n[key+" accepted"]++
-	} else {
-		n[key+" not_accepted"]++
+	keys := []string{key + " accepted"}
+	if !accepted {
+		keys = []string{key + " not_accepted"}
 		if m.SentTo == "" && m.Version != "unread" {
-			n[key+" no_destination"]++
+			keys = append(keys, key+" no_destination")
 		}
 	}
-	if data, err = json.Marshal(n); err != nil {
-		return err
-	}
-	return replace(path, string(data))
+	return tally(filepath.Join(s.dir, countFile), keys...)
 }
 
 // message is the handler. False means: send no receipt to WhatsApp.
@@ -363,6 +353,7 @@ func (s *spike) message(m incoming) bool {
 	if match := numbered.FindStringSubmatch(m.Text); match != nil {
 		r.N, _ = strconv.Atoi(match[1])
 	}
+	s.reach("before-store") // decrypted and accepted, not stored
 	repeat, err := s.receiver.take(m.ID, m.Kind)
 	switch {
 	case errors.Is(err, errAnswerLost):
@@ -598,6 +589,7 @@ func (f *fake) deliver(m incoming) {
 func (f *fake) SendFile(_ context.Context, to, id string, file trial) (time.Time, error) {
 	f.sent = append(f.sent, id)
 	now := time.Now().UTC()
+	f.spike.reach("during-upload")
 	if f.spike.own {
 		f.spike.message(f.toSelf(incoming{ID: id, Chat: to, Kind: "other"}))
 	}
@@ -639,7 +631,7 @@ func run(ctx context.Context, args []string) error {
 	count := flags.Int("send", 0, "send this many numbered messages")
 	twice := flags.Bool("twice", false, "send one message twice with one id")
 	every := flags.Duration("every", 2*time.Second, "pause between sends")
-	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send, in-handler, before-commit, after-commit or before-clear")
+	kill := flags.String("kill", "", "SIGKILL this program at: before-send, after-send, during-upload, before-store, in-handler, before-commit, after-commit or before-clear")
 	ownStore := flags.Bool("own-store", false, "with -own: the buffer with our own store, which keeps only a message to yourself until the handler succeeds")
 	newTest := flags.Bool("new-test-folder", false, "mark a new -state folder for a test account, then stop; -event-buffer needs it")
 	buffer := flags.Bool("event-buffer", false, "EXPERIMENT, test accounts and numbered messages only: the session file holds message text until the handler succeeds")
@@ -654,7 +646,7 @@ func run(ctx context.Context, args []string) error {
 	if *newTest {
 		return makeTestFolder(*dir)
 	}
-	if !slices.Contains([]string{"", "before-send", "after-send", "in-handler"}, *kill) && !slices.Contains(commitPoints, *kill) {
+	if !slices.Contains([]string{"", "before-send", "after-send", "during-upload", "before-store", "in-handler"}, *kill) && !slices.Contains(commitPoints, *kill) {
 		return errors.New("unknown kill point")
 	}
 	if *ownStore && !*own {
