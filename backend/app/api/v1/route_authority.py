@@ -412,6 +412,8 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
 
     # factory
     ("POST", "/factory/setup-preflight"): Authority("admin"),
+    ("POST", "/factory/setups/preview"): Authority("admin", reason="Preview requires a signed-in admin."),
+    ("POST", "/factory/setups"): Authority("admin", reason="Setup requires a signed-in admin."),
     ("PUT", "/factory/supervisor"): Authority("admin", reason="Bind the factory Supervisor, the admin's own delegate."),
     ("POST", "/factory/review-acceptances"): Authority(
         "admin", reason="The work item is supplied in the body and has no route target.",
