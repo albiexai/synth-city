@@ -10,10 +10,11 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.main import app
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, TeamGithubScope, TeamDirector
-from app.models.schemas import AgentTeamPresetCreate, AgentTeamSlotCreate
+from app.models.schemas import AgentTeamPresetCreate, AgentTeamSlotCreate, AgentTeamSlotUpdate
 from app.services import factory_audit_service as audit, factory_supervisor
 from app.services.agent_team_service import agent_team_service
 from app.services.external_agent_mail_service import external_agent_mail_service
@@ -196,6 +197,27 @@ async def test_changed_label_spelling_blocks_scope_and_ended_admin_session_block
     client.list_repo_labels.return_value = LABELS
     with pytest.raises(service.SetupTeamError, match="setup_admin_session_required"):
         await apply(db, scenario, setup_id, "scope")
+    assert await db.scalar(select(func.count(TeamGithubScope.id))) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["leader", "scope"])
+@pytest.mark.parametrize("change", [{"role": "Worker"}, {"charter": "Changed charter"}])
+async def test_cached_roster_change_blocks_next_step(db, scenario, step, change):
+    plan, principal, _ = scenario
+    setup_id = await accept_and_prepare(db, plan, principal)
+    for previous_step in STEPS[:STEPS.index(step)]:
+        record = await apply(db, scenario, setup_id, previous_step)
+    slot = (await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.display_name == "Leader"))).one()
+    slot_id = slot.id
+    await db.commit()
+    async with async_sessionmaker(db.bind, expire_on_commit=False)() as other:
+        await agent_team_service.update_slot(other, slot_id, AgentTeamSlotUpdate(**change))
+    assert slot.role == "Leader" and not slot.charter
+    with pytest.raises(service.SetupTeamError, match="setup_team_conflict"):
+        await apply(db, scenario, setup_id, step)
+    assert [r.step for r in await provenance(db, plan)] == ["accepted", "prepare", *STEPS[:STEPS.index(step)]]
+    assert await db.scalar(select(AgentTeamPreset.leader_slot_id)) == record.leader_slot_id
     assert await db.scalar(select(func.count(TeamGithubScope.id))) == 0
 
 

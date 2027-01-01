@@ -170,7 +170,8 @@ async def _approved_records(db: AsyncSession, plan: SetupPlan, setup_id: str, st
 
 async def _roster(db: AsyncSession, plan: SetupPlan, preset: AgentTeamPreset) -> int:
     slots = (await db.scalars(select(AgentTeamSlot).where(AgentTeamSlot.preset_id == preset.id)
-                              .order_by(AgentTeamSlot.position, AgentTeamSlot.id))).all()
+                              .order_by(AgentTeamSlot.position, AgentTeamSlot.id)
+                              .execution_options(populate_existing=True))).all()
     expected = [(slot.display_name, slot.role, plan.harness, plan.checkout.path) for slot in plan.roster]
     if ([(slot.display_name, slot.role, slot.provider, slot.repo_path) for slot in slots] != expected
             or any(not slot.enabled or slot.charter or slot.area_labels or slot.launch_options
