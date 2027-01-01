@@ -39,6 +39,28 @@ Use [Harnesses](/features/harnesses) for guarded native pages. Local projects sc
 
 ## Connect a backlog with the current flow
 
+### Set up from the factory terminal
+
+In Quick start mode, run this command as the user that runs the controller. Start the controller first.
+
+```bash
+bash scripts/synth-city setup --repo OWNER/NAME --harness codex-cli
+```
+
+The command asks for a repository and harness if you do not give them. Use `--builders N` to select one to four builders (default two). Use `--path DIR` for an existing primary checkout in the factory account's home. Use `--team NAME` to select the team name. The default name is the repository name. The default checkout is in the factory's setup repository folder.
+
+The command checks the factory and shows the full plan. Read the checks and the plan. Type `yes` to approve that exact plan. If a check is blocked or unknown, follow its instructions and run a new preview.
+
+Use `--dry-run` to see the plan without starting setup or agents. The command makes a one-time local sign-in code, also in a dry run. Making this code cancels an older unused local sign-in code. The command ends its own session on exit.
+
+Quick start trusts every process of the factory account. The confirmation protects against mistakes by the user. It cannot protect against another process of that account.
+
+When setup finishes, the command shows the agent launch plan. Type `yes` again to start those agents. Setup leaves team autonomy and the repository scope off. Open **Supervisor** in the factory web app. Review the settings on **Teams → Autonomy** before you enable automatic work and the repository scope.
+
+If setup is interrupted, review its state and confirm a new preview. If a launch result is unclear, check **Teams** before another launch. In Dedicated mode, use **Add a repository** in the web app.
+
+### Set up in the web app
+
 Before connecting a repository:
 
 1. Set `GITHUB_TOKEN` in `backend/.env` (`chmod 600 backend/.env`), then restart the backend. See [Configure the factory](/guide/configure-the-factory#server-settings). For a private repository, read [Private repositories](/guide/configure-the-factory#private-repositories) first: a fine-grained token cannot be its `GITHUB_TOKEN`.
