@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import re
+import signal
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
@@ -17,7 +18,7 @@ from uuid import UUID
 from sqlalchemy import text
 
 from app.cli.doctor import _read_only_engine
-from app.cli.sign_in import _guarded_database, _settings, issue_code
+from app.cli.sign_in import _guarded_database, _instance_id, _settings, issue_code
 from app.utils.peer_process import find_pid_for_inode, format_endpoint, read_proc_stat
 
 _BACKEND = Path(__file__).resolve().parents[2]
@@ -44,8 +45,7 @@ async def _local_instance(settings) -> UUID:
         async with engine.connect() as connection:
             if engine.dialect.name != "sqlite":
                 await connection.execute(text("SET TRANSACTION READ ONLY"))
-            value = await connection.scalar(text("SELECT instance_id FROM factory_instance WHERE id = 1"))
-            return UUID(str(value))
+            return await _instance_id(connection)
     finally:
         await engine.dispose()
 
@@ -212,7 +212,7 @@ class LocalSession:
         with self._checked_connection() as connection:
             code = None
             try:
-                code = asyncio.run(issue_code(settings))
+                code = asyncio.run(issue_code(settings, expected_instance_id=self._instance_id))
             except Exception:
                 pass
             if code is None:
@@ -234,23 +234,57 @@ class LocalSession:
             self._token = None
 
 
+def _check_layout() -> None:
+    # The settings import must happen inside the guarded entry point.
+    from app.services.installation.layout import load_layout
+
+    found = load_layout()
+    if found.layout.mode == "dedicated":
+        raise LocalSessionError("The setup command is unavailable in Dedicated mode. Use the web page instead.")
+    if found.errors:
+        raise LocalSessionError("The factory's installation layout cannot be checked. Check it before continuing.")
+
+
+def _terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+@contextmanager
+def _termination_handlers():
+    """Turn catchable termination signals into exits that run the cleanup."""
+    previous = {}
+    try:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                previous[signum] = signal.signal(signum, _terminate)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 @contextmanager
 def local_session():
     """Yield a device session for one local command, then end it on every catchable exit."""
-    try:
-        settings = _settings()
-        instance_id = asyncio.run(_local_instance(settings))
-    except Exception:
-        raise LocalSessionError("The local factory's database cannot be checked. Start its controller first.") from None
-    session = LocalSession(settings, instance_id)
-    try:
-        session._sign_in(settings)
-        yield session
-    except BaseException as exc:
+    with _termination_handlers():
         try:
+            settings = _settings()
+        except Exception:
+            raise LocalSessionError("The factory's settings cannot be checked.") from None
+        _check_layout()
+        try:
+            instance_id = asyncio.run(_local_instance(settings))
+        except Exception:
+            raise LocalSessionError("The local factory's database cannot be checked. Start its controller first.") from None
+        session = LocalSession(settings, instance_id)
+        try:
+            session._sign_in(settings)
+            yield session
+        except BaseException as exc:
+            try:
+                session._sign_out()
+            except LocalSessionError:
+                exc.add_note("The local sign-out could not be confirmed. The device session expires by itself.")
+            raise
+        else:
             session._sign_out()
-        except LocalSessionError:
-            exc.add_note("The local sign-out could not be confirmed. The device session expires by itself.")
-        raise
-    else:
-        session._sign_out()

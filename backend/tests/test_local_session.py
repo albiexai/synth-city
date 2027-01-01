@@ -1,6 +1,7 @@
 """The local command sends credentials only to a proved controller on this computer."""
 import json
 import os
+import signal
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,7 @@ import pytest
 
 from app.cli import local_session as local
 from app.config import settings
+from app.services.installation import layout as installation_layout
 
 pytestmark = pytest.mark.invariant
 INSTANCE = UUID("d93ab7d2-59e4-4d15-bbbf-3b74ec90cbae")
@@ -21,7 +23,11 @@ TOKEN = "t" * 43
 @pytest.fixture
 def listener(monkeypatch):
     calls = []
-    state = {"instance_id": str(INSTANCE), "complete_status": 200, "close_status": False, "malformed": False}
+    state = {"instance_id": str(INSTANCE), "complete_status": 200, "close_status": False, "malformed": False,
+             "mode": "quick_start", "request_status": 204}
+    layout = installation_layout._derived_layout()
+    monkeypatch.setattr(installation_layout, "load_layout", lambda: installation_layout.LayoutResult(
+        layout.model_copy(update={"mode": state["mode"]}), "derived", None, []))
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -40,6 +46,8 @@ def listener(monkeypatch):
             if self.path.endswith("/complete"):
                 value = {"session_token": TOKEN, "detail": CODE}
                 self.answer(state["complete_status"], value, malformed=state["malformed"])
+            elif self.path.endswith("/example") and state["request_status"] != 204:
+                self.answer(state["request_status"], {"detail": TOKEN, "code": CODE})
             else:
                 self.answer(204, None)
 
@@ -71,7 +79,8 @@ def listener(monkeypatch):
             thread.join(5)
 
 
-@pytest.mark.parametrize("cause", ["another listener", "instance mismatch", "closed connection"])
+@pytest.mark.parametrize("cause", ["another listener", "instance mismatch", "closed connection", "dedicated",
+                                    "changed during issuance"])
 def test_an_unproved_listener_gets_no_code(listener, monkeypatch, cause):
     calls, state, issuer = listener
     if cause != "another listener":
@@ -80,33 +89,69 @@ def test_an_unproved_listener_gets_no_code(listener, monkeypatch, cause):
         state["instance_id"] = str(UUID(int=1))
     elif cause == "closed connection":
         state["close_status"] = True
-    with pytest.raises(local.LocalSessionError):
+    elif cause == "dedicated":
+        state["mode"] = "dedicated"
+    elif cause == "changed during issuance":
+        from app.cli.sign_in import _Refused
+
+        async def changed(_settings, *, expected_instance_id):
+            assert expected_instance_id == INSTANCE
+            raise _Refused("The issuing database has changed.")
+
+        issuer.side_effect = changed
+    with pytest.raises(local.LocalSessionError) as error:
         with local.local_session():
             pytest.fail("The client accepted an unproved connection")
-    issuer.assert_not_awaited()
+    if cause == "changed during issuance":
+        issuer.assert_awaited_once_with(settings, expected_instance_id=INSTANCE)
+    else:
+        issuer.assert_not_awaited()
     assert all(call[2] is None for call in calls)
-    if cause == "another listener":
+    if cause in ("another listener", "dedicated"):
         assert calls == []
+    if cause == "dedicated":
+        assert "Dedicated mode" in str(error.value) and "web page" in str(error.value)
 
 
-@pytest.mark.parametrize("error", [None, RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize("error", [None, RuntimeError, KeyboardInterrupt, signal.SIGTERM, signal.SIGHUP])
 def test_sign_out_after_each_exit(listener, monkeypatch, error):
     calls, _, issuer = listener
     monkeypatch.setattr(local, "_controller_process", lambda pid: pid == os.getpid())
 
-    def command():
-        with local.local_session() as session:
-            assert TOKEN not in repr(session)
-            session.request("POST", "/example", json={"value": 1})
-            if error is not None:
-                raise error("fixture")
+    def previous_handler(_signum, _frame):
+        pytest.fail("The old handler ran before local sign-out")
 
-    if error is None:
-        command()
-    else:
-        with pytest.raises(error):
+    signum = error if isinstance(error, signal.Signals) else signal.SIGTERM
+    ignored = signal.SIGHUP if signum == signal.SIGTERM else signal.SIGTERM
+    old_handler = signal.signal(signum, previous_handler)
+    old_ignored = signal.signal(ignored, signal.SIG_IGN)
+    try:
+        def command():
+            with local.local_session() as session:
+                assert TOKEN not in repr(session)
+                session.request("POST", "/example", json={"value": 1})
+                assert signal.getsignal(ignored) == signal.SIG_IGN
+                signal.raise_signal(ignored)
+                if isinstance(error, signal.Signals):
+                    signal.raise_signal(error)
+                elif error is not None:
+                    raise error("fixture")
+
+        if error is None:
             command()
-    issuer.assert_awaited_once()
+        elif isinstance(error, signal.Signals):
+            with pytest.raises(SystemExit) as stopped:
+                command()
+            assert stopped.value.code == 128 + error
+        else:
+            with pytest.raises(error):
+                command()
+        assert signal.getsignal(signum) is previous_handler
+        assert signal.getsignal(ignored) == signal.SIG_IGN
+    finally:
+        signal.signal(signum, old_handler)
+        signal.signal(ignored, old_ignored)
+    issuer.assert_awaited_once_with(settings, expected_instance_id=INSTANCE)
     assert [path.removeprefix(settings.api_v1_prefix) for path, _, _ in calls] == [
         "/auth/status", "/auth/local/complete", "/auth/status", "/example", "/auth/status", "/auth/sign-out",
     ]
@@ -115,23 +160,43 @@ def test_sign_out_after_each_exit(listener, monkeypatch, error):
     assert calls[3][1] == calls[5][1] == TOKEN
 
 
-@pytest.mark.parametrize("status", [302, 500, 200])
+@pytest.mark.parametrize("status", [302, 500, 200, "active"])
 def test_no_secret_in_output_failure_args_or_environment(listener, monkeypatch, capsys, status):
     calls, state, _ = listener
     monkeypatch.setattr(local, "_controller_process", lambda pid: pid == os.getpid())
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
-    state["complete_status"] = status
-    state["malformed"] = status == 200
     args, environment = sys.argv[:], dict(os.environ)
-    with pytest.raises(local.LocalSessionError) as error:
-        with local.local_session():
-            pytest.fail("Redemption succeeded")
-    captured = capsys.readouterr()
-    assert captured.out == captured.err == ""
-    assert all(secret not in str(error.value) and secret not in repr(error.value) for secret in (CODE, TOKEN))
-    assert error.value.__context__ is None
-    assert sys.argv == args and dict(os.environ) == environment
-    assert len(calls) == 2  # no second redemption, and no redirect
+
+    def no_disclosure():
+        captured = capsys.readouterr()
+        assert captured.out == captured.err == ""
+        same = sys.argv == args and dict(os.environ) == environment
+        assert same
+
+    def safe_error(error):
+        assert all(secret not in str(error) and secret not in repr(error) for secret in (CODE, TOKEN))
+        assert error.__context__ is None
+
+    if status == "active":
+        state["request_status"] = 500
+        with local.local_session() as session:
+            no_disclosure()
+            assert TOKEN not in repr(session)
+            with pytest.raises(local.LocalSessionError) as error:
+                session.request("POST", "/example")
+            safe_error(error.value)
+            no_disclosure()
+        assert calls[-1][0].endswith("/auth/sign-out")
+        assert calls[-1][1] == TOKEN
+    else:
+        state["complete_status"] = status
+        state["malformed"] = status == 200
+        with pytest.raises(local.LocalSessionError) as error:
+            with local.local_session():
+                pytest.fail("Redemption succeeded")
+        safe_error(error.value)
+        assert len(calls) == 2  # no second redemption, and no redirect
+    no_disclosure()
 
 
 @pytest.mark.parametrize("cause", ["another listener", "instance mismatch", "database changed"])

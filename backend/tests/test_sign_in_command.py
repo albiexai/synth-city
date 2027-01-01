@@ -435,12 +435,32 @@ async def test_on_postgresql(new_factory):
 
 
 def test_guarded_code_issuer_does_not_print(factory):
-    process = subprocess.run(
-        [sys.executable, "-c", "import asyncio; from app.cli.sign_in import _settings, issue_code; "
-         "from app.cli.local_session import _local_instance; "
-         "assert asyncio.run(_local_instance(_settings())) is not None; "
-         "code = asyncio.run(issue_code(_settings())); assert len(code) == 32"],
-        cwd=factory.backend, env=factory.env(), capture_output=True, text=True, timeout=60)
+    script = (
+        "import asyncio; from app.cli.sign_in import _settings, issue_code; "
+        "from app.cli.local_session import _local_instance; "
+        "settings = _settings(); expected = asyncio.run(_local_instance(settings)); "
+        "code = asyncio.run(issue_code(settings, expected_instance_id=expected)); assert len(code) == 32"
+    )
+    process = subprocess.run([sys.executable, "-c", script], cwd=factory.backend, env=factory.env(),
+                             capture_output=True, text=True, timeout=60)
     assert process.returncode == 0
     assert (not process.stdout and not process.stderr)
-    assert len(factory.rows("SELECT id FROM signin_attempts")) == 1
+    before = factory.rows("SELECT handle_sha256 FROM signin_attempts")
+    assert len(before) == 1
+    # The previously checked instance differs. Do not replace the earlier code.
+    script = """
+import asyncio
+from uuid import UUID
+from app.cli.sign_in import _Refused, _settings, issue_code
+try:
+    asyncio.run(issue_code(_settings(), expected_instance_id=UUID(int=1)))
+except _Refused:
+    pass
+else:
+    raise AssertionError("Accepted a different database")
+"""
+    process = subprocess.run([sys.executable, "-c", script], cwd=factory.backend, env=factory.env(),
+                             capture_output=True, text=True, timeout=60)
+    assert process.returncode == 0
+    assert (not process.stdout and not process.stderr)
+    assert factory.rows("SELECT handle_sha256 FROM signin_attempts") == before

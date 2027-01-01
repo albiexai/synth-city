@@ -12,6 +12,7 @@ import pwd
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL
@@ -145,7 +146,12 @@ async def _guarded_database(settings) -> tuple[str | URL, int]:
     return url, await _first_admin(url)
 
 
-async def issue_code(settings) -> str:
+async def _instance_id(connection) -> UUID:
+    value = await connection.scalar(text("SELECT instance_id FROM factory_instance WHERE id = 1"))
+    return UUID(str(value))
+
+
+async def issue_code(settings, *, expected_instance_id: UUID | None = None) -> str:
     """Issue a code after the same checks as sign-in, without printing it."""
     await _guarded_database(settings)
 
@@ -154,8 +160,16 @@ async def issue_code(settings) -> str:
     from app.services.local_signin import issue_local_code
 
     try:
-        async with database.AsyncSessionLocal() as db:
-            return await issue_local_code(db)
+        if expected_instance_id is None:
+            async with database.AsyncSessionLocal() as db:
+                return await issue_local_code(db)
+        # Verify the writable connection itself. The session joins this transaction;
+        # the outer commit publishes the code only after the checked write succeeds.
+        async with database.engine.begin() as connection:
+            if await _instance_id(connection) != expected_instance_id:
+                raise _Refused("The local factory's database has changed.")
+            async with database.AsyncSessionLocal(bind=connection) as db:
+                return await issue_local_code(db)
     finally:
         await database.engine.dispose()
 
