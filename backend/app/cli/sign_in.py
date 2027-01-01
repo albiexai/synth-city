@@ -134,15 +134,20 @@ async def _end_all(db, user_id: int) -> int:
     return ended
 
 
-async def _run(args: argparse.Namespace) -> None:
-    settings = _settings()
+async def _guarded_database(settings) -> tuple[str | URL, int]:
+    """Check the installation without importing the writable database."""
     try:
         url = _read_only_url(settings)
         _check_no_move_is_pending(settings)
     except (OSError, RuntimeError) as exc:
         raise _Refused(f"The files of this installation cannot be checked ({type(exc).__name__}). {_START_FIRST} "
                        "Use the user that runs the controller.") from None
-    user_id = await _first_admin(url)
+    return url, await _first_admin(url)
+
+
+async def issue_code(settings) -> str:
+    """Issue a code after the same checks as sign-in, without printing it."""
+    await _guarded_database(settings)
 
     # From here on the application may be imported: it has no file to move.
     from app import database
@@ -150,14 +155,26 @@ async def _run(args: argparse.Namespace) -> None:
 
     try:
         async with database.AsyncSessionLocal() as db:
-            if args.end_all:
+            return await issue_local_code(db)
+    finally:
+        await database.engine.dispose()
+
+
+async def _run(args: argparse.Namespace) -> None:
+    settings = _settings()
+    if args.end_all:
+        _, user_id = await _guarded_database(settings)
+        from app import database
+
+        try:
+            async with database.AsyncSessionLocal() as db:
                 ended = await _end_all(db, user_id)
                 print(f"Ended sessions of the first admin: {ended}. Unused sign-in codes no longer work.")
                 print("The running controller closes live terminals within 10 seconds.")
                 return
-            code = await issue_local_code(db)
-    finally:
-        await database.engine.dispose()
+        finally:
+            await database.engine.dispose()
+    code = await issue_code(settings)
     print("Open this link on this computer within 10 minutes:")
     print(f"http://localhost:{args.port or settings.port}/sign-in#code={code}")
     print("Or type this code in the terminal client:")

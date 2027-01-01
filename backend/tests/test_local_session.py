@@ -1,0 +1,159 @@
+"""The local command sends credentials only to a proved controller on this computer."""
+import json
+import os
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import AsyncMock
+from uuid import UUID
+
+import pytest
+
+from app.cli import local_session as local
+from app.config import settings
+
+pytestmark = pytest.mark.invariant
+INSTANCE = UUID("d93ab7d2-59e4-4d15-bbbf-3b74ec90cbae")
+CODE = "c" * 32
+TOKEN = "t" * 43
+
+
+@pytest.fixture
+def listener(monkeypatch):
+    calls = []
+    state = {"instance_id": str(INSTANCE), "complete_status": 200, "close_status": False, "malformed": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            calls.append((self.path, self.headers.get(local._SESSION_HEADER), None))
+            self.answer(200, {"instance_id": state["instance_id"], "local_signin_available": True},
+                        close=state["close_status"])
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            calls.append((self.path, self.headers.get(local._SESSION_HEADER), json.loads(body) if body else None))
+            if self.path.endswith("/complete"):
+                value = {"session_token": TOKEN, "detail": CODE}
+                self.answer(state["complete_status"], value, malformed=state["malformed"])
+            else:
+                self.answer(204, None)
+
+        def answer(self, status, value, *, close=False, malformed=False):
+            payload = json.dumps(value).encode() if value is not None else b""
+            if malformed:
+                payload = payload[:-1]
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(payload)))
+            if status == 302:
+                self.send_header("Location", "/steal")
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setattr(settings, "port", server.server_port)
+        monkeypatch.setattr(local, "_local_instance", AsyncMock(return_value=INSTANCE))
+        issuer = AsyncMock(return_value=CODE)
+        monkeypatch.setattr(local, "issue_code", issuer)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield calls, state, issuer
+        finally:
+            server.shutdown()
+            thread.join(5)
+
+
+@pytest.mark.parametrize("cause", ["another listener", "instance mismatch", "closed connection"])
+def test_an_unproved_listener_gets_no_code(listener, monkeypatch, cause):
+    calls, state, issuer = listener
+    if cause != "another listener":
+        monkeypatch.setattr(local, "_controller_process", lambda pid: pid == os.getpid())
+    if cause == "instance mismatch":
+        state["instance_id"] = str(UUID(int=1))
+    elif cause == "closed connection":
+        state["close_status"] = True
+    with pytest.raises(local.LocalSessionError):
+        with local.local_session():
+            pytest.fail("The client accepted an unproved connection")
+    issuer.assert_not_awaited()
+    assert all(call[2] is None for call in calls)
+    if cause == "another listener":
+        assert calls == []
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError, KeyboardInterrupt])
+def test_sign_out_after_each_exit(listener, monkeypatch, error):
+    calls, _, issuer = listener
+    monkeypatch.setattr(local, "_controller_process", lambda pid: pid == os.getpid())
+
+    def command():
+        with local.local_session() as session:
+            assert TOKEN not in repr(session)
+            session.request("POST", "/example", json={"value": 1})
+            if error is not None:
+                raise error("fixture")
+
+    if error is None:
+        command()
+    else:
+        with pytest.raises(error):
+            command()
+    issuer.assert_awaited_once()
+    assert [path.removeprefix(settings.api_v1_prefix) for path, _, _ in calls] == [
+        "/auth/status", "/auth/local/complete", "/auth/status", "/example", "/auth/status", "/auth/sign-out",
+    ]
+    assert calls[1][2] == {"code": CODE, "client": "device", "remember": False}
+    assert calls[1][1] is None
+    assert calls[3][1] == calls[5][1] == TOKEN
+
+
+@pytest.mark.parametrize("status", [302, 500, 200])
+def test_no_secret_in_output_failure_args_or_environment(listener, monkeypatch, capsys, status):
+    calls, state, _ = listener
+    monkeypatch.setattr(local, "_controller_process", lambda pid: pid == os.getpid())
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    state["complete_status"] = status
+    state["malformed"] = status == 200
+    args, environment = sys.argv[:], dict(os.environ)
+    with pytest.raises(local.LocalSessionError) as error:
+        with local.local_session():
+            pytest.fail("Redemption succeeded")
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+    assert all(secret not in str(error.value) and secret not in repr(error.value) for secret in (CODE, TOKEN))
+    assert error.value.__context__ is None
+    assert sys.argv == args and dict(os.environ) == environment
+    assert len(calls) == 2  # no second redemption, and no redirect
+
+
+@pytest.mark.parametrize("cause", ["another listener", "instance mismatch", "database changed"])
+def test_reconnect_checks_proof_before_sending_session(listener, monkeypatch, cause):
+    calls, state, _ = listener
+    trusted = True
+    monkeypatch.setattr(local, "_controller_process", lambda pid: trusted and pid == os.getpid())
+    with local.local_session() as session:
+        if cause == "another listener":
+            trusted = False
+        elif cause == "instance mismatch":
+            state["instance_id"] = str(UUID(int=1))
+        else:
+            local._local_instance.return_value = UUID(int=1)
+        try:
+            with pytest.raises(local.LocalSessionError):
+                session.request("GET", "/example")
+            assert len(calls) == (3 if cause == "instance mismatch" else 2)
+            if cause == "instance mismatch":
+                assert calls[-1][1:] == (None, None)
+        finally:
+            trusted = True
+            state["instance_id"] = str(INSTANCE)
+            local._local_instance.return_value = INSTANCE
+    assert calls[-1][0].endswith("/auth/sign-out")
