@@ -86,16 +86,34 @@ def checkout(scenario):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("online,expected", [(True, "repairable"), (False, "blocked")])
+@pytest.mark.parametrize("online,obstruction,expected", [
+    (True, None, "repairable"), (False, None, "blocked"),
+    (True, "file", "blocked"), (True, "unwritable", "blocked"), (True, "unreadable", "unknown"),
+])
 async def test_absent_own_checkout_and_labels_repairable_only_online_quick_start(db, scenario, monkeypatch,
-                                                                                online, expected):
-    _, _, remote, _, _ = scenario
+                                                                                online, obstruction, expected):
+    root, _, remote, _, _ = scenario
+    if obstruction == "file":
+        (root / "Example").write_text("not a directory")
+    elif obstruction == "unwritable":
+        access = service.os.access
+        monkeypatch.setattr(service.os, "access", lambda path, *args, **kwargs:
+                            False if Path(path) == root else access(path, *args, **kwargs))
+    elif obstruction == "unreadable":
+        stat = Path.stat
+
+        def unreadable(path, *args, **kwargs):
+            if path == root:
+                raise PermissionError
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", unreadable)
     monkeypatch.setattr(settings, "test_instance", not online)
     remote.list_repo_labels.return_value = []
     result = await inspect(db, scenario)
     assert result.status == expected
     assert result.checks["checkout"].status == expected
-    if online:
+    if expected == "repairable":
         assert result.checks["dispatch_label"].status == expected
         assert result.checks["design_label"].status == expected
         assert set(result.deferred) == {"checkout_identity", "fetch_origin", "push_origin", "local_base"}
@@ -103,9 +121,10 @@ async def test_absent_own_checkout_and_labels_repairable_only_online_quick_start
         assert result.facts.dispatch_label.create
         assert result.facts.supervisor.permission_mode == "ask"
     else:
-        remote.get_repository.assert_not_awaited()
-        assert result.checks["dispatch_label"].status == "unknown"
         assert result.facts is None
+        if not online:
+            remote.get_repository.assert_not_awaited()
+            assert result.checks["dispatch_label"].status == "unknown"
 
 
 @pytest.mark.asyncio
@@ -151,9 +170,16 @@ async def test_unknown_observation_never_produces_facts(db, scenario, probe, che
 
 
 @pytest.mark.asyncio
-async def test_wrong_push_origin_blocks_and_deferred_check_refuses_it(db, scenario):
+@pytest.mark.parametrize("origins", [("git@github.com:Elsewhere/Project.git",),
+                                    (" git@github.com:Example/Project.git",),
+                                    ("git@github.com:Example/Project.git ",),
+                                    ("git@github.com:Example/Project.git\r",),
+                                    ("git@github.com:Example/Project.git", "https://github.com/Example/Project.git")])
+async def test_wrong_push_origin_blocks_and_deferred_check_refuses_it(db, scenario, origins):
     path = checkout(scenario)
-    git(path, "remote", "set-url", "--push", "origin", "git@github.com:Elsewhere/Project.git")
+    git(path, "remote", "set-url", "--push", "origin", origins[0])
+    for url in origins[1:]:
+        git(path, "remote", "set-url", "--push", "--add", "origin", url)
     result = await inspect(db, scenario)
     assert result.checks["push_origin"].status == "blocked"
     assert result.facts is None
@@ -179,8 +205,10 @@ async def test_unsupported_layout_blocks_before_other_probes(db, scenario, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider,mail_ready", [("claude-code", True), ("codex-cli", True), ("codex-cli", False)])
-async def test_selected_harness_is_checked_without_an_enabled_team(tmp_path, monkeypatch, provider, mail_ready):
+@pytest.mark.parametrize("provider,restriction,status", [("claude-code", None, "ready"),
+    ("codex-cli", None, "ready"), ("codex-cli", "invalid", "unknown"),
+    ("codex-cli", "disabled_tools", "blocked"), ("codex-cli", "enabled_tools", "blocked")])
+async def test_selected_harness_is_checked_without_an_enabled_team(tmp_path, monkeypatch, provider, restriction, status):
     from app.services import providers, agent_mail_install_service as mail
     from app.services.installation.checks import harnesses
 
@@ -199,14 +227,19 @@ async def test_selected_harness_is_checked_without_an_enabled_team(tmp_path, mon
         claude_code_mcp_installed=True, claude_code_hooks_missing=[]))
     if provider == "codex-cli":
         transport = {"type": "stdio", "command": "python", "args": ["fake-shim"], "env": {}}
-        output = json.dumps({"enabled": True, "transport": transport}) if mail_ready else "invalid"
+        expected = {"enabled": True, "transport": transport, "enabled_tools": None, "disabled_tools": None}
+        entry = expected.copy()
+        if restriction in {"enabled_tools", "disabled_tools"}:
+            entry[restriction] = ["unrelated"] if restriction == "enabled_tools" else ["synth_city_whoami", "synth_city_check_inbox"]
+        output = "invalid" if restriction == "invalid" else json.dumps(entry)
         monkeypatch.setattr(mail, "_codex_executor", lambda: SimpleNamespace(
             execute=lambda *_args, **_kwargs: SimpleNamespace(exit_code=0, stdout=output)))
-        monkeypatch.setattr(mail, "codex_mail_launch", lambda: ((), {"transport": transport}))
+        monkeypatch.setattr(mail, "codex_mail_launch", lambda: ((), expected))
         monkeypatch.setattr(mail, "installed_codex_hooks", lambda: list(mail.CODEX_MAIL_HOOK_EVENTS))
         monkeypatch.setattr(harnesses, "_codex_expiry", lambda: None)
     request = SetupRequest(repo_owner="example", repo_name="project", harness=provider)
     checks = await service.harness_checks(request, layout)
     assert selected == [provider]
     assert checks["harness.binary"].status == checks["harness.login"].status == "ready"
-    assert checks["harness.agent_mail"].status == ("ready" if mail_ready else "unknown")
+    assert checks["harness.agent_mail"].status == status
+    assert f"synth-city agent-mail apply {provider} --url {mail.synth_city_base_url()}" in checks["harness.agent_mail"].remedy

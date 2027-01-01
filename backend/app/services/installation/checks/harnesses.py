@@ -336,10 +336,10 @@ async def _agent_mail(ctx: CheckContext, *, selected: str | None = None) -> list
             if result.exit_code != 0:
                 return Reading("unknown", "Codex Agent Mail could not be observed")
             entry = json.loads(result.stdout)
-            expected = mail.codex_mail_launch()[1]["transport"]
+            expected = mail.codex_mail_launch()[1]
             transport = entry["transport"]
-            present = (entry.get("enabled") is True and
-                       all(transport.get(key) == expected[key] for key in ("type", "command", "args", "env")))
+            present = (all(entry[key] == expected[key] for key in ("enabled", "enabled_tools", "disabled_tools")) and
+                       all(transport[key] == expected["transport"][key] for key in ("type", "command", "args", "env")))
             status = SimpleNamespace(codex_cli_available=True,
                                      codex_mcp_installed=present,
                                      codex_hooks_missing=[event for event in mail.CODEX_MAIL_HOOK_EVENTS

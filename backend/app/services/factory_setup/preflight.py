@@ -3,6 +3,7 @@
 import asyncio
 import os
 import pwd
+import stat
 import subprocess
 import tomllib
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import listed_permission_modes, settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, TeamGithubScope
 from app.models.schemas import SetupPreflightCheck
+from app.services.agent_mail_install_service import synth_city_base_url
 from app.services.factory_audit_service import current_context_key
 from app.services.factory_supervisor import read_factory_supervisor
 from app.services.github_client import GithubClient, GithubClientResponseError, github_client
@@ -142,9 +144,9 @@ def setup_environment() -> dict[str, str]:
 
 
 def _command(*argv: str) -> str | None:
-    result = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL, text=True,
+    result = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL,
                             cwd="/", env=setup_environment(), timeout=5, check=False)
-    return result.stdout.strip() if result.returncode == 0 else None
+    return result.stdout.decode("utf-8").removesuffix("\n") if result.returncode == 0 else None
 
 
 async def stored_github_ready(owner: str, repo: str, repository_id: int) -> bool:
@@ -218,7 +220,17 @@ def _checkout_location(request: SetupRequest, owner: str, repo: str, repair: boo
         return path, Check("ready", "checkout_available")
     if raw.exists() or raw.is_symlink() or given or not repair:
         return path, Check("blocked", "checkout_unavailable", "Select an available primary checkout.")
-    return path, Check("repairable", "checkout_clone_required", "Setup will clone this checkout after approval.")
+    for parent in path.parents:
+        try:
+            info = parent.stat()
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError:
+            break
+        if stat.S_ISDIR(info.st_mode) and os.access(parent, os.W_OK | os.X_OK, effective_ids=True):
+            return path, Check("repairable", "checkout_clone_required", "Setup will clone this checkout after approval.")
+        break
+    return path, Check("blocked", "checkout_parent_unavailable", "Check the parent folders and SETUP_CHECKOUT_ROOT permissions.")
 
 
 def _label(labels: list[str], name: str, repair: bool) -> tuple[Check, LabelPlan]:
@@ -247,7 +259,7 @@ async def harness_checks(request: SetupRequest, layout: LayoutResult) -> dict[st
     results = await harnesses.selected_harness_readings(ctx, request.harness)
     command = "claude" if request.harness == "claude-code" else "codex"
     remedies = {"binary": f"Install {command} and run {command} --version.",
-                "login": f"Sign in with {command}.", "agent_mail": f"Run synth-city agent-mail apply {request.harness}.",
+                "login": f"Sign in with {command}.", "agent_mail": f"Run synth-city agent-mail apply {request.harness} --url {synth_city_base_url()}",
                 "codex_login_expiry": "Run codex login."}
     return {f"harness.{name}": Check("ready" if reading.state in {"pass", "warn"} else
                                      "blocked" if reading.state == "fail" else "unknown",
