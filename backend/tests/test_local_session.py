@@ -113,23 +113,33 @@ def test_an_unproved_listener_gets_no_code(listener, monkeypatch, cause):
         assert "Dedicated mode" in str(error.value) and "Add a repository" in str(error.value)
 
 
-@pytest.mark.parametrize("error", [None, RuntimeError, KeyboardInterrupt, signal.SIGTERM, signal.SIGHUP])
-def test_sign_out_after_each_exit(listener, monkeypatch, error):
+_EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+@pytest.mark.parametrize(("error", "cleanup_signal"), [
+    (None, signal.SIGTERM), (None, signal.SIGHUP), (None, signal.SIGINT),
+    (RuntimeError, signal.SIGTERM), (KeyboardInterrupt, signal.SIGINT),
+    *((first, second) for first in _EXIT_SIGNALS for second in _EXIT_SIGNALS),
+])
+def test_sign_out_after_each_exit(listener, monkeypatch, error, cleanup_signal):
     calls, _, issuer = listener
     monkeypatch.setattr(local, "_controller_process", lambda pid: pid == os.getpid())
 
     def previous_handler(_signum, _frame):
         pytest.fail("The old handler ran before local sign-out")
 
-    signum = error if isinstance(error, signal.Signals) else signal.SIGTERM
-    ignored = signal.SIGHUP if signum == signal.SIGTERM else signal.SIGTERM
-    old_handler = signal.signal(signum, previous_handler)
-    old_ignored = signal.signal(ignored, signal.SIG_IGN)
+    ignored = next(signum for signum in _EXIT_SIGNALS if signum not in (error, cleanup_signal))
+    original_handlers = {signum: signal.getsignal(signum) for signum in _EXIT_SIGNALS}
+    expected_handlers = dict.fromkeys(_EXIT_SIGNALS, previous_handler)
+    expected_handlers[signal.SIGINT] = signal.default_int_handler
+    expected_handlers[ignored] = signal.SIG_IGN
+    for signum, handler in expected_handlers.items():
+        signal.signal(signum, handler)
     exchange = local._exchange
 
     def exchange_with_signal(connection, method, path, **options):
         if path.endswith("/auth/sign-out"):
-            signal.raise_signal(signum)
+            signal.raise_signal(cleanup_signal)
         return exchange(connection, method, path, **options)
 
     monkeypatch.setattr(local, "_exchange", exchange_with_signal)
@@ -145,20 +155,25 @@ def test_sign_out_after_each_exit(listener, monkeypatch, error):
                 elif error is not None:
                     raise error("fixture")
 
-        if error is None:
-            command()
-        elif isinstance(error, signal.Signals):
-            with pytest.raises(SystemExit) as stopped:
+        try:
+            if error is None:
                 command()
-            assert stopped.value.code == 128 + error
-        else:
-            with pytest.raises(error):
-                command()
-        assert signal.getsignal(signum) is previous_handler
-        assert signal.getsignal(ignored) == signal.SIG_IGN
+            elif error == signal.SIGINT:
+                with pytest.raises(KeyboardInterrupt):
+                    command()
+            elif isinstance(error, signal.Signals):
+                with pytest.raises(SystemExit) as stopped:
+                    command()
+                assert stopped.value.code == 128 + error
+            else:
+                with pytest.raises(error):
+                    command()
+        except KeyboardInterrupt:
+            pytest.fail("Unexpected Ctrl-C interrupted sign-out")
+        assert {signum: signal.getsignal(signum) for signum in _EXIT_SIGNALS} == expected_handlers
     finally:
-        signal.signal(signum, old_handler)
-        signal.signal(ignored, old_ignored)
+        for signum, handler in original_handlers.items():
+            signal.signal(signum, handler)
     issuer.assert_awaited_once_with(settings, expected_instance_id=INSTANCE)
     assert [path.removeprefix(settings.api_v1_prefix) for path, _, _ in calls] == [
         "/auth/status", "/auth/local/complete", "/auth/status", "/example", "/auth/status", "/auth/sign-out",

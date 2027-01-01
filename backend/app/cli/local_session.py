@@ -26,7 +26,7 @@ _HOST = "127.0.0.1"
 _SESSION_HEADER = "x-synth-city-user-session"
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _TIMEOUT = 10
-_TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+_TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _ANSWER_LIMIT = 4 * 1024 * 1024
 _UNPROVED = "The listener is not a proved controller of this installation. Check the controller and its port."
 
@@ -247,24 +247,28 @@ def _check_layout() -> None:
 
 
 def _ignore_termination() -> None:
-    # Closing a terminal can deliver SIGHUP twice. Let the bounded sign-out finish.
+    # Repeated or mixed terminal signals must let the bounded sign-out finish.
     for signum in _TERMINATION_SIGNALS:
         signal.signal(signum, signal.SIG_IGN)
 
 
 def _terminate(signum, _frame):
     _ignore_termination()
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
     raise SystemExit(128 + signum)
 
 
 @contextmanager
 def _termination_handlers():
     """Turn catchable termination signals into exits that run the cleanup."""
-    previous = {}
+    previous = {signum: signal.getsignal(signum) for signum in _TERMINATION_SIGNALS}
+    if any(handler is None for handler in previous.values()):
+        raise LocalSessionError("The command cannot preserve the current signal handlers.")
     try:
-        for signum in _TERMINATION_SIGNALS:
-            if signal.getsignal(signum) != signal.SIG_IGN:
-                previous[signum] = signal.signal(signum, _terminate)
+        for signum, handler in previous.items():
+            if handler != signal.SIG_IGN:
+                signal.signal(signum, _terminate)
         yield
     finally:
         for signum, handler in previous.items():
