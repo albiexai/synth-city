@@ -1,8 +1,9 @@
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from app.services.factory_setup.contracts import (
     BindSupervisor,
+    BranchName,
     CheckoutPlan,
     ComputerChange,
     DirectoryIdentity,
@@ -28,23 +29,39 @@ def request_data():
 ])
 @pytest.mark.parametrize("invalid", ["line\nbreak", "control\x1bcode", "-leading", "too-long"])
 def test_setup_request_refuses_unsafe_text(request_data, field, limit, invalid):
+    prefix = "origin/" if field == "base_ref" else ""
     if invalid == "too-long":
-        invalid = "a" * (limit + 1)
+        invalid = "a" * (limit + 1 - len(prefix))
+    invalid = prefix + invalid
     with pytest.raises(ValidationError):
         SetupRequest.model_validate(request_data | {field: invalid})
 
 
 @pytest.mark.parametrize("invalid", [
     {"repo_owner": "bad--owner"}, {"repo_owner": "owner_1"},
+    {"repo_owner": "owner__octo"}, {"repo_owner": "owner_octo-long"},
+    {"repo_owner": "owner_123456789"}, {"repo_owner": "owner-_octo"},
     {"repo_name": ".."}, {"repo_name": "repo/name"}, {"base_ref": "origin/a..b"},
     {"base_ref": "origin/a.lock/b"}, {"base_ref": "origin/-branch"},
     {"base_ref": "origin/a@{b"}, {"base_ref": "origin/a//b"},
+    {"base_ref": "origin/refs/heads/main"}, {"base_ref": "origin/" + "a" * 40},
+    {"base_ref": "origin/" + "F" * 40},
     {"harness": "other"}, {"builders": True}, {"builders": "2"},
     {"builders": 0}, {"builders": 5}, {"charter": "arbitrary instructions"},
 ])
 def test_setup_request_is_strict(request_data, invalid):
     with pytest.raises(ValidationError):
         SetupRequest.model_validate(request_data | invalid)
+    if "base_ref" in invalid:
+        with pytest.raises(ValidationError):
+            TypeAdapter(BranchName).validate_python(invalid["base_ref"].removeprefix("origin/"))
+
+
+@pytest.mark.parametrize("owner", ["mona-cat_octo", "a_123", "a" * 30 + "_12345678"])
+def test_setup_request_accepts_managed_owner(request_data, owner):
+    request = SetupRequest.model_validate(request_data | {"repo_owner": owner})
+    assert request.repo_owner == owner
+    assert request.base_ref == "origin/HEAD"
 
 
 @pytest.fixture
@@ -128,6 +145,9 @@ def test_same_facts_give_same_full_hash(request_model, facts):
     ("base_branch", "release/v1"), ("base_commit", "b" * 40),
     ("dispatch_label.name", "albiex-synth-city-ready"), ("dispatch_label.create", True),
     ("design_label.name", "ALBIEX-SYNTH-CITY-DESIGN"), ("design_label.create", False),
+    # Changing the discriminator alone makes an intentionally invalid model.
+    pytest.param("supervisor.purpose", "bind_supervisor",
+                 marks=pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")),
     ("supervisor.actor_id", 13),
     ("supervisor.expected_binding_version", 2), ("supervisor.expected_team_context_key", "new-key"),
     ("supervisor.permission_mode", "unattended"), ("supervisor.model", "different"),

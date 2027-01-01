@@ -29,7 +29,8 @@ def _safe_text(value: str) -> str:
 
 
 def _github_owner(value: str) -> str:
-    if not re.fullmatch(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*", value):
+    # GitHub.com managed users have an underscore and a 3-8 character enterprise shortcode.
+    if not re.fullmatch(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*(?:_[a-zA-Z0-9]{3,8})?", value):
         raise ValueError("Invalid GitHub owner name")
     return value
 
@@ -41,8 +42,9 @@ def _github_repo(value: str) -> str:
 
 
 def _git_branch(value: str) -> str:
-    # Validate a literal branch with git ref rules, without starting a process.
-    if (value == "HEAD" or value.startswith("-") or value.endswith(".")
+    # Validate Git and GitHub branch rules without starting a process.
+    if (value == "HEAD" or value.startswith(("-", "refs/")) or value.endswith(".")
+            or re.fullmatch(r"[0-9a-fA-F]{40}", value)
             or ".." in value or "@{" in value or any(char in value for char in " ~^:?*[\\")
             or any(not part or part.startswith(".") or part.endswith(".lock") for part in value.split("/"))):
         raise ValueError("Invalid Git branch name")
