@@ -1,0 +1,245 @@
+"""Read-only S2 observations with fake GitHub and isolated checkouts."""
+# ruff: noqa: F811  (db is a shared pytest fixture)
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.config import settings
+from app.services.factory_setup import preflight as service
+from app.services.factory_setup.contracts import FirstSupervisor, SetupRequest, SupervisorWorktree
+from app.services.installation.layout import load_layout
+from tests.agent_teams.test_github_verification_service import db as db
+
+
+LABELS = ["Albiex-Synth-City-Ready", "ALBIEX-SYNTH-CITY-DESIGN"]
+
+
+def git(path, *args):
+    return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+@pytest.fixture
+def scenario(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    root = home / "repositories"
+    root.mkdir()
+    monkeypatch.setattr(settings, "setup_checkout_root", str(root))
+    monkeypatch.setattr(settings, "github_token", "fake-polling-credential")
+    monkeypatch.setattr(service, "factory_home", lambda: home)
+    layout = load_layout(tmp_path / "absent-layout")._replace(errors=[])
+    layout = layout._replace(layout=layout.layout.model_copy(update={"mode": "quick_start"}))
+    monkeypatch.setattr(service, "load_layout", lambda: layout)
+    monkeypatch.setattr(service, "stored_github_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "harness_checks", AsyncMock(return_value={
+        "harness.binary": service.Check(status="ready", code="harness_binary_ready", remedy="No action required."),
+    }))
+    monkeypatch.setattr(service, "supervisor_tmux_problem", lambda: None)
+    monkeypatch.setattr(service, "codex_folder_trusted", lambda *_: False)
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "unattended,ask")
+    remote = AsyncMock()
+    remote.get_repository.return_value = {
+        "id": 134, "full_name": "Example/Project", "default_branch": "main",
+    }
+    remote.get_ref.return_value = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "a" * 40}}
+    remote.list_repo_labels.return_value = LABELS
+    lookup = AsyncMock(return_value=())
+
+    async def resolve(**kwargs):
+        worktree = Path(kwargs["checkout"].path).parent / "supervisors" / "{actor_id}"
+        return service.SupervisorResolution(
+            supervisor=FirstSupervisor(actor_id=None, expected_binding_version=0,
+                                       expected_team_context_key=None, permission_mode="unattended",
+                                       model=None, effort=None, session_id=None,
+                                       worktree=SupervisorWorktree(path=str(worktree), branch="supervisor/{actor_id}",
+                                                                  existing=False)),
+            computer_changes=(),
+        )
+
+    return root, layout, remote, lookup, resolve
+
+
+async def inspect(db, scenario, **changes):
+    _, _, client, lookup, resolver = scenario
+    request = SetupRequest(repo_owner="example", repo_name="project", harness="codex-cli", **changes)
+    return await service.inspect_setup(db, request, owner_user_id=1, provenance_lookup=lookup,
+                                       supervisor_resolver=resolver, client=client)
+
+
+def checkout(scenario):
+    root, _, client, _, _ = scenario
+    path = root / "Example" / "Project" / "main"
+    path.mkdir(parents=True)
+    git(path, "init", "-q")
+    git(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "fixture")
+    git(path, "remote", "add", "origin", "https://github.com/Example/Project.git")
+    commit = git(path, "rev-parse", "HEAD")
+    git(path, "update-ref", "refs/remotes/origin/main", commit)
+    client.get_ref.return_value["object"]["sha"] = commit
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("online,obstruction,expected", [
+    (True, None, "repairable"), (False, None, "blocked"),
+    (True, "file", "blocked"), (True, "unwritable", "blocked"), (True, "unreadable", "unknown"),
+])
+async def test_absent_own_checkout_and_labels_repairable_only_online_quick_start(db, scenario, monkeypatch,
+                                                                                online, obstruction, expected):
+    root, _, remote, _, _ = scenario
+    if obstruction == "file":
+        (root / "Example").write_text("not a directory")
+    elif obstruction == "unwritable":
+        access = service.os.access
+        monkeypatch.setattr(service.os, "access", lambda path, *args, **kwargs:
+                            False if Path(path) == root else access(path, *args, **kwargs))
+    elif obstruction == "unreadable":
+        stat = Path.stat
+
+        def unreadable(path, *args, **kwargs):
+            if path == root:
+                raise PermissionError
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", unreadable)
+    monkeypatch.setattr(settings, "test_instance", not online)
+    remote.list_repo_labels.return_value = []
+    result = await inspect(db, scenario)
+    assert result.status == expected
+    assert result.checks["checkout"].status == expected
+    if expected == "repairable":
+        assert result.checks["dispatch_label"].status == expected
+        assert result.checks["design_label"].status == expected
+        assert set(result.deferred) == {"checkout_identity", "fetch_origin", "push_origin", "local_base"}
+        assert result.facts.checkout.clone
+        assert result.facts.dispatch_label.create
+        assert result.facts.supervisor.permission_mode == "ask"
+    else:
+        assert result.facts is None
+        if not online:
+            remote.get_repository.assert_not_awaited()
+            assert result.checks["dispatch_label"].status == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_missing_explicit_path_blocks(db, scenario):
+    root = scenario[0]
+    result = await inspect(db, scenario, repo_path=str(root / "missing"))
+    assert result.checks["checkout"].status == "blocked"
+    assert result.facts is None
+    assert not result.deferred
+
+
+@pytest.mark.asyncio
+async def test_existing_labels_and_checkout_resolve_exact_facts(db, scenario):
+    path = checkout(scenario)
+    result = await inspect(db, scenario)
+    assert result.status == "ready"
+    facts = result.facts
+    assert (facts.repo_owner, facts.repo_name, facts.repository_id) == ("Example", "Project", 134)
+    assert facts.checkout.path == str(path)
+    assert not facts.checkout.clone
+    assert facts.base_commit == git(path, "rev-parse", "HEAD")
+    assert facts.dispatch_label.name == LABELS[0]
+    assert facts.design_label.name == LABELS[1]
+    assert not facts.dispatch_label.create and not facts.design_label.create
+    scenario[3].assert_awaited_once_with(owner_user_id=1, repository_id=134, team_name="Project", checkout_path=str(path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe,check", [("label_timeout", "dispatch_label"), ("label_none", "dispatch_label"),
+                                         ("repository_none", "repository")])
+async def test_unknown_observation_never_produces_facts(db, scenario, probe, check):
+    checkout(scenario)
+    if probe == "label_timeout":
+        scenario[2].list_repo_labels.side_effect = TimeoutError
+    elif probe == "label_none":
+        scenario[2].list_repo_labels.return_value = None
+    else:
+        scenario[2].get_repository.return_value = None
+    result = await inspect(db, scenario)
+    assert result.status == "unknown"
+    assert result.checks[check].status == "unknown"
+    assert result.facts is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origins", [("git@github.com:Elsewhere/Project.git",),
+                                    (" git@github.com:Example/Project.git",),
+                                    ("git@github.com:Example/Project.git ",),
+                                    ("git@github.com:Example/Project.git\r",),
+                                    ("git@github.com:Example/Project.git", "https://github.com/Example/Project.git")])
+async def test_wrong_push_origin_blocks_and_deferred_check_refuses_it(db, scenario, origins):
+    path = checkout(scenario)
+    git(path, "remote", "set-url", "--push", "origin", origins[0])
+    for url in origins[1:]:
+        git(path, "remote", "set-url", "--push", "--add", "origin", url)
+    result = await inspect(db, scenario)
+    assert result.checks["push_origin"].status == "blocked"
+    assert result.facts is None
+    checks, existing = await service.check_checkout(path, "Example", "Project", "main", git(path, "rev-parse", "HEAD"))
+    assert checks["push_origin"].status == "blocked"
+    assert existing is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,errors", [("dedicated", []), ("quick_start", ["layout: invalid_toml"])])
+async def test_unsupported_layout_blocks_before_other_probes(db, scenario, monkeypatch, mode, errors):
+    layout = scenario[1]._replace(errors=errors, layout=scenario[1].layout.model_copy(update={"mode": mode}))
+    monkeypatch.setattr(service, "load_layout", lambda: layout)
+    result = await inspect(db, scenario)
+    assert len(result.checks) == 1
+    assert result.checks["layout"].status == "blocked"
+    assert result.checks["layout"].code == "setup_dedicated_unsupported"
+    assert "Add a repository" in result.checks["layout"].remedy
+    scenario[2].get_repository.assert_not_awaited()
+    service.harness_checks.assert_not_awaited()
+    service.stored_github_ready.assert_not_awaited()
+    assert result.facts is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider,restriction,status", [("claude-code", None, "ready"),
+    ("codex-cli", None, "ready"), ("codex-cli", "invalid", "unknown"),
+    ("codex-cli", "disabled_tools", "blocked"), ("codex-cli", "enabled_tools", "blocked")])
+async def test_selected_harness_is_checked_without_an_enabled_team(tmp_path, monkeypatch, provider, restriction, status):
+    from app.services import providers, agent_mail_install_service as mail
+    from app.services.installation.checks import harnesses
+
+    layout = load_layout(tmp_path / "absent-layout")._replace(errors=[])
+    login = tmp_path / "claude-login.json"
+    login.write_text("{}")
+    selected = []
+
+    def get_provider(name):
+        selected.append(name)
+        return SimpleNamespace(get_status=lambda: {"installed": True, "version": "1.0"})
+
+    monkeypatch.setattr(providers, "get_provider", get_provider)
+    monkeypatch.setattr(harnesses, "_login_file", lambda _: login)
+    monkeypatch.setattr(harnesses, "_claude_agent_mail", lambda: SimpleNamespace(
+        claude_code_mcp_installed=True, claude_code_hooks_missing=[]))
+    if provider == "codex-cli":
+        transport = {"type": "stdio", "command": "python", "args": ["fake-shim"], "env": {}}
+        expected = {"enabled": True, "transport": transport, "enabled_tools": None, "disabled_tools": None}
+        entry = expected.copy()
+        if restriction in {"enabled_tools", "disabled_tools"}:
+            entry[restriction] = ["unrelated"] if restriction == "enabled_tools" else ["synth_city_whoami", "synth_city_check_inbox"]
+        output = "invalid" if restriction == "invalid" else json.dumps(entry)
+        monkeypatch.setattr(mail, "_codex_executor", lambda: SimpleNamespace(
+            execute=lambda *_args, **_kwargs: SimpleNamespace(exit_code=0, stdout=output)))
+        monkeypatch.setattr(mail, "codex_mail_launch", lambda: ((), expected))
+        monkeypatch.setattr(mail, "installed_codex_hooks", lambda: list(mail.CODEX_MAIL_HOOK_EVENTS))
+        monkeypatch.setattr(harnesses, "_codex_expiry", lambda: None)
+    request = SetupRequest(repo_owner="example", repo_name="project", harness=provider)
+    checks = await service.harness_checks(request, layout)
+    assert selected == [provider]
+    assert checks["harness.binary"].status == checks["harness.login"].status == "ready"
+    assert checks["harness.agent_mail"].status == status
+    assert f"synth-city agent-mail apply {provider} --url {mail.synth_city_base_url()}" in checks["harness.agent_mail"].remedy
