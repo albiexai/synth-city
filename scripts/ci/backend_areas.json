@@ -148,6 +148,7 @@
     "tests/upgrade/test_reference_startup.py": "reads current files: scripts/dev.sh and the service file, through the startup harness",
     "tests/upgrade/test_recovery_contract.py": "reads current files: the web storage migration and the v4 migration guide",
     "tests/supervisor_sessions/": "many files here import test_user_sessions, which reads VERSION",
+    "tests/test_factory_setup_supervisor.py": "imports shared Supervisor session fixtures that read VERSION",
     "tests/users/": "many files here import test_user_sessions, which reads VERSION",
     "tests/agent_bridge/test_access_revocation.py": "resolves a path in scripts, the repository root",
     "tests/agent_mail/test_capability_tokens.py": "imports tests.users.test_user_sessions, which leaves backend/",

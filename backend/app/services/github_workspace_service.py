@@ -156,23 +156,24 @@ class GithubWorkspaceService:
             raise GithubWorkspaceError("Workspace head cannot be attested", "amendment_workspace_unverifiable") from exc
         return head, tree.strip()
 
-    async def _run_git(self, args: list[str]) -> tuple[int, str]:
+    async def _run_git(self, args: list[str], *, environment: dict[str, str] | None = None,
+                       timeout: int = GIT_TIMEOUT_SECONDS) -> tuple[int, str]:
         process = await asyncio.create_subprocess_exec(
             "git",
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env=_GIT_ENV,
+            env=_GIT_ENV if environment is None else environment,
         )
         try:
             stdout, _ = await asyncio.wait_for(
-                process.communicate(), timeout=GIT_TIMEOUT_SECONDS
+                process.communicate(), timeout=timeout
             )
         except asyncio.TimeoutError:
             process.kill()
             await process.wait()
             command = _redact_git_diagnostic(shlex.join(args))
-            return 124, f"git {command} timed out after {GIT_TIMEOUT_SECONDS}s"
+            return 124, f"git {command} timed out after {timeout}s"
         except asyncio.CancelledError:
             with suppress(ProcessLookupError):
                 process.kill()
@@ -529,6 +530,7 @@ class GithubWorkspaceService:
 
     async def prepare_supervisor_checkout(
         self, scope: TeamGithubScope, actor_id: int, *, actor_display_name: str,
+        setup_expected=None, setup_base_commit: str | None = None,
     ) -> pathlib.Path:
         """Create or safely reuse a checkout with the actor's managed commit identity. Never switch its branch."""
         if type(actor_id) is not int or actor_id < 1:
@@ -541,13 +543,23 @@ class GithubWorkspaceService:
             "Supervisor checkout does not match the repository scope", "supervisor_checkout_mismatch",
         )
 
+        commands = self
+        if setup_expected is not None:
+            from app.services.factory_setup.supervisor import check_worktree, setup_git
+
+            if setup_base_commit is None:
+                raise mismatch
+            await check_worktree(scope, actor_id, setup_expected, setup_base_commit)
+            commands = GithubWorkspaceService(runner=lambda args: setup_git(args, timeout=GIT_TIMEOUT_SECONDS))
+
         async def matches_origin(path: pathlib.Path) -> bool:
             expected = f"{scope.repo_owner}/{scope.repo_name}".casefold()
             for flags in ([], ["--push"]):
-                code, output = await self._runner(["-C", str(path), "remote", "get-url", *flags, "--all", "origin"])
+                code, output = await commands._runner(["-C", str(path), "remote", "get-url", *flags, "--all", "origin"])
                 match = re.fullmatch(
                     r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
-                    r"([a-z0-9_.-]+/[a-z0-9_.-]+)", output.strip(), re.IGNORECASE,
+                    r"([a-z0-9_.-]+/[a-z0-9_.-]+)",
+                    output.removesuffix("\n") if setup_expected is not None else output.strip(), re.IGNORECASE,
                 )
                 if code or match is None or match[1].casefold().removesuffix(".git") != expected:
                     return False
@@ -555,34 +567,43 @@ class GithubWorkspaceService:
 
         if root.is_symlink() or checkout.is_symlink():
             raise mismatch
-        source = await self._probe_identity(str(repo))
+        source = await commands._probe_identity(str(repo))
         if source is None or source[2] != str(repo) or not await matches_origin(repo):
             raise mismatch
         if not checkout.exists():
+            if setup_expected is not None and setup_expected.existing:
+                raise mismatch
             root.mkdir(exist_ok=True)
-            branch_exists, _ = await self._runner(
+            branch_exists, _ = await commands._runner(
                 ["-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
             )
+            if setup_expected is not None and (branch_exists not in (0, 1)
+                    or (branch_exists == 0) != setup_expected.branch_exists or checkout.exists() or checkout.is_symlink()):
+                raise mismatch
             options = [str(checkout), branch] if branch_exists == 0 else [
-                "-b", branch, str(checkout), scope.base_ref,
+                "-b", branch, str(checkout), setup_base_commit if setup_expected is not None else scope.base_ref,
             ]
-            code, _ = await self._runner([
+            code, _ = await commands._runner([
                 "-C", str(repo), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                 "worktree", "add", *options,
             ])
             if code:
                 raise GithubWorkspaceError("Supervisor checkout could not be created", "supervisor_checkout_failed")
-        identity = await self._probe_identity(str(checkout))
+        elif setup_expected is not None and not setup_expected.existing:
+            raise mismatch
+        if setup_expected is not None:
+            await check_worktree(scope, actor_id, setup_expected, setup_base_commit, prepared=True)
+        identity = await commands._probe_identity(str(checkout))
         if (identity is None or identity[0] == identity[1] or identity[1] != source[1]
                 or identity[2] != str(checkout) or not await matches_origin(checkout)):
             raise mismatch
         # Any branch or a detached HEAD is fine. The Supervisor may switch, and it can have unfinished work there.
-        helper_code, helpers = await self._runner(
+        helper_code, helpers = await commands._runner(
             ["-C", str(checkout), "config", "--get-regexp", r"^credential(\..*)?\.helper$"]
         )
         if helper_code not in (0, 1) or "git_credential_helper.py" in helpers:
             raise mismatch
-        await self._configure_supervisor_identity(checkout, actor_id, actor_display_name)
+        await commands._configure_supervisor_identity(checkout, actor_id, actor_display_name)
         return checkout
 
     async def prepare_supervisor_git_trust(self, scope: TeamGithubScope, checkout: pathlib.Path) -> None:

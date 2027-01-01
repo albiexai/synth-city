@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.main import app
 from app.models.database import AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, TeamGithubScope, TeamDirector
 from app.models.schemas import AgentTeamPresetCreate, AgentTeamSlotCreate, AgentTeamSlotUpdate
-from app.services import factory_audit_service as audit, factory_supervisor
+from app.services import agent_team_supervisor_service as binding, factory_audit_service as audit, factory_supervisor
 from app.services.agent_team_service import agent_team_service
 from app.services.external_agent_mail_service import external_agent_mail_service
 from app.services.factory_setup import team as service
@@ -114,6 +114,31 @@ async def test_resume_from_provenance_after_each_durable_step(db, scenario, stop
     assert scope.base_ref == "origin/main"
     for field, value in plan.scope.model_dump().items():
         assert getattr(scope, field) == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["interrupted", "compensated", "different"])
+async def test_retry_supervisor_boundary_preserves_proven_team(db, scenario, state):
+    plan, principal, client = scenario
+    setup_id = await accept_and_prepare(db, plan, principal)
+    for step in STEPS:
+        scope = await apply(db, scenario, setup_id, step)
+    actor = await external_agent_mail_service.stage_owned_actor(db, owner_user_id=principal.user_id)
+    await binding.apply_binding(db, scope.team_id, actor_id=actor.id, grace_seconds=None, set_grace=False, recording_actor=None)
+    if state == "compensated":
+        await service.record_setup_event(db, plan, setup_id, "supervisor", principal, team_id=scope.team_id,
+            leader_slot_id=scope.leader_slot_id, scope_id=scope.scope_id, actor_id=actor.id)
+        await binding.apply_binding(db, scope.team_id, actor_id=None, grace_seconds=None, set_grace=False, recording_actor=None)
+    await db.commit()
+    resumed = plan.model_copy(update={"reused_records": await provenance(db, plan), "supervisor": plan.supervisor.model_copy(
+        update={"actor_id": actor.id if state == "interrupted" else None})})
+    next_id = await accept_and_prepare(db, resumed, principal)
+    if state == "different":
+        with pytest.raises(service.SetupTeamError, match="setup_other_supervisor"):
+            await apply(db, (resumed, principal, client), next_id, "team")
+    else:
+        for step in STEPS:
+            assert (await apply(db, (resumed, principal, client), next_id, step)).team_id == scope.team_id
 
 
 @pytest.mark.asyncio
