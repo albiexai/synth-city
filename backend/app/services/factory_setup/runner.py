@@ -1,6 +1,7 @@
 """Serialize setup acceptance and run only the approved durable steps."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -131,7 +132,8 @@ class SetupRunner:
         return SetupPreview(result.status, result.checks, result.deferred, plan, plan_hash(plan))
 
     async def start(self, db: AsyncSession, request: SetupRequest, expected_hash: str, principal: Principal, *,
-                    supervisor_resolver: SupervisorResolver | None = None) -> dict:
+                    supervisor_resolver: SupervisorResolver | None = None,
+                    before_accept: Callable[[SetupPlan], Awaitable[None]] | None = None) -> dict:
         await require_admin_session(db, principal)
         if self.lock.locked():
             raise SetupRunError("setup_busy")
@@ -150,6 +152,8 @@ class SetupRunner:
                 await _check_target(db, plan)
                 if setup_layout_check().status != "ready":
                     raise SetupRunError("setup_dedicated_unsupported")
+                if before_accept is not None:
+                    await before_accept(plan)
                 await record_setup_event(db, plan, setup_id, "accepted", principal)
                 await db.commit()
             except BaseException as exc:
