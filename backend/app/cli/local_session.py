@@ -241,7 +241,7 @@ def _check_layout() -> None:
 
     found = load_layout()
     if found.layout.mode == "dedicated":
-        raise LocalSessionError("The setup command is unavailable in Dedicated mode. Use the web page instead.")
+        raise LocalSessionError("The setup command is unavailable in Dedicated mode. Use Add a repository on the web page.")
     if found.errors:
         raise LocalSessionError("The factory's installation layout cannot be checked. Check it before continuing.")
 

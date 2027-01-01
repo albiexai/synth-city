@@ -110,7 +110,7 @@ def test_an_unproved_listener_gets_no_code(listener, monkeypatch, cause):
     if cause in ("another listener", "dedicated"):
         assert calls == []
     if cause == "dedicated":
-        assert "Dedicated mode" in str(error.value) and "web page" in str(error.value)
+        assert "Dedicated mode" in str(error.value) and "Add a repository" in str(error.value)
 
 
 @pytest.mark.parametrize("error", [None, RuntimeError, KeyboardInterrupt, signal.SIGTERM, signal.SIGHUP])
