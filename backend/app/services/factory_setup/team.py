@@ -202,9 +202,10 @@ async def _verified_state(db: AsyncSession, plan: SetupPlan, records: tuple[Setu
         raise SetupTeamError("setup_team_conflict")
     if (preset.supervisor_binding_source == "factory" or (await read_factory_supervisor(db))["actor_id"] is not None):
         raise SetupTeamError("setup_factory_supervisor_present")
-    actor_ids = {record.actor_id for record in records if record.step == "supervisor" and record.actor_id is not None}
-    if (actor_ids != ({preset.supervisor_actor_id} if preset.supervisor_actor_id else set())
-            or (preset.supervisor_actor_id is not None and preset.supervisor_actor_id != plan.supervisor.actor_id)):
+    # A reservation can bind before the successful Supervisor event. The new approval
+    # must identify the same actor and retain the established team and scope provenance.
+    if preset.supervisor_actor_id is not None and (preset.supervisor_binding_source != "team"
+            or preset.supervisor_actor_id != plan.supervisor.actor_id or not any(r.step == "scope" for r in records)):
         raise SetupTeamError("setup_other_supervisor")
     leader = await _roster(db, plan, preset)
     leader_ids = {record.leader_slot_id for record in records if record.leader_slot_id is not None}

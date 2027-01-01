@@ -563,6 +563,10 @@ async def launch(
         record.state = "running"
         record.started_at = record.verified_at = datetime.now(timezone.utc).replace(tzinfo=None)
         await _audit_launch(db, record, actor, "succeeded")
+        if setup_expectations is not None:
+            from app.services.factory_setup.supervisor import record_supervisor_success
+
+            await record_supervisor_success(db, principal, setup_expectations, record.actor_id)
         await db.commit()
         return record
     except Exception as exc:

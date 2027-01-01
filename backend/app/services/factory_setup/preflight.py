@@ -254,6 +254,22 @@ def codex_folder_trusted(path: str) -> bool:
         return False
 
 
+# From least to most permission. Configuration order selects the factory default.
+_PERMISSION_RANK = {"ask": 0, "unattended": 1, "full_access": 2}
+
+
+def approved_permission_mode(provider: str, trusted: bool, live_mode: str | None = None) -> str | None:
+    modes = listed_permission_modes(settings.supervisor_permission_modes)
+    ceiling = "ask" if provider == "codex-cli" and not trusted else modes[0]
+    if ceiling not in modes or ceiling not in _PERMISSION_RANK:
+        return None
+    if live_mode is None:
+        return ceiling
+    if live_mode in modes and live_mode in _PERMISSION_RANK and _PERMISSION_RANK[live_mode] <= _PERMISSION_RANK[ceiling]:
+        return live_mode
+    return None
+
+
 async def harness_checks(request: SetupRequest, layout: LayoutResult) -> dict[str, Check]:
     ctx = CheckContext(layout, settings, datetime.now(timezone.utc), None, True)
     results = await harnesses.selected_harness_readings(ctx, request.harness)
@@ -424,16 +440,14 @@ async def inspect_setup(
             checks["supervisor"] = Check("blocked", "setup_other_supervisor", "Review the existing team Supervisor.")
             return PreflightResult(checks, deferred)
         if isinstance(supervisor, FirstSupervisor):
-            modes = listed_permission_modes(settings.supervisor_permission_modes)
-            mode = modes[0]
-            if request.harness == "codex-cli" and (not supervisor.worktree.existing or not await asyncio.to_thread(
-                    codex_folder_trusted, supervisor.worktree.path)):
-                if "ask" not in modes:
-                    checks["folder_trust"] = Check("blocked", "setup_codex_trust_required", "Trust the Supervisor folder in Codex or allow ask mode.")
-                    return PreflightResult(checks, deferred)
-                mode = "ask"
-            if supervisor.session_id is not None and supervisor.permission_mode != mode:
-                checks["folder_trust"] = Check("blocked", "setup_supervisor_mode_changed", "Review the existing Supervisor mode.")
+            trusted = request.harness != "codex-cli" or (supervisor.worktree.existing and await asyncio.to_thread(
+                codex_folder_trusted, supervisor.worktree.path))
+            mode = approved_permission_mode(request.harness, trusted,
+                supervisor.permission_mode if supervisor.session_id is not None else None)
+            if mode is None:
+                code = "setup_codex_trust_required" if not trusted and "ask" not in listed_permission_modes(
+                    settings.supervisor_permission_modes) else "setup_supervisor_mode_changed"
+                checks["folder_trust"] = Check("blocked", code, "Review the Supervisor mode and folder trust.")
                 return PreflightResult(checks, deferred)
             checks["folder_trust"] = Check("ready", "setup_permission_mode_resolved")
             supervisor = supervisor.model_copy(update={"permission_mode": mode})

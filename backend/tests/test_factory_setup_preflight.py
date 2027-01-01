@@ -153,6 +153,27 @@ async def test_existing_labels_and_checkout_resolve_exact_facts(db, scenario):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trusted,mode,ready", [(True, "ask", True), (False, "ask", True),
+                                                   (True, "full_access", False), (False, "unattended", False)])
+async def test_live_supervisor_mode_stays_within_current_limit(db, scenario, monkeypatch, trusted, mode, ready):
+    checkout(scenario)
+    monkeypatch.setattr(service, "codex_folder_trusted", lambda path: trusted)
+    monkeypatch.setattr(settings, "supervisor_permission_modes", "unattended,ask,full_access")
+    async def resolve(**kwargs):
+        previous = (await scenario[4](**kwargs)).supervisor
+        worktree = previous.worktree.model_copy(update={"existing": True, "head_commit": kwargs["base_commit"],
+            "identity": kwargs["checkout"].existing})
+        return service.SupervisorResolution(previous.model_copy(update={"actor_id": 7, "session_id": 8,
+            "permission_mode": mode, "worktree": worktree}), ())
+    result = await inspect(db, (*scenario[:4], resolve))
+    assert (result.status == "ready") == ready
+    if ready:
+        assert result.facts.supervisor.permission_mode == mode
+    else:
+        assert result.facts is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("probe,check", [("label_timeout", "dispatch_label"), ("label_none", "dispatch_label"),
                                          ("repository_none", "repository")])
 async def test_unknown_observation_never_produces_facts(db, scenario, probe, check):

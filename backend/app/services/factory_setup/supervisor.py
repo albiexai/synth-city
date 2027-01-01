@@ -13,19 +13,18 @@ from app.services import agent_team_supervisor_service as binding, factory_audit
 from app.services.factory_supervisor import read_factory_supervisor
 from app.services.github_workspace_service import github_workspace_service
 from app.services.principal import Principal
-from app.services.supervisor_ownership import is_active_admin, is_active_team_director
+from app.services.supervisor_ownership import is_active_team_director
 from app.services.supervisor_sessions import service
 from app.services.supervisor_sessions.tmux import PaneProbe
 from app.services.team_directors_service import serialize_policy_write
-from app.services.user_sessions import live_session_method
 from app.services.providers.codex_cli import get_codex_home
 from app.utils.path_utils import get_claude_user_config_file
 from .contracts import (
     BindSupervisor, ComputerChange, DirectoryIdentity, ExistingCheckout, FirstSupervisor, SetupAuditRecord, SupervisorWorktree,
 )
 from .plan import SetupPlan, plan_hash
-from .team import SetupTeamError, _check_scope, _roster
-from .preflight import Check, SupervisorResolution, check_checkout, codex_folder_trusted, setup_environment, setup_layout_check, _matching_origin
+from .team import SetupTeamError, _check_scope, _require_admin, _roster, record_setup_event
+from .preflight import Check, SupervisorResolution, check_checkout, codex_folder_trusted, setup_environment, setup_layout_check, approved_permission_mode, _matching_origin
 
 
 class SetupSupervisorError(service.SupervisorSessionError):
@@ -120,13 +119,14 @@ async def check_worktree(scope, actor_id: int, expected: SupervisorWorktree, bas
         raise SetupSupervisorError(_WORKTREE)
 
 
-def _mode(provider: str, worktree: SupervisorWorktree) -> str:
-    allowed = listed_permission_modes(settings.supervisor_permission_modes)
-    if provider == "codex-cli" and (not worktree.existing or not codex_folder_trusted(worktree.path)):
-        if "ask" not in allowed:
+def _mode(provider: str, worktree: SupervisorWorktree, live_mode: str | None = None) -> str:
+    trusted = provider != "codex-cli" or (worktree.existing and codex_folder_trusted(worktree.path))
+    mode = approved_permission_mode(provider, trusted, live_mode)
+    if mode is None:
+        if not trusted and "ask" not in listed_permission_modes(settings.supervisor_permission_modes):
             raise SetupSupervisorError("setup_codex_trust_required")
-        return "ask"
-    return allowed[0]
+        raise SetupSupervisorError("setup_supervisor_mode_changed")
+    return mode
 
 
 def _actor_owned(actor, user_id: int) -> bool:
@@ -202,9 +202,10 @@ async def resolve_first_supervisor(db, *, request, owner_user_id, checkout, base
             await _live(latest, probe)
             scope_id = next((item.scope_id for item in reversed(reused_records) if item.scope_id is not None), None)
             if (latest.preset_id != team_id or latest.scope_id != scope_id or latest.owner_user_id != owner_user_id
-                    or latest.provider != request.harness or latest.permission_mode != mode or not worktree.existing
+                    or latest.provider != request.harness or latest.permission_mode is None or not worktree.existing
                     or latest.checkout_path != worktree.path):
                 raise SetupSupervisorError(_CHANGED)
+            mode = _mode(request.harness, worktree, latest.permission_mode)
             record = latest
         key = await audit.current_context_key(db, "team", team_id) if team_id else None
         if team_id and not key:
@@ -226,10 +227,10 @@ async def _target(db, principal: Principal, plan: SetupPlan, step: SetupAuditRec
     """Recheck the proven team and scope under the policy lock, before any setup effect."""
     if setup_layout_check().status != "ready":
         raise SetupSupervisorError("setup_dedicated_unsupported")
-    if (principal.credential != "session" or principal.role != "admin" or principal.user_id != plan.owner_user_id
-            or not await is_active_admin(db, principal.user_id)
-            or await live_session_method(db, principal.session_id, principal.user_id) is None):
-        raise SetupSupervisorError("setup_owner_changed", 403)
+    try:
+        await _require_admin(db, plan, principal)
+    except SetupTeamError:
+        raise SetupSupervisorError("setup_owner_changed", 403) from None
     if (step.step != "scope" or step.plan_hash != plan_hash(plan) or step.owner_user_id != plan.owner_user_id
             or step.repository_id != plan.repository_id or step.team_name != plan.team_name
             or step.checkout_path != plan.checkout.path or step.team_id is None or step.scope_id is None):
@@ -270,7 +271,7 @@ async def _first_selection(db, plan, step, team, scope, probe):
     if not isinstance(first, FirstSupervisor) or (first.expected_team_context_key is not None
             and first.expected_team_context_key != step.team_context_key) or team.supervisor_binding_version != first.expected_binding_version:
         raise SetupSupervisorError(_CHANGED)
-    if first.permission_mode != _mode(plan.harness, first.worktree):
+    if first.permission_mode != _mode(plan.harness, first.worktree, first.permission_mode if first.session_id is not None else None):
         raise SetupSupervisorError("setup_supervisor_mode_changed")
     actor = await service._select_owned_actor(db, plan.owner_user_id, team.id)
     if (actor.id if actor else None) != first.actor_id:
@@ -312,9 +313,18 @@ async def check_launch_after_reserve(db, principal, expectations: SetupExpectati
     if (record.actor_id != reserved_actor_id or not _actor_owned(actor, principal.user_id)
             or team.supervisor_actor_id != record.actor_id or team.supervisor_binding_source != "team"
             or team.supervisor_binding_version != (version if version is not None else first.expected_binding_version)
-            or first.permission_mode != _mode(plan.harness, first.worktree)):
+            or first.permission_mode != _mode(plan.harness, first.worktree, first.permission_mode)):
         raise SetupSupervisorError(_CHANGED)
     await check_worktree(scope, record.actor_id, materialize_worktree(first, record.actor_id), plan.base_commit, prepared=True)
+
+
+async def record_supervisor_success(db, principal, expectations: SetupExpectation, actor_id: int) -> None:
+    plan, step = expectations
+    try:
+        await record_setup_event(db, plan, step.setup_id, "supervisor", principal, team_id=step.team_id,
+            leader_slot_id=step.leader_slot_id, scope_id=step.scope_id, actor_id=actor_id)
+    except Exception:
+        raise SetupSupervisorError("setup_supervisor_provenance_failed") from None
 
 
 async def start_first_supervisor(db: AsyncSession, plan: SetupPlan, principal: Principal, scope_step: SetupAuditRecord,
@@ -327,6 +337,7 @@ async def start_first_supervisor(db: AsyncSession, plan: SetupPlan, principal: P
             await serialize_policy_write(db)
             team, scope = await _target(db, principal, plan, scope_step)
             _, record = await _first_selection(db, plan, scope_step, team, scope, probe)
+            await record_supervisor_success(db, principal, (plan, scope_step), record.actor_id)
             await db.commit()
             return record
         except Exception:
@@ -356,6 +367,7 @@ async def bind_proposing_supervisor(db: AsyncSession, plan: SetupPlan, principal
                 expected_team_context_key=scope_step.team_context_key)
         elif team.supervisor_binding_source != "team":
             raise SetupSupervisorError(_CHANGED)
+        await record_supervisor_success(db, principal, (plan, scope_step), record.actor_id)
         await db.commit()
         return record
     except Exception:
