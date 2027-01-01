@@ -125,6 +125,14 @@ def test_sign_out_after_each_exit(listener, monkeypatch, error):
     ignored = signal.SIGHUP if signum == signal.SIGTERM else signal.SIGTERM
     old_handler = signal.signal(signum, previous_handler)
     old_ignored = signal.signal(ignored, signal.SIG_IGN)
+    exchange = local._exchange
+
+    def exchange_with_signal(connection, method, path, **options):
+        if path.endswith("/auth/sign-out"):
+            signal.raise_signal(signum)
+        return exchange(connection, method, path, **options)
+
+    monkeypatch.setattr(local, "_exchange", exchange_with_signal)
     try:
         def command():
             with local.local_session() as session:

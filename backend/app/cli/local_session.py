@@ -26,6 +26,7 @@ _HOST = "127.0.0.1"
 _SESSION_HEADER = "x-synth-city-user-session"
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _TIMEOUT = 10
+_TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 _ANSWER_LIMIT = 4 * 1024 * 1024
 _UNPROVED = "The listener is not a proved controller of this installation. Check the controller and its port."
 
@@ -245,7 +246,14 @@ def _check_layout() -> None:
         raise LocalSessionError("The factory's installation layout cannot be checked. Check it before continuing.")
 
 
+def _ignore_termination() -> None:
+    # Closing a terminal can deliver SIGHUP twice. Let the bounded sign-out finish.
+    for signum in _TERMINATION_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+
+
 def _terminate(signum, _frame):
+    _ignore_termination()
     raise SystemExit(128 + signum)
 
 
@@ -254,7 +262,7 @@ def _termination_handlers():
     """Turn catchable termination signals into exits that run the cleanup."""
     previous = {}
     try:
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in _TERMINATION_SIGNALS:
             if signal.getsignal(signum) != signal.SIG_IGN:
                 previous[signum] = signal.signal(signum, _terminate)
         yield
@@ -278,8 +286,12 @@ def local_session():
             raise LocalSessionError("The local factory's database cannot be checked. Start its controller first.") from None
         session = LocalSession(settings, instance_id)
         try:
-            session._sign_in(settings)
-            yield session
+            try:
+                session._sign_in(settings)
+                yield session
+            finally:
+                # Both the normal and the exceptional exits need uninterrupted cleanup.
+                _ignore_termination()
         except BaseException as exc:
             try:
                 session._sign_out()
