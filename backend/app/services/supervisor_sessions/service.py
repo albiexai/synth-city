@@ -9,7 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
-from typing import Any, Literal, Protocol, get_args
+from typing import Any, Literal, Protocol, TYPE_CHECKING, get_args
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, model_validator
@@ -48,6 +48,9 @@ from .charter import CHAT_REVISION, charter
 from .private_folders import claude_project_folder
 from .store import ENDED_WITHOUT_STOP, active_for_actor, ended_without_stop
 from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command, supervisor_tmux_problem
+
+if TYPE_CHECKING:
+    from app.services.factory_setup.supervisor import SetupExpectation
 
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
@@ -133,8 +136,8 @@ def require_user(principal: Principal | None) -> Principal:
     return principal
 
 
-async def _owned_actor(db: AsyncSession, user_id: int, preset_id: int) -> MailExternalActor:
-    actor = await db.scalar(
+async def _select_owned_actor(db: AsyncSession, user_id: int, preset_id: int | None) -> MailExternalActor | None:
+    return await db.scalar(
         select(MailExternalActor)
         .join(AgentTeamPreset, AgentTeamPreset.supervisor_actor_id == MailExternalActor.id)
         .join(TeamDirector, TeamDirector.preset_id == AgentTeamPreset.id)
@@ -148,6 +151,10 @@ async def _owned_actor(db: AsyncSession, user_id: int, preset_id: int) -> MailEx
         .order_by((AgentTeamPreset.id == preset_id).desc(), AgentTeamPreset.id)
         .limit(1)
     )
+
+
+async def _owned_actor(db: AsyncSession, user_id: int, preset_id: int) -> MailExternalActor:
+    actor = await _select_owned_actor(db, user_id, preset_id)
     if actor is None:
         return await external_agent_mail_service.stage_owned_actor(db, owner_user_id=user_id)
     return actor
@@ -171,12 +178,17 @@ def _still_bound(team: AgentTeamPreset, actor: MailExternalActor | None, user_id
 async def _reserve(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, recording_actor: dict,
     *, replacement_actor_id: int | None, resume_id: str | None, resume_revision: int | None, proven: set[tuple],
+    setup_expectations: "SetupExpectation | None" = None, setup_probe: PaneProbe = PaneProbe(),
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
     mode = await _check_launch_choices(db, request)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
-    if replacement_actor_id is None:
+    if setup_expectations is not None:
+        from app.services.factory_setup.supervisor import check_reservation
+
+        actor = await check_reservation(db, principal, request, setup_expectations, setup_probe)
+    elif replacement_actor_id is None:
         actor = await _owned_actor(db, principal.user_id, request.preset_id)
     else:
         actor = await db.get(MailExternalActor, replacement_actor_id, populate_existing=True)
@@ -218,9 +230,13 @@ async def _reserve(
         record.harness_session_id = str(uuid4())
     binding_version = None
     if team.supervisor_actor_id != actor.id or team.supervisor_binding_source != "team":
+        expected = {} if setup_expectations is None else {
+            "expected_binding_version": setup_expectations[0].supervisor.expected_binding_version,
+            "expected_team_context_key": setup_expectations[1].team_context_key,
+        }
         applied = await binding.apply_binding(
             db, request.preset_id, actor_id=actor.id, grace_seconds=None, set_grace=False,
-            recording_actor=recording_actor, reason="supervisor_session_launch",
+            recording_actor=recording_actor, reason="supervisor_session_launch", **expected,
         )
         binding_version = applied["binding_version"]
     await db.commit()
@@ -475,6 +491,7 @@ async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
     probe: PaneProbe = PaneProbe(), replacement_actor_id: int | None = None, resume_id: str | None = None,
     resume_checkout: str | None = None, resume_revision: int | None = None,
+    setup_expectations: "SetupExpectation | None" = None,
 ) -> SupervisorSession:
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
@@ -482,13 +499,13 @@ async def launch(
         proven = await _proven_ends(db, principal.user_id, probe)
         record, scope, display_name, version = await _reserve(
             db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id,
-            resume_revision=resume_revision, proven=proven,
+            resume_revision=resume_revision, proven=proven, setup_expectations=setup_expectations, setup_probe=probe,
         )
     except Exception:
         await db.rollback()
         raise
 
-    session_id, name = record.id, record.tmux_session
+    session_id, name, reserved_actor_id = record.id, record.tmux_session, record.actor_id
     spawned = None
     step = "terminal"
     try:
@@ -496,8 +513,15 @@ async def launch(
             raise SupervisorSessionError(problem)
         step = "checkout"
         scope_identity = _scope_identity(scope)
+        checkout_options = {}
+        if setup_expectations is not None:
+            from app.services.factory_setup.supervisor import materialize_worktree
+
+            plan, _ = setup_expectations
+            checkout_options = {"setup_expected": materialize_worktree(plan.supervisor, record.actor_id),
+                                "setup_base_commit": plan.base_commit}
         checkout = await github_workspace_service.prepare_supervisor_checkout(
-            scope, record.actor_id, actor_display_name=display_name,
+            scope, record.actor_id, actor_display_name=display_name, **checkout_options,
         )
         if resume_id is not None and str(checkout) != resume_checkout:
             raise SupervisorSessionError("supervisor_resume_unverified")
@@ -519,6 +543,10 @@ async def launch(
         if record.state != "starting" or record.ended_at is not None:
             raise SupervisorSessionError("supervisor_launch_context_changed")
         await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
+        if setup_expectations is not None:
+            from app.services.factory_setup.supervisor import check_launch_after_reserve
+
+            await check_launch_after_reserve(db, principal, setup_expectations, record, version, reserved_actor_id)
         options = await _launch_options(db, record, str(checkout))
         step = "spawn"
         spawned = await asyncio.to_thread(
