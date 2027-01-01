@@ -57,9 +57,10 @@ def factory(tmp_path, monkeypatch):
         state.calls.append((argv, env))
         if argv[0] == "gh":
             assert "--hostname" in argv and "github.com" in argv
-            if state.bad_reply:
-                raise subprocess.TimeoutExpired(argv, 5, output=SECRET.encode(), stderr=f"https://{SECRET}@github.com".encode())
             endpoint = next(arg for arg in argv if arg.startswith("repos/"))
+            if (state.bad_reply == "repository" and endpoint == f"repos/{OWNER}/{REPO}") or (
+                    state.bad_reply == "labels" and endpoint.endswith("/labels?per_page=100")):
+                raise subprocess.TimeoutExpired(argv, 5, output=SECRET.encode(), stderr=f"https://{SECRET}@github.com".encode())
             if endpoint.endswith("/labels?per_page=100"):
                 assert "--paginate" in argv and "--slurp" in argv
                 result = [[{"name": name} for name in state.labels[:1]], [{"name": name} for name in state.labels[1:]]]
@@ -217,8 +218,9 @@ async def test_changed_approval_facts_prevent_publication(factory, change):
         assert not factory.root.exists()
 
 
-async def test_errors_do_not_repeat_credentials(factory, capsys):
-    factory.bad_reply = True
+@pytest.mark.parametrize("reply", ["repository", "labels"])
+async def test_errors_do_not_repeat_credentials(factory, capsys, reply):
+    factory.bad_reply = reply
     with pytest.raises(prepare.SetupPrepareError) as error:
         await prepare.prepare_setup(factory.plan)
     assert SECRET not in str(error.value) and SECRET not in repr(error.value)
