@@ -2927,6 +2927,23 @@ async def list_github_scopes(preset_id: int, db: AsyncSession = Depends(get_db))
     ])
 
 
+async def stage_github_scope(
+    db: AsyncSession, preset_id: int, request: TeamGithubScopeCreate,
+) -> TeamGithubScope:
+    """Create the scope in the caller's transaction, without activating jobs."""
+    try:
+        await agent_team_service.require_preset_row(db, preset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    scope = TeamGithubScope(preset_id=preset_id, repo_owner="", repo_name="", repo_path="")
+    _apply_scope_create(scope, request)
+    if scope.github_auth_mode == "app" and scope.enabled:
+        scope.github_app_installation_id = await _resolve_scope_app_installation(scope)
+    db.add(scope)
+    await db.flush()
+    return scope
+
+
 @router.post(
     "/presets/{preset_id}/github-scopes",
     response_model=TeamGithubScopeResponse,
@@ -2938,20 +2955,7 @@ async def create_github_scope(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        await agent_team_service.require_preset_row(db, preset_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    try:
-        scope = TeamGithubScope(
-            preset_id=preset_id,
-            repo_owner="",
-            repo_name="",
-            repo_path="",
-        )
-        _apply_scope_create(scope, request)
-        if scope.github_auth_mode == "app" and scope.enabled:
-            scope.github_app_installation_id = await _resolve_scope_app_installation(scope)
-        db.add(scope)
+        scope = await stage_github_scope(db, preset_id, request)
         await db.commit()
         await db.refresh(scope)
     except IntegrityError as exc:

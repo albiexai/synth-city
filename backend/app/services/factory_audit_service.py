@@ -26,6 +26,7 @@ from app.services.user_bootstrap import bootstrap_user_id
 
 if TYPE_CHECKING:
     from app.models.database import AgentTeamSlot
+    from app.services.factory_setup.contracts import SetupAuditRecord
     from app.services.github_pr_size import PullLineSize
 
 # Allowlisted value keys for before/after snapshots. Values outside this
@@ -398,6 +399,8 @@ def _canonical_fact(**fields: Any) -> tuple:
 _STABLE_EVIDENCE_FIELDS = (
     "attempt", "launch_attempt", "artifact", "artifact_version", "fact_source",
     "pull_closed_at", "issue_closed_at", "retry_class", "revision_created_at",
+    "setup_id", "setup_step", "setup_target_hash", "setup_plan_hash", "setup_owner_user_id",
+    "setup_repository_id", "setup_team_id", "setup_leader_slot_id", "setup_scope_id", "setup_actor_id",
 )
 
 
@@ -1044,6 +1047,7 @@ async def record_event(
     delivery_outcome: str | None = None,
     completion_kind: str | None = None,
     human_review_evidence: dict[str, Any] | None = None,
+    setup_record: SetupAuditRecord | None = None,
 ) -> FactoryAuditEvent:
     """Record one event inside the caller's transaction.
 
@@ -1058,6 +1062,8 @@ async def record_event(
     # so team and scope filters include item- and scope-level facts.
     team_preset_id, scope_id = await _resolve_parents(
         db, team_preset_id=team_preset_id, scope_id=scope_id, item_id=item_id)
+    if setup_record is not None and (team_context_key is not None or scope_context_key is not None):
+        raise AuditWriteError("Setup audit keys must come from the live resource")
     # C05/R01: every event site allocates the context keys of the current
     # resource lifetime. Numeric ID reuse can never reattach old history.
     if team_preset_id is not None and team_context_key is None:
@@ -1076,6 +1082,22 @@ async def record_event(
     if actor.get("actor_credential") == "supervisor_pane":
         enriched["external_actor_id"] = actor.get("external_actor_id")
     projected_snapshot = project_snapshot(enriched)
+    # The setup event alone may carry the full plan hash. Arbitrary snapshot
+    # fields still pass through the existing credential redaction policy.
+    if (event_kind == "factory_setup") != (setup_record is not None):
+        raise AuditWriteError("Invalid setup audit record")
+    if setup_record is not None:
+        from app.services.factory_setup.team import project_setup_record
+
+        if (source != "factory_setup" or actor.get("actor_kind") != "operator" or action_outcome != "applied"
+                or actor.get("actor_user_id") != setup_record.owner_user_id
+                or actor.get("actor_credential") not in {"session", "local_signin"}
+                or (team_preset_id, team_slot_id, scope_id, team_context_key, scope_context_key) != (
+                    setup_record.team_id, setup_record.leader_slot_id, setup_record.scope_id,
+                    setup_record.team_context_key, setup_record.scope_context_key)):
+            raise AuditWriteError("Invalid setup audit identity")
+        projected_snapshot = (projected_snapshot or {}) | project_setup_record(setup_record)
+
     projected_before = allowlist_values(before_values)
     projected_after = allowlist_values(after_values)
     replay_key = None
