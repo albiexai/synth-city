@@ -48,7 +48,8 @@ def factory(tmp_path, monkeypatch):
     found = layout._derived_layout()
     state = SimpleNamespace(mode="quick_start", errors=[], repo_id=1234, commit=commit, clone_commit=commit,
                             origin=ORIGIN, labels=[READY, "unrelated"], calls=[], creates=[], clones=[],
-                            late_target=None, late_change=None, unclear=False, bad_reply=False)
+                            late_target=None, late_change=None, unclear=False, bad_reply=False,
+                            label_reply=None, page_separator="\n")
     monkeypatch.setattr(preflight, "load_layout", lambda: layout.LayoutResult(
         found.model_copy(update={"mode": state.mode}), "derived", None, state.errors))
 
@@ -56,14 +57,17 @@ def factory(tmp_path, monkeypatch):
         argv = tuple(argv)
         state.calls.append((argv, env))
         if argv[0] == "gh":
-            assert "--hostname" in argv and "github.com" in argv
+            assert argv[:4] == ("gh", "api", "--hostname", "github.com")
             endpoint = next(arg for arg in argv if arg.startswith("repos/"))
             if (state.bad_reply == "repository" and endpoint == f"repos/{OWNER}/{REPO}") or (
                     state.bad_reply == "labels" and endpoint.endswith("/labels?per_page=100")):
                 raise subprocess.TimeoutExpired(argv, 5, output=SECRET.encode(), stderr=f"https://{SECRET}@github.com".encode())
             if endpoint.endswith("/labels?per_page=100"):
-                assert "--paginate" in argv and "--slurp" in argv
-                result = [[{"name": name} for name in state.labels[:1]], [{"name": name} for name in state.labels[1:]]]
+                assert "--paginate" in argv and "--slurp" not in argv
+                pages = [[{"name": name} for name in state.labels[:1]], [{"name": name} for name in state.labels[1:]]]
+                # Older gh versions emit each page as a separate JSON value without --slurp.
+                reply = state.label_reply if state.label_reply is not None else state.page_separator.join(json.dumps(page) for page in pages)
+                return subprocess.CompletedProcess(argv, 0, reply.encode(), b"")
             elif "POST" in argv:
                 assert endpoint.endswith("/labels")
                 name = next(arg.removeprefix("name=") for arg in argv if arg.startswith("name="))
@@ -87,7 +91,8 @@ def factory(tmp_path, monkeypatch):
             state.clones.append(dest)
             if state.clone_commit != commit:
                 git("commit", "--allow-empty", "-m", "Changed after preview")
-            git("clone", "--no-hardlinks", "--branch", "main", str(source), str(dest))
+            single = ("--single-branch",) if "--single-branch" in argv else ()
+            git("clone", "--no-hardlinks", "--branch", "main", *single, str(source), str(dest))
             git("-C", str(dest), "remote", "set-url", "origin", state.origin)
             if state.late_target == "folder":
                 target.mkdir()
@@ -171,6 +176,8 @@ async def test_clone_cannot_leave_root(factory, kind):
 @pytest.mark.parametrize("unclear", [False, "created", "missing"])
 async def test_label_case_and_second_approved_run(factory, unclear):
     factory.unclear = unclear
+    if unclear == "created":
+        factory.page_separator = ""
     if unclear == "missing":
         with pytest.raises(prepare.SetupPrepareError):
             await prepare.prepare_setup(factory.plan)
@@ -180,6 +187,8 @@ async def test_label_case_and_second_approved_run(factory, unclear):
     assert factory.target.is_dir() and len(factory.clones) == 1
     assert identity.folder.inode == factory.target.stat().st_ino
     assert identity.fetch_origin == identity.push_origin == ORIGIN
+    assert factory.git("-C", str(factory.target), "config", "--get-all", "remote.origin.fetch") == (
+        "+refs/heads/*:refs/remotes/origin/*")
     assert factory.labels == [READY, "unrelated", DESIGN]
     assert factory.creates == [DESIGN]
     # A new preview recognizes the verified checkout and the labels already there.
@@ -192,7 +201,8 @@ async def test_label_case_and_second_approved_run(factory, unclear):
 
 
 @pytest.mark.parametrize("change", ["id", "id after clone", "remote commit", "commit after clone", "clone commit",
-                                    "origin", "secret origin", "label spelling"])
+                                    "origin", "secret origin", "label spelling", "empty label reply",
+                                    "truncated label page", "wrong label page type", "invalid label entry"])
 async def test_changed_approval_facts_prevent_publication(factory, change):
     if change == "id":
         factory.repo_id += 1
@@ -208,13 +218,20 @@ async def test_changed_approval_facts_prevent_publication(factory, change):
         factory.origin = "https://github.com/Other/Project.git"
     elif change == "secret origin":
         factory.origin = f"https://{SECRET}@github.com/{OWNER}/{REPO}.git"
-    else:
+    elif change == "label spelling":
         factory.labels[0] = READY.lower()
+    else:
+        valid = json.dumps([{"name": READY}])
+        factory.label_reply = {
+            "empty label reply": " ", "truncated label page": valid + '[{"name":',
+            "wrong label page type": valid + '{"name":"other"}',
+            "invalid label entry": valid + '[{"name":1}]',
+        }[change]
     with pytest.raises(prepare.SetupPrepareError) as error:
         await prepare.prepare_setup(factory.plan)
     assert SECRET not in str(error.value) and error.value.__context__ is None
     assert not factory.target.exists() and not factory.creates
-    if change in {"id", "remote commit", "label spelling"}:
+    if change not in {"id after clone", "commit after clone", "clone commit", "origin", "secret origin"}:
         assert not factory.root.exists()
 
 

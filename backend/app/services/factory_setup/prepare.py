@@ -144,13 +144,25 @@ def _approved_labels(plan: SetupPlan) -> tuple[LabelPlan, LabelPlan]:
 
 
 async def _label_names(plan: SetupPlan) -> list[str]:
-    pages = await _gh("--paginate", "--slurp", f"{_repository(plan)}/labels?per_page=100")
-    if (not isinstance(pages, list) or not pages
-            or any(not isinstance(page, list) for page in pages)
-            or any(not isinstance(label, dict) or not isinstance(label.get("name"), str)
-                   for page in pages for label in page)):
-        raise SetupPrepareError("setup_labels_changed", "GitHub gave an incomplete label list. Preview again.")
-    return [label["name"] for page in pages for label in page]
+    # gh versions shipped with Ubuntu 24.04 do not have --slurp. Each page is a JSON value.
+    remaining = (await _run("gh", "api", "--hostname", "github.com", "--paginate",
+                            f"{_repository(plan)}/labels?per_page=100")).lstrip()
+    decoder = json.JSONDecoder()
+    names = []
+    try:
+        if not remaining:
+            raise ValueError
+        while remaining:
+            page, end = decoder.raw_decode(remaining)
+            if not isinstance(page, list) or any(not isinstance(label, dict) or not isinstance(label.get("name"), str)
+                                                  for label in page):
+                raise ValueError
+            names.extend(label["name"] for label in page)
+            remaining = remaining[end:].lstrip()
+        return names
+    except (ValueError, RecursionError):
+        pass
+    raise SetupPrepareError("setup_labels_changed", "GitHub gave an incomplete label list. Preview again.")
 
 
 def _missing_labels(approved: tuple[LabelPlan, LabelPlan], names: list[str]) -> list[str]:
@@ -212,7 +224,7 @@ async def _clone(plan: SetupPlan, path: Path, home: Path) -> ExistingCheckout:
             url = f"https://github.com/{plan.repo_owner}/{plan.repo_name}.git"
             await _run("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
                        "-c", "protocol.file.allow=never", "clone", "--template=", "--no-recurse-submodules",
-                       "--single-branch", "--branch", plan.base_branch, "--", url, str(staged), clone=True)
+                       "--branch", plan.base_branch, "--", url, str(staged), clone=True)
             found = await _checkout_matches(plan, staged)
             head = await _run("git", "-C", str(staged), "rev-parse", "--verify", "HEAD^{commit}")
             git_info = (staged / ".git").stat(follow_symlinks=False)
