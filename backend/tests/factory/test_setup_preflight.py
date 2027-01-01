@@ -285,6 +285,13 @@ async def test_preflight_missing_labels_blocks_and_timeout_is_unknown(client, mo
     assert blocked.json()["checks"]["design_label"]["status"] == "blocked"
     assert "Create" in blocked.json()["checks"]["design_label"]["remedy"]
 
+    async def different_capitals(*_args, **_kwargs):
+        return ["dispatch", "Design"]
+
+    monkeypatch.setattr("app.api.v1.factory.github_client.list_repo_labels", different_capitals)
+    legacy = await client.post("/api/v1/factory/setup-preflight", json=body)
+    assert legacy.json()["checks"] == blocked.json()["checks"]
+
     async def timeout(*_args, **_kwargs):
         raise TimeoutError()
 

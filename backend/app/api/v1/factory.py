@@ -27,6 +27,7 @@ from app.models.schemas import (
     SetupPreflightCheck,
 )
 from app.services.github_client import github_client, GithubClientResponseError
+from app.services.factory_setup.preflight import observe_github
 from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
 from app.services import campaign_ask_service as campaign_asks
 from app.services import campaign_chain_service
@@ -67,24 +68,6 @@ class FactoryReadRoute(APIRoute):
 
 
 router = APIRouter(route_class=FactoryReadRoute)
-
-
-def _github_rate_limited(exc: httpx.HTTPStatusError) -> bool:
-    """Recognize GitHub rate limits without treating every 403 as one."""
-    response = exc.response
-    if response.status_code == 429:
-        return True
-    if response.status_code != 403:
-        return False
-    if response.headers.get("x-ratelimit-remaining") == "0" or response.headers.get("retry-after"):
-        return True
-    try:
-        body = response.json()
-    except ValueError:
-        return False
-    message = body.get("message", "") if isinstance(body, dict) else ""
-    message = message.casefold() if isinstance(message, str) else ""
-    return "rate limit" in message or "secondary rate" in message
 
 
 _FRAMEWORK_SIGNALS: tuple[tuple[str, TestDetector], ...] = (
@@ -170,21 +153,11 @@ async def setup_preflight(
         nonlocal repository_info
         if not settings.github_token:
             return SetupPreflightCheck(status="blocked", code="polling_credential_missing")
-        try:
-            repository_info = await asyncio.wait_for(
-                github_client.get_repository(request.repo_owner, request.repo_name), timeout=5.0
-            )
-            return SetupPreflightCheck(status="ready", code="repository_readable")
-        except asyncio.TimeoutError:
-            return SetupPreflightCheck(status="unknown", code="repository_check_timeout")
-        except httpx.HTTPStatusError as exc:
-            if _github_rate_limited(exc):
-                return SetupPreflightCheck(status="unknown", code="github_rate_limited")
-            if exc.response.status_code in (403, 404):
-                return SetupPreflightCheck(status="blocked", code="repository_not_readable")
-            return SetupPreflightCheck(status="unknown", code="repository_check_failed")
-        except Exception:
-            return SetupPreflightCheck(status="unknown", code="repository_check_failed")
+        status, repository_info = await observe_github(
+            github_client.get_repository(request.repo_owner, request.repo_name),
+            prefix="repository_check", ready="repository_readable", denied="repository_not_readable",
+        )
+        return status
 
     async def base_branch_check() -> SetupPreflightCheck:
         if request.base_ref == "origin/HEAD":
@@ -207,53 +180,21 @@ async def setup_preflight(
             return SetupPreflightCheck(status="unknown", code="base_branch_check_failed")
         if valid.returncode != 0:
             return SetupPreflightCheck(status="blocked", code="base_branch_invalid")
-        try:
-            ref = await asyncio.wait_for(
-                github_client.get_ref(
-                    request.repo_owner, request.repo_name, branch,
-                    token=settings.github_token,
-                ),
-                timeout=5.0,
-            )
-            return SetupPreflightCheck(
-                status="ready" if ref is not None else "blocked",
-                code="base_branch_exists" if ref is not None else "base_branch_missing",
-            )
-        except asyncio.TimeoutError:
-            return SetupPreflightCheck(status="unknown", code="base_branch_check_timeout")
-        except httpx.HTTPStatusError as exc:
-            if _github_rate_limited(exc):
-                return SetupPreflightCheck(status="unknown", code="github_rate_limited")
-            if exc.response.status_code in (403, 404):
-                return SetupPreflightCheck(status="blocked", code="base_branch_not_readable")
-            return SetupPreflightCheck(status="unknown", code="base_branch_check_failed")
-        except Exception:
-            return SetupPreflightCheck(status="unknown", code="base_branch_check_failed")
+        status, _ = await observe_github(
+            github_client.get_ref(request.repo_owner, request.repo_name, branch, token=settings.github_token),
+            prefix="base_branch_check", ready="base_branch_exists", denied="base_branch_not_readable",
+            missing="base_branch_missing",
+        )
+        return status
 
     async def labels_check() -> tuple[SetupPreflightCheck, SetupPreflightCheck]:
-        try:
-            labels = await asyncio.wait_for(
-                github_client.list_repo_labels(request.repo_owner, request.repo_name), timeout=5.0
-            )
-        except asyncio.TimeoutError:
-            unknown = SetupPreflightCheck(status="unknown", code="label_check_timeout")
-            return unknown, unknown
-        except httpx.HTTPStatusError as exc:
-            if _github_rate_limited(exc):
-                unknown = SetupPreflightCheck(status="unknown", code="github_rate_limited")
-                return unknown, unknown
-            if exc.response.status_code in (403, 404):
-                blocked = SetupPreflightCheck(status="blocked", code="labels_not_readable")
-                return blocked, blocked
-            unknown = SetupPreflightCheck(status="unknown", code="label_check_failed")
-            return unknown, unknown
-        except GithubClientResponseError:
-            # Bounded or unsafe pagination is an incomplete observation, not a block.
-            unknown = SetupPreflightCheck(status="unknown", code="label_check_incomplete")
-            return unknown, unknown
-        except Exception:
-            unknown = SetupPreflightCheck(status="unknown", code="label_check_failed")
-            return unknown, unknown
+        status, labels = await observe_github(
+            github_client.list_repo_labels(request.repo_owner, request.repo_name),
+            prefix="label_check", ready="selected_labels_exists", denied="labels_not_readable",
+            incomplete="label_check_incomplete",
+        )
+        if status.status != "ready":
+            return status, status
         return tuple(
             SetupPreflightCheck(
                 status="ready" if label in labels else "blocked",
@@ -272,21 +213,11 @@ async def setup_preflight(
         # The merge gate reads them with the polling credential, also with App authentication.
         if repository_status.status != "ready" or checks["base_branch"].status != "ready":
             return SetupPreflightCheck(status="unknown", code="checks_not_observed")
-        try:
-            await asyncio.wait_for(github_client.probe_check_runs(
-                request.repo_owner, request.repo_name, observed_branch(), token=settings.github_token,
-            ), timeout=5.0)
-        except asyncio.TimeoutError:
-            return SetupPreflightCheck(status="unknown", code="checks_read_timeout")
-        except httpx.HTTPStatusError as exc:
-            if _github_rate_limited(exc):
-                return SetupPreflightCheck(status="unknown", code="github_rate_limited")
-            if exc.response.status_code in (403, 404):
-                return SetupPreflightCheck(status="blocked", code="checks_not_readable")
-            return SetupPreflightCheck(status="unknown", code="checks_read_failed")
-        except Exception:
-            return SetupPreflightCheck(status="unknown", code="checks_read_failed")
-        return SetupPreflightCheck(status="ready", code="checks_readable")
+        status, _ = await observe_github(
+            github_client.probe_check_runs(request.repo_owner, request.repo_name, observed_branch(), token=settings.github_token),
+            prefix="checks_read", ready="checks_readable", denied="checks_not_readable",
+        )
+        return status
 
     if request.dispatch_auth_mode == "token":
         dispatch_auth = SetupPreflightCheck(

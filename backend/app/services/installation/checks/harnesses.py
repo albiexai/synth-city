@@ -17,11 +17,13 @@ import shlex
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import AgentTeamPreset, AgentTeamSlot
+from app.models.schemas import AgentMailInstallStatus
 from app.services.installation.engine import NOT_MEASURABLE, CheckContext, Fix
 
 from . import DATABASE_UNAVAILABLE, RECOMMENDED, MachineCheck, Reading, effective_agent_user, read_database
@@ -121,10 +123,11 @@ async def _unreadable_evidence(home: Path | None, provider: str, check: str) -> 
                    Fix(kind="info", text="Check this harness as the user who owns the file."))
 
 
-async def _per_provider(ctx: CheckContext, judge, *, providers: frozenset[str] | None = None) -> list[Reading]:
+async def _per_provider(ctx: CheckContext, judge, *, providers: frozenset[str] | None = None,
+                        selected: str | None = None) -> list[Reading]:
     """One reading per provider in use. In Dedicated mode ``judge`` runs with the agent's home and only for
     providers whose paths follow the scope-home context."""
-    in_use = await read_database(ctx, _providers)
+    in_use = [selected] if selected is not None else cast(list[str] | None, await read_database(ctx, _providers))
     if in_use is None:
         return [Reading("unknown", DATABASE_UNAVAILABLE)]
     dedicated = ctx.layout.layout.mode == "dedicated"
@@ -154,7 +157,7 @@ async def _per_provider(ctx: CheckContext, judge, *, providers: frozenset[str] |
     return readings
 
 
-async def _binary(ctx: CheckContext) -> list[Reading]:
+async def _binary(ctx: CheckContext, *, selected: str | None = None) -> list[Reading]:
     from app.services.providers import get_provider
 
     async def judge(provider: str, home: Path | None) -> Reading:
@@ -166,7 +169,7 @@ async def _binary(ctx: CheckContext) -> list[Reading]:
             return Reading("fail", "The harness is not installed", {"binary": str(status.get("binary_name"))},
                            Fix(kind="info", text=f"Install {status.get('display_name') or provider}."))
         return Reading("pass", "The harness is installed", {"version": str(status.get("version") or "unknown")})
-    return await _per_provider(ctx, judge)
+    return await _per_provider(ctx, judge, selected=selected)
 
 
 def _login_file(provider: str) -> Path | None:
@@ -180,7 +183,7 @@ def _login_file(provider: str) -> Path | None:
     return None
 
 
-async def _login(ctx: CheckContext) -> list[Reading]:
+async def _login(ctx: CheckContext, *, selected: str | None = None) -> list[Reading]:
     from app.services.providers.antigravity_cli import antigravity_onboarding_state
 
     async def judge(provider: str, home: Path | None) -> Reading:
@@ -204,7 +207,7 @@ async def _login(ctx: CheckContext) -> list[Reading]:
         return Reading("unknown", "No harness login file was found; the login may use another method",
                        {"file": path.name, "observation": NOT_MEASURABLE},
                        Fix(kind="info", text="Log in to the harness as the agent user."))
-    return await _per_provider(ctx, judge)
+    return await _per_provider(ctx, judge, selected=selected)
 
 
 def _claude_agent_mail() -> SimpleNamespace:
@@ -297,11 +300,11 @@ def _agent_mail_fix(ctx: CheckContext, provider: str) -> Fix:
     return Fix(kind="info", text=f"Agent Mail → Set up {provider}")
 
 
-async def _agent_mail(ctx: CheckContext) -> list[Reading]:
+async def _agent_mail(ctx: CheckContext, *, selected: str | None = None) -> list[Reading]:
     from app.services.agent_mail_install_service import get_install_status
     from app.services.provider_readiness_service import agent_mail_ready_reason
 
-    shared = []  # every other provider shares one install status read
+    shared: list[AgentMailInstallStatus] = []  # every other provider shares one install status read
 
     async def judge(provider: str, home: Path | None) -> Reading:
         if home is not None and provider not in FILE_AGENT_MAIL_PROVIDERS:
@@ -310,6 +313,7 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
                            _agent_mail_fix(ctx, provider))
         if (unreadable := await _unreadable_evidence(home, provider, "agent_mail")) is not None:
             return unreadable
+        status: SimpleNamespace | AgentMailInstallStatus
         if provider == "claude-code" and home is None:
             status = await asyncio.to_thread(_claude_agent_mail)
         elif home is not None:
@@ -322,6 +326,24 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
             except ValueError:  # the settings exist but could not be read or understood: no verdict either way
                 return Reading("unknown", "The harness's Agent Mail settings could not be read",
                                {"reason": "settings could not be read"})
+        elif selected == "codex-cli":
+            from app.services import agent_mail_install_service as mail
+            installed = mail.installed_codex_hooks()
+            executor = mail._codex_executor()
+            if executor is None:
+                return Reading("fail", "Codex is not installed")
+            result = await asyncio.to_thread(executor.execute, "mcp", ["get", mail.MCP_SERVER_NAME, "--json"], timeout=5)
+            if result.exit_code != 0:
+                return Reading("unknown", "Codex Agent Mail could not be observed")
+            entry = json.loads(result.stdout)
+            expected = mail.codex_mail_launch()[1]["transport"]
+            transport = entry["transport"]
+            present = (entry.get("enabled") is True and
+                       all(transport.get(key) == expected[key] for key in ("type", "command", "args", "env")))
+            status = SimpleNamespace(codex_cli_available=True,
+                                     codex_mcp_installed=present,
+                                     codex_hooks_missing=[event for event in mail.CODEX_MAIL_HOOK_EVENTS
+                                                          if event not in installed])
         else:
             if not shared:
                 shared.append(await asyncio.to_thread(asyncio.run, get_install_status()))
@@ -331,7 +353,7 @@ async def _agent_mail(ctx: CheckContext) -> list[Reading]:
             return Reading("fail", "Agent Mail is not ready for this harness", {"reason": reason},
                            _agent_mail_fix(ctx, provider))
         return Reading("pass", "Agent Mail is installed and its hooks are current")
-    return await _per_provider(ctx, judge)
+    return await _per_provider(ctx, judge, selected=selected)
 
 
 def _codex_expiry() -> datetime | None:
@@ -353,7 +375,7 @@ def _codex_expiry() -> datetime | None:
     return datetime.fromtimestamp(int(claims["exp"]), UTC)
 
 
-async def _codex_login_expiry(ctx: CheckContext) -> list[Reading]:
+async def _codex_login_expiry(ctx: CheckContext, *, selected: str | None = None) -> list[Reading]:
     async def judge(provider: str, home: Path | None) -> Reading:
         try:
             expires = await asyncio.to_thread(_in_home, home, _codex_expiry)
@@ -370,7 +392,15 @@ async def _codex_login_expiry(ctx: CheckContext) -> list[Reading]:
         if expires - ctx.now < CODEX_EXPIRY_WARNING:
             return Reading("warn", "The Codex login expires within 7 days", evidence, fix)
         return Reading("pass", "The Codex login is valid", evidence)
-    return await _per_provider(ctx, judge, providers=frozenset({"codex-cli"}))
+    return await _per_provider(ctx, judge, providers=frozenset({"codex-cli"}), selected=selected)
+
+
+async def selected_harness_readings(ctx: CheckContext, provider: str) -> dict[str, Reading]:
+    """Observe the requested harness even before a team or an enabled member exists."""
+    probes = {"binary": _binary, "login": _login, "agent_mail": _agent_mail}
+    if provider == "codex-cli":
+        probes["codex_login_expiry"] = _codex_login_expiry
+    return {name: (await probe(ctx, selected=provider))[0] for name, probe in probes.items()}
 
 
 AGENT = frozenset({"mode", "agent_user"})
