@@ -286,6 +286,32 @@ async def test_each_transaction_has_its_own_age(watch):
     assert await written(watch.maker) == list(range(1, 9))
 
 
+async def test_a_released_savepoint_ends_the_age_only_when_it_saved_the_work(watch):
+    """SQLite saves the work at the release when the savepoint began the transaction, and no commit event tells that."""
+    async with watch.maker() as db:
+        async with db.begin_nested():
+            await db.execute(text("INSERT INTO written VALUES (1)"))
+        assert can_write(watch.path) and await written(watch.maker) == [1]
+        other = sqlite3.connect(watch.path)
+        other.execute("BEGIN IMMEDIATE")
+        await watch.rounds(80)
+        other.rollback()
+        other.close()
+        await db.execute(text("INSERT INTO written VALUES (2)"))  # a new transaction of the same session
+        await watch.rounds(10)
+        assert watch.writes.blocked
+        await db.commit()
+        await watch.rounds(10)
+
+        await db.execute(text("INSERT INTO written VALUES (3)"))  # this one began before its savepoint
+        async with db.begin_nested():
+            await db.execute(text("INSERT INTO written VALUES (4)"))
+        await watch.rounds(70)
+        with pytest.raises(PendingRollbackError):
+            await db.commit()
+    assert await written(watch.maker) == [1, 2]
+
+
 async def test_a_forgotten_connection_is_collected(watch, no_collection):
     def forget():
         connection = sqlite3.connect(watch.path)

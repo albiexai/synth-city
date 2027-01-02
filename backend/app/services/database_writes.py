@@ -30,7 +30,11 @@ _BUSY_CODES = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def try_to_write(path: str) -> sqlite3.Error | None:
-    """Take the write lock for a moment. It changes nothing and creates no file."""
+    """Take the write lock for a moment. It changes nothing and creates no file.
+
+    So it finds a lock, or a database that cannot be opened or only read. It does not find a full disk: that stops a
+    write only when the file has to grow, and the levels of the host report it.
+    """
     try:
         with closing(sqlite3.connect(f"{Path(path).absolute().as_uri()}?mode=rw", uri=True, timeout=PROBE_SECONDS,
                                      isolation_level=None)) as connection:
@@ -39,6 +43,15 @@ def try_to_write(path: str) -> sqlite3.Error | None:
     except sqlite3.Error as error:
         return error
     return None
+
+
+def _in_transaction(connection: Connection) -> bool:
+    if connection.closed or connection.invalidated:
+        return False
+    try:
+        return connection.connection.driver_connection.in_transaction
+    except ValueError:  # the driver has closed it
+        return False
 
 
 class DatabaseWrites:
@@ -59,10 +72,11 @@ class DatabaseWrites:
         start = statement.lstrip()[:16].upper()
         if start.startswith(_WRITES):
             self._wrote_at.setdefault(connection, self._clock())
-        elif start.startswith(("COMMIT", "END")):
-            self._committed(connection)
         elif start.startswith("ROLLBACK") and not start.startswith("ROLLBACK TO"):
             self._rolled_back(connection)
+        # No event tells of a COMMIT statement, or of the release of a savepoint that began the transaction.
+        if connection in self._wrote_at and not _in_transaction(connection):
+            self._committed(connection)
 
     def _committed(self, connection) -> None:
         if self._wrote_at.pop(connection, None) is not None and not self.blocked:
@@ -84,19 +98,15 @@ class DatabaseWrites:
         if not self.blocked and now - self._failing_since >= BLOCKED_SECONDS:
             self.blocked = True
             logger.error("database_writes_blocked sqlite_name=%s", getattr(error, "sqlite_errorname", None))
-        # Any other error, such as a full disk, is not a lock: then there is nothing to free.
+        # Any other error, such as a read-only database, is not a lock: then there is nothing to free.
         self._busy = (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF in _BUSY_CODES
         return False
 
     def _next_to_close(self) -> tuple[Connection, float] | None:
         """The oldest own transaction that proved a write at least ``BLOCKED_SECONDS`` ago and is still open."""
-        now, found = self._clock(), []
-        for connection, wrote_at in list(self._wrote_at.items()):
-            if now - wrote_at < BLOCKED_SECONDS or connection.closed or connection.invalidated:
-                continue
-            with suppress(ValueError):  # the driver has closed it
-                if connection.connection.driver_connection.in_transaction:
-                    found.append((wrote_at, connection))
+        now = self._clock()
+        found = [(wrote_at, connection) for connection, wrote_at in list(self._wrote_at.items())
+                 if now - wrote_at >= BLOCKED_SECONDS and _in_transaction(connection)]
         if not found:
             return None
         wrote_at, connection = min(found, key=lambda pair: pair[0])

@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from pydantic_settings import BaseSettings
+from sqlalchemy.ext.asyncio import create_async_engine
 from types import SimpleNamespace
 
 from app import main
@@ -84,6 +85,21 @@ async def test_test_instance_skips_scheduler_and_relay_cleanup(monkeypatch, star
     assert "scheduler_start" not in startup_calls
     assert startup_calls == ["init_db", "campaign_start", "campaign_shutdown",
                              "scheduler_shutdown", "close_all_relays"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_instance", [False, True])
+async def test_only_a_normal_instance_watches_the_database_writes(monkeypatch, startup_calls, tmp_path, test_instance):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'watched.db'}")
+    monkeypatch.setattr(main.database_writes, "_engine", engine.sync_engine)
+    monkeypatch.setattr(settings, "test_instance", test_instance)
+
+    def watches():
+        return "database-writes" in {task.get_name() for task in asyncio.all_tasks()}
+
+    async with main.lifespan(main.app):
+        assert watches() is not test_instance
+    assert not watches()
 
 
 @pytest.mark.asyncio
