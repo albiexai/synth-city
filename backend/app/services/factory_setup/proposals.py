@@ -47,7 +47,7 @@ def require_supported() -> None:
 
 
 class ProposalStore:
-    """The controller holds proposals for 30 minutes. A restart loses them."""
+    """Proposals expire 30 minutes after submission or acceptance. A restart loses them."""
 
     def __init__(self, *, clock: Callable[[], float] = monotonic):
         self.clock = clock
@@ -161,6 +161,7 @@ class ProposalStore:
             result = await runner.setup_runner.start(db, proposal.request, expected_hash, principal,
                 supervisor_resolver=resolver, before_accept=before_accept)
             proposal.setup_id = result["setup_id"]
+            proposal.deadline = self.clock() + _PROPOSAL_SECONDS
             return result
 
     async def decline(self, db, identity, proposal_id: str) -> dict:
