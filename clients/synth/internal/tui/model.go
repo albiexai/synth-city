@@ -183,7 +183,7 @@ type model struct {
 	account              string
 	inbox                *inboxPanel
 	supervisor           *supervisorPanel
-	proposalAttempts     map[string]bool
+	proposalAttempts     map[string]proposalAttempt
 	proposalOutput       *proposalOutput
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
 	teamName             string
