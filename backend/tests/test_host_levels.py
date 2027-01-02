@@ -754,7 +754,10 @@ async def test_a_database_that_refuses_starts_no_exception_and_delays_no_end(exc
     assert await exception_events(sessions) == [("started", None, "operator"), ("ended", "ended_by_admin", "operator")]
 
 
-async def test_no_exception_after_a_start_with_a_restored_backup(excepted, clock, tmp_path):
+@pytest.mark.parametrize("seconds, held, end", [
+    (60, {SPACE, OTHER}, ("ended_on_start", None, "system")),
+    (4 * HOURS + 1, set(), ("ended", "expired", "system"))])  # the stored holds are too old as well
+async def test_no_exception_after_a_start_with_a_restored_backup(excepted, clock, tmp_path, seconds, held, end):
     levels, sessions = excepted
     await grant(levels, sessions)
     await levels.store()
@@ -764,13 +767,13 @@ async def test_no_exception_after_a_start_with_a_restored_backup(excepted, clock
     backup = tmp_path / "backup.db"
     with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(backup)) as copy:
         original.backup(copy)
-    clock.seconds += 60
+    clock.seconds += seconds
     engine = create_async_engine(f"sqlite+aiosqlite:///{backup}")
     try:
         restored = async_sessionmaker(engine, expire_on_commit=False)
         second = recorded_levels(restored, [])
         await second.restore()
-        assert second.holds().held == {SPACE, OTHER} and not second.exceptions()
-        assert await exception_events(restored) == [("started", None, "operator"), ("ended_on_start", None, "system")]
+        assert second.holds().held == held and not second.exceptions()
+        assert await exception_events(restored) == [("started", None, "operator"), end]
     finally:
         await engine.dispose()

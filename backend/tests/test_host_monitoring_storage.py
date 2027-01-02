@@ -147,25 +147,31 @@ def _reading(factory_id, observed_at):
                        observed_at=observed_at, values={"free_bytes": 100})
 
 
-@pytest.mark.parametrize(("minutes", "keeps_hold"), [(5, True), (10, True), (11, False)])
-async def test_start_keeps_only_recent_holds_and_audits_exception_end(monitoring_db, minutes, keeps_hold):
+@pytest.mark.parametrize(("minutes", "keeps_hold", "left"), [
+    (5, True, timedelta(hours=3)), (10, True, timedelta(seconds=1)), (11, False, timedelta(hours=3)),
+    (5, True, timedelta(0)), (11, False, timedelta(hours=-1))])
+async def test_start_keeps_only_recent_holds_and_audits_exception_end(monitoring_db, minutes, keeps_hold, left):
+    """#3753: also an exception that expired while the factory was off gets its end, once and without the disk."""
     _, session, factory_id = monitoring_db
-    hold = _hold(factory_id, NOW - timedelta(minutes=minutes))
-    exception = _exception(hold, NOW - timedelta(minutes=1))
+    hold = _hold(factory_id, NOW - timedelta(minutes=minutes), "synthetic-disk")
+    exception = _exception(hold, NOW + left - timedelta(hours=4))
     async with session.begin() as db:
         db.add_all([hold, exception])
 
     for _start in range(2):
         async with session.begin() as db:
             holds = await prepare_host_monitoring_start(db, now=NOW.replace(tzinfo=timezone.utc))
-            assert [(row.disk_key, row.reason) for row in holds] == ([("main", "free_space")] if keeps_hold else [])
+            assert [(row.disk_key, row.reason) for row in holds] == (
+                [("synthetic-disk", "free_space")] if keeps_hold else [])
 
     async with session() as db:
         assert await db.scalar(select(HostHoldException)) is None
         event = (await db.scalars(select(FactoryAuditEvent))).one()
-        assert (event.event_kind, event.actor_kind, event.occurred_at, event.correlation_id) == (
-            "host_hold_exception_ended_on_start", "system", NOW, str(exception.id),
-        )
+        assert (event.actor_kind, event.occurred_at, event.correlation_id) == ("system", NOW, str(exception.id))
+        assert (event.event_kind, event.sanitized_reason, event.fact_time, event.before_values) == (
+            ("host_hold_exception_ended_on_start", None, None, None) if left > timedelta(0) else
+            ("host_hold_exception_ended", "expired", NOW + left, {"host_condition": "free_space"}))
+        assert "synthetic-disk" not in str([getattr(event, column.key) for column in FactoryAuditEvent.__table__.columns])
 
 
 async def test_restored_backup_drops_stale_hold_and_exception_but_keeps_readings(monitoring_db, tmp_path):
