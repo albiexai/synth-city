@@ -789,7 +789,8 @@ func helpRows(s screen, p ink) []string {
 	if !s.Follow {
 		bind("F", "Open Factories to add, switch or remove")
 		bind("n", "Open Needs you for the current team filter")
-		bind("S", "Observe the team's Supervisor (read-only)")
+		bind("S", "Open the team's Supervisor")
+		bind("S, P", "Review setup proposal · PgDn pages · A approve on final page · D decline")
 		bind("I", "Sign in with GitHub")
 		bind("O", "Sign out")
 		bind("s", "Sort board: updated → status → priority")
