@@ -122,7 +122,7 @@ class Reader:
             found, user = load_layout(), settings.harness_agent_user
             folders = host_disks.watched_folders(
                 found, database_url=settings.database_url, harness_user=user, workspaces=workspaces, added=added)
-            return host_disks.agent_account(found, user), folders, bool(found and found.layout.wsl)
+            return (host_disks.agent_account(found, user), folders, bool(found and found.layout.wsl)), found
 
         def mounts():
             return self._start(READ_SECONDS, lambda: host_disks.read_mounts("self"), "mounts")()
@@ -145,10 +145,15 @@ class Reader:
                 space = space._replace(free_files=None, total_files=None)
             return found, space
 
-        # A layout file on a disk that hangs does not change: the last answer still names the folders.
-        self._watched = agent, folders, wsl = self._start(READ_SECONDS, watched, "layout")() or self._watched
-        views = self._start(AGENTS_SECONDS, lambda: host_disks.agent_views(agent), "agents")() if agent else None
+        # Keep the last known folders if the layout hangs, but require a fresh layout to use the reader's view.
+        observed, layout = self._start(READ_SECONDS, watched, "layout")(), None
+        if observed is not None:
+            self._watched, layout = observed
+        agent, folders, wsl = self._watched
+        views = self._start(AGENTS_SECONDS, lambda: host_disks.agent_views(agent, layout), "agents")() if agent else None
         own = mounts()
+        if views == [] and own is not None:
+            views = [own]
         letter = drive = unseen = None
         aliases: set[str] = set()  # the devices of every mount of the drive
         if wsl:

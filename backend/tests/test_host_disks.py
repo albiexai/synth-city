@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services import host_disks
+from app.services import host_disks, host_reader_process
 from app.services.host_disks import Folder
 from app.services.installation.layout import InstallationLayout, LayoutResult
 
@@ -33,6 +33,7 @@ def host(tmp_path, monkeypatch):
     agent = SimpleNamespace(uid=os.geteuid())
 
     def run(command, **_):
+        assert any(verb in command for verb in ("list-panes", "display-message", "list-sessions"))
         name = "supervisor" if "--supervisor-server" in command else "team"
         answer = next((tmux[verb] for verb in ("display-message", "list-sessions") if verb in command), tmux[name])
         return subprocess.CompletedProcess(command, *answer)
@@ -45,14 +46,14 @@ def host(tmp_path, monkeypatch):
         (base / name).mkdir(parents=True, exist_ok=True)
         return Folder(role, base / name, **options)
 
-    def rows(*folders):
-        own, views = host_disks.read_mounts("self"), host_disks.agent_views("agent")
+    def rows(*folders, layout=None):
+        own, views = host_disks.read_mounts("self"), host_disks.agent_views("agent", layout)
         found = [host_disks.locate(entry, own, views) for entry in folders]
         return host_disks.disk_rows(entry for entry in found if entry is not None)
 
     monkeypatch.setattr(host_disks, "_PROC", str(proc))
     monkeypatch.setattr(host_disks, "subprocess", SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError))
-    monkeypatch.setattr(host_disks, "supervisor_tmux_command", lambda: ("tmux", "--supervisor-server"))
+    monkeypatch.setattr(host_disks, "supervisor_tmux_command", lambda *_: ("tmux", "--supervisor-server"))
     monkeypatch.setattr(host_disks, "pwd", SimpleNamespace(
         getpwnam=lambda name: SimpleNamespace(pw_uid=agent.uid, pw_dir=f"/home/{name}")))
     for process in ("self", 41, 42):
@@ -171,23 +172,26 @@ def test_a_folder_the_agents_see_differently_is_unknown(host, process, device, r
     }
 
 
-@pytest.mark.parametrize("failure", ["listing", "read", "another user", "41\n", "41 42\n41 4", "0 42\n", ""])
+@pytest.mark.parametrize("failure", ["listing", "read", "mount table", "another user", "41\n", "41 42\n41 4", "0 42\n", ""])
 def test_without_the_agents_view_folders_are_unknown(host, failure):
     state = host.folder("state", "data")
     if failure == "listing":
         host.tmux["supervisor"] = (1, "", "error connecting to /run/sock (Permission denied)\n")
     elif failure == "read":
         host.tmux["team"] = (0, "41 42\n41 43\n", "")  # process 43 has no readable mount table
+    elif failure == "mount table":
+        (host.base / "proc/42/mountinfo").unlink()
     elif failure == "another user":
         host.agent.uid = os.geteuid() + 1  # the listed processes are not the agents
     else:
         host.tmux["team"] = (0, failure, "")  # a listing that succeeds without complete server and pane pairs
 
-    assert by_path(host.rows(state)) == {str(state.path): (None, "agents_view_unknown")}
+    assert by_path(host.rows(state, layout=layout_result("quick_start"))) == {
+        str(state.path): (None, "agents_view_unknown")}
     assert host_disks.locate(state, host_disks.read_mounts("self"), []).reason == "agents_view_unknown"
 
 
-def test_quick_start_without_a_tmux_server_is_unknown(host):
+def test_without_a_fresh_layout_absent_servers_are_unknown(host):
     state = host.folder("state", "data")
     host.tmux["team"] = (1, "", "error connecting to /tmp/tmux-1/default (No such file or directory)\n")
 
@@ -199,6 +203,76 @@ def test_quick_start_without_a_tmux_server_is_unknown(host):
 
     host.tmux["list-sessions"] = (0, "$0\n", "")  # but its panes were not listed
     assert by_path(host.rows(state)) == {str(state.path): (None, "agents_view_unknown")}
+
+
+def test_reader_uses_its_view_only_until_a_live_or_unproven_agent_view(host, monkeypatch):
+    state = host.folder("state", "data")
+    layout = layout_result("quick_start")
+    monkeypatch.setattr(host_reader_process, "load_layout", lambda: layout)
+    monkeypatch.setattr(host_disks, "watched_folders", lambda *_, **__: [state])
+    monkeypatch.setattr(host_reader_process, "_space", lambda _: host_reader_process.Space(5, 10, 3, 9, False))
+    reader = host_reader_process.Reader()
+    host.tmux["team"] = (1, "", "error connecting to /tmp/tmux-1/default (No such file or directory)\n")
+
+    def reading(reason, device):
+        row, = reader.read([])
+        assert (row.disk.folders[0].reason, row.disk.device) == (reason, device)
+        assert (row.space is not None) == (device is not None)
+
+    reading(None, "8:1")
+
+    def unreadable_layout():
+        raise OSError("layout unavailable")
+
+    monkeypatch.setattr(host_reader_process, "load_layout", unreadable_layout)
+    reading("agents_view_unknown", None)  # cached folders do not authorize a fallback
+    monkeypatch.setattr(host_reader_process, "load_layout", lambda: layout)
+    host.tmux["team"] = (0, "41 42\n", "")
+    host.see(42, (state.path, "0:77", "tmpfs", "/"))
+    reading("agents_see_differently", None)
+    host.tmux["team"] = (1, "", "no server running on /run/team.sock\n")
+    host.tmux["supervisor"] = (0, "41 42\n", "")
+    reading("agents_see_differently", None)
+    host.tmux["supervisor"] = (1, "", "error connecting to /run/sock (Permission denied)\n")
+    reading("agents_view_unknown", None)
+
+
+@pytest.mark.parametrize("case", ["dedicated", "invalid", "wsl", "other agent", "other controller", "other declared agent",
+                                  "missing account"])
+def test_absent_servers_require_a_valid_same_account_native_quick_start(host, monkeypatch, case):
+    host.tmux["team"] = (1, "", "no server running on /run/team.sock\n")
+    found = layout_result("dedicated" if case == "dedicated" else "quick_start",
+                          ("layout: unreadable",) if case == "invalid" else ())
+    if case == "wsl":
+        found.layout.wsl = True
+    if case in ("other agent", "other controller", "other declared agent", "missing account"):
+        name = {"other agent": "agent", "other controller": "controller", "other declared agent": "other",
+                "missing account": "agent"}[case]
+        if case == "other declared agent":
+            found.layout.agent_user = name
+
+        def account(user):
+            if user == name and case == "missing account":
+                raise KeyError(user)
+            return SimpleNamespace(pw_uid=os.geteuid() + (user == name))
+
+        monkeypatch.setattr(host_disks.pwd, "getpwnam", account)
+    assert host_disks.agent_views("agent", found) is None
+
+
+@pytest.mark.parametrize("server", ["team", "supervisor"])
+@pytest.mark.parametrize("answer", [
+    (1, "", "error connecting to /run/sock (Permission denied)\n"),
+    (1, "", "usage: tmux [options]\n"),
+    (1, "41 42\n", "no server running on /run/sock\n"),
+    (2, "", "no server running on /run/sock\n"),
+    (0, "", ""),
+    (0, "41 42\n41 4", ""),
+])
+def test_one_unproven_server_precludes_fallback(host, server, answer):
+    host.tmux["team"] = (1, "", "no server running on /run/team.sock\n")
+    host.tmux[server] = answer
+    assert host_disks.agent_views("agent", layout_result("quick_start")) is None
 
 
 @pytest.mark.parametrize("url", [

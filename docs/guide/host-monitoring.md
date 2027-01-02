@@ -34,8 +34,11 @@ The factory never guesses. A folder shows **Cannot be read** in these cases:
 - The controller cannot see the folder.
 - The agents see another disk, or another place, at the same path. A private `/tmp` or a container can do this.
 - The disk does not answer.
-- No tmux server of the agents runs, so the factory cannot compare its view with theirs. This can happen before the
-  first team starts, and after a restart of the computer.
+- The factory cannot establish the agents' view.
+
+In a native Quick start with the same controller and agent account, the factory uses the controller's view when it
+can confirm that neither agent tmux server runs. In Dedicated mode, Linux folders still show **Cannot be read** while
+no agent tmux server runs.
 
 An unknown disk is not healthy. It starts no hold and ends none.
 

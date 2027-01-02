@@ -171,7 +171,7 @@ async def test_an_unknown_workspace_below_a_mount_keeps_its_hold(watch, disks, m
     watch.read(*disks.reader.read([]))
     assert watch.holds().held
 
-    monkeypatch.setattr(host_disks, "agent_views", lambda _: None)
+    monkeypatch.setattr(host_disks, "agent_views", lambda *_: None)
     for _ in range(6):
         watch.read(*disks.reader.read([]))
     assert watch.holds().held
@@ -379,6 +379,24 @@ async def test_the_start_waits_for_the_first_reading(monitoring_db):  # noqa: F8
     levels = recorded_levels(session, [])
     async with asyncio.timeout(10):
         async with levels.running(Reader(0.2, disk(**CRITICAL), failed=True)):  # the reader tries again
+            assert levels.holds().held == {("8:1", "free_space")}
+
+
+@pytest.mark.parametrize("first", ["fallback", "unknown", "late"])
+async def test_reader_fallback_uses_the_existing_first_read_hold(monitoring_db, disks, monkeypatch, first):  # noqa: F811
+    _, session, _ = monitoring_db
+    disks.folder(disks.base / "data", "data")
+    disks.values["data"] = {"f_bavail": 0}
+    monkeypatch.setattr(host_disks, "agent_views", lambda *_: [])
+    rows = disks.reader.read([])
+    levels = recorded_levels(session, [])
+    monkeypatch.setattr(host_levels, "FIRST_READ_SECONDS", 0.2)
+    reader = Reader(0.01, *rows) if first == "fallback" else (
+        Reader(0.01, unknown()) if first == "unknown" else Reader())
+    async with asyncio.timeout(10):
+        async with levels.running(reader):
+            assert levels.holds().held == ({("8:1", "free_space")} if first == "fallback" else set())
+            levels.observe(rows)
             assert levels.holds().held == {("8:1", "free_space")}
 
 
