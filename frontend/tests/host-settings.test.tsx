@@ -54,6 +54,7 @@ describe('Host limits', () => {
     await screen.findByText('/factory/data')
     expect(field('Free space warning (GiB)')).toHaveValue(30)
     expect(screen.queryByRole('checkbox', { name: 'Windows drive: hold new work at critical' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: 'Drive that holds the Linux disk' })).toBeNull()
     expect(screen.getByText('Sign of life')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Use the default limits' }))
     expect(field('Free space warning (GiB)')).toHaveValue(20)
@@ -63,6 +64,32 @@ describe('Host limits', () => {
     save()
     await waitFor(() => expect(writes).toEqual([{ free_warning_gib: 20, hold_memory: true }]))
     expect(await screen.findByText('Settings saved.')).toBeInTheDocument()
+  })
+
+  it('lets an admin below WSL choose the drive letter, or go back to asking Windows', async () => {
+    let stored = { ...policy, windows_drive: null as string | null,
+      automatic_folders: [{ role: 'windows_drive', path: null as string | null }] }
+    const writes: unknown[] = []
+    fixtureFetch((_path, _query, options) => {
+      if (options?.method === 'PATCH') {
+        const patch = JSON.parse(String(options.body)); writes.push(patch)
+        stored = { ...stored, ...patch }
+      }
+      return jsonResponse(stored)
+    })
+    renderRoute(<HostSettingsPage />, '/host/settings', '/host/settings')
+    const drive = await screen.findByRole('combobox', { name: 'Drive that holds the Linux disk' })
+    expect(drive).toHaveDisplayValue('Ask Windows')
+    fireEvent.change(drive, { target: { value: 'D' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Use the default limits' }))
+    expect(drive).toHaveDisplayValue('D:') // the drive is not a limit
+    save()
+    await screen.findByText('Settings saved.')
+    fireEvent.change(drive, { target: { value: '' } })
+    save()
+    await waitFor(() => expect(writes).toEqual([
+      { free_warning_gib: 20, hold_memory: true, windows_drive: 'D' }, { windows_drive: '' },
+    ]))
   })
 
   it('shows invalid limits and a server-refused folder without storing an invalid draft', async () => {
