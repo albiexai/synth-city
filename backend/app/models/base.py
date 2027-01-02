@@ -22,12 +22,21 @@ def configure_sqlite_connection(dbapi_conn, busy_timeout_ms: int = SQLITE_BUSY_T
         cur.close()
 
 
+def _roll_back_and_stop(connection) -> None:
+    driver = connection.driver_connection
+    # A closed connection with a statement whose rows are not all read lives on in SQLite, with its transaction and the
+    # write lock, until the cursor is gone (#3796). A rollback ends both. It runs in the thread of the connection, after
+    # the statement in progress. If it fails, the thread goes on and closes the connection.
+    driver._tx.put_nowait((None, lambda: driver._conn.rollback()))
+    driver.stop()
+
+
 def stop_broken_connections_at_once(engine: Engine) -> None:
     """Do not wait when the pool closes a broken connection of aiosqlite (#3185).
 
     A cancelled statement breaks its connection. SQLAlchemy then waits until the statement ends, and a second
     cancellation interrupts that. The garbage collector closes the connection later, inside any other database call,
     and that call can wait for ever for a thread that has ended.
-    ``stop()`` only tells the thread. It finishes the statement and closes the connection, which rolls back.
+    This only tells the thread. It finishes the statement, rolls back and closes the connection.
     """
-    engine.dialect.do_terminate = lambda connection: connection.driver_connection.stop()
+    engine.dialect.do_terminate = _roll_back_and_stop
