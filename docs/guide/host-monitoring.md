@@ -8,7 +8,8 @@ runs continues.
 
 - **Host**, in the menu of the web app, is for admins only. The first lines say if the host is healthy, what holds new
   work and what to do. Below them are **Disk space**, **Memory**, **Response**, **Time away** and **Sign of life**. The
-  charts show the last 48 hours. **Details** on a row opens its chart and table. **Reload** reads the host again.
+  charts show the last 48 hours. Select **Details** to open a chart, then **Show as table** to see the readings.
+  **Reload** fetches the latest report. The readings can stay the same until the next sample.
 - **Overview** shows a card only while the host has a problem. An admin sees what it is, with the link **Open Host**. A
   member reads that the computer has a problem, and if new work is on hold, without folders or numbers.
 - **Work** shows why a waiting item waits, for example "The host is low on memory. New work waits." The terminal client
@@ -86,9 +87,9 @@ or goes down, only after 5 minutes of better readings.
 Under **Holds new work**, you can turn off the switch **At critical** of a limit. On WSL, the **Windows drive** has its
 own switch.
 
-At the start of each level, the Supervisor of each team gets one message. It names no folder and no number. A team
-without a Supervisor has the card on **Overview**. A signed-in client also reads `host_warning` or `host_critical` in
-`/api/v1/health`.
+At the start of each level, the Supervisor of each team gets one message. It omits folder names and measurement values
+and includes the start time in UTC. A team without a Supervisor has the card on **Overview**. A signed-in client
+also reads `host_warning` or `host_critical` in `/api/v1/health`.
 
 ## What waits, and what goes on
 
