@@ -20,15 +20,17 @@ export type HostSettings = Limits & {
   default_limits: Limits; added_folders: string[]; policy_revision: string
   stored_policy_in_use: boolean; repair_guidance: string | null; sign_of_life_configured: boolean
   automatic_folders: { role: string; path: string | null }[] | null
+  windows_drive: string | null // empty: the factory asks Windows
 }
-export type Draft = { numbers: Record<NumberKey, string>; holds: Record<HoldKey, boolean>; folders: string[] }
-type Patch = Partial<Limits & { added_folders: string[]; sign_of_life_url: string | null }>
+export type Draft = { numbers: Record<NumberKey, string>; holds: Record<HoldKey, boolean>; folders: string[]; drive: string }
+type Patch = Partial<Limits & { added_folders: string[]; sign_of_life_url: string | null; windows_drive: string }>
 
-export function draftFrom(limits: Limits, folders: string[]): Draft {
+export function draftFrom(limits: Limits, folders: string[], drive: string | null): Draft {
   return {
     numbers: Object.fromEntries(numberKeys.map(key => [key, String(limits[key])])) as Draft['numbers'],
     holds: Object.fromEntries(holdKeys.map(key => [key, limits[key]])) as Draft['holds'],
     folders: [...folders],
+    drive: drive ?? '',
   }
 }
 
@@ -47,6 +49,7 @@ export function changedSettings(snapshot: HostSettings, draft: Draft): { patch: 
   }
   for (const key of holdKeys) if (draft.holds[key] !== snapshot[key]) patch[key] = draft.holds[key]
   if (JSON.stringify(draft.folders) !== JSON.stringify(snapshot.added_folders)) patch.added_folders = draft.folders
+  if (draft.drive !== (snapshot.windows_drive ?? '')) patch.windows_drive = draft.drive
   if (!snapshot.stored_policy_in_use && !Object.keys(patch).length) patch.free_warning_gib = values.free_warning_gib
   return { patch }
 }

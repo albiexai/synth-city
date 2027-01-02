@@ -18,6 +18,7 @@ const rows: Row[] = [
   { name: 'Swap in use', warning: 'swap_warning_percent' },
   { name: 'Response and timed-out calls', detail: 'Recorded only.' },
 ]
+const driveLetters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
 const message = (error: unknown) => error instanceof Error ? error.message : 'Host settings could not be read or saved.'
 
 export function HostSettingsPage() {
@@ -42,7 +43,7 @@ function HostSettingsForm() {
 
   function accept(value: HostSettings) {
     setSnapshot(value)
-    setDraft(draftFrom(value, value.added_folders))
+    setDraft(draftFrom(value, value.added_folders, value.windows_drive))
     setSignAddress('')
     setClearSign(false)
   }
@@ -81,7 +82,7 @@ function HostSettingsForm() {
     setNotice(null)
   }
   function defaults() {
-    const next = draftFrom(policy.default_limits, values.folders)
+    const next = draftFrom(policy.default_limits, values.folders, values.drive)
     if (!windows) next.holds.hold_windows = values.holds.hold_windows
     edit(next)
   }
@@ -168,6 +169,14 @@ function HostSettingsForm() {
           {snapshot.automatic_folders === null && <p className="text-muted-foreground">The current automatic folder list is unavailable.</p>}
           {snapshot.automatic_folders && <ul aria-label="Automatically watched folders" className="space-y-1">{snapshot.automatic_folders.map((item, index) => <li key={`${item.role}:${index}`} className="break-all font-mono text-xs">{item.path ?? `${item.role}: unknown`}</li>)}</ul>}
           {draft.folders.length > 0 && <ul aria-label="Extra watched folders" className="space-y-2">{draft.folders.map(path => <li key={path} className="flex flex-wrap items-center justify-between gap-2"><code className="min-w-0 break-all text-xs">{path}</code><Button type="button" variant="outline" size="sm" aria-label={`Remove ${path}`} onClick={() => edit({ ...draft, folders: draft.folders.filter(item => item !== path) })}>Remove</Button></li>)}</ul>}
+          {windows && <div className="space-y-1">
+            <label htmlFor="windows-drive" className="block">Drive that holds the Linux disk</label>
+            <select id="windows-drive" className="h-10 rounded-md border border-input bg-background px-3 text-sm" value={draft.drive} onChange={event => edit({ ...draft, drive: event.target.value })}>
+              <option value="">Ask Windows</option>
+              {driveLetters.map(letter => <option key={letter} value={letter}>{letter}:</option>)}
+            </select>
+            <p className="text-muted-foreground">Choose a letter if the Windows drive cannot be read. The drive must be mounted in Linux. A change counts from the next disk reading.</p>
+          </div>}
           <label className="block space-y-1">Also watch this folder<Input value={folder} placeholder="/data/builds" onChange={event => setFolder(event.target.value)} /></label>
           <p className="text-muted-foreground">Up to 10 folders. The Host page shows the free space of their disk.</p>
           <Button type="button" variant="outline" disabled={!folder.trim() || draft.folders.length >= 10} onClick={addFolder}>Add folder</Button>
