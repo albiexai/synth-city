@@ -99,6 +99,7 @@ class Settings(BaseSettings):
     # Installation health settings.
     installation_layout_path: str | None = None
     installation_check_interval_seconds: int = Field(default=600, ge=1)
+    setup_checkout_root: str = "~/synth-city-repositories"
 
     # Process-local admission for the shared factory read projections.
     factory_read_concurrency: int = Field(default=3, ge=1, le=32)

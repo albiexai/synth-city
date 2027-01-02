@@ -31,9 +31,9 @@ class NativeUser:
     environment: dict[str, str]
 
 
-def native_user() -> NativeUser:
+def native_user(tmux_command: tuple[str, ...] = ("tmux",)) -> NativeUser:
     """Read the owner and selected environment of the target tmux server."""
-    result = subprocess.run(["tmux", "display-message", "-p", "#{pid}"],
+    result = subprocess.run([*tmux_command, "display-message", "-p", "#{pid}"],
                             capture_output=True, text=True, timeout=3)
     if result.returncode:
         # No server means new-session will start one as this process's user.
@@ -49,7 +49,7 @@ def native_user() -> NativeUser:
     uid = (_PROC / str(pid)).stat().st_uid
     environment = {}
     for key in _CONFIG_KEYS:
-        value = subprocess.run(["tmux", "show-environment", "-g", key],
+        value = subprocess.run([*tmux_command, "show-environment", "-g", key],
                                capture_output=True, text=True, timeout=3)
         if value.returncode:
             if "unknown variable" in value.stderr.lower():
@@ -346,7 +346,7 @@ def restore_dispatch_group_access(
 
 def prepare_workspace_trust(
     provider: str, directory: str, *, user: NativeUser | None = None, work_root: Path | None = None,
-    before_write: Callable[[], None] | None = None,
+    before_write: Callable[[], None] | None = None, expected_workspace: str | None = None,
 ) -> bool:
     """Return whether trust changed. Never expose native configuration values."""
     if provider not in {"claude-code", "codex-cli", "antigravity-cli"}:
@@ -362,8 +362,9 @@ def prepare_workspace_trust(
         )
         if not workspace.is_dir():
             raise ValueError(_ERROR)
-        if provider == "claude-code":
+        if provider == "claude-code" or (provider == "codex-cli" and expected_workspace is not None):
             workspace = _primary_checkout(workspace, work_root=work_root)
+        if provider == "claude-code":
             configured = None if restricted else user.environment.get("CLAUDE_CONFIG_DIR")
             path = Path(configured) / ".claude.json" if configured else user.home / ".claude.json"
         elif provider == "antigravity-cli":
@@ -373,7 +374,7 @@ def prepare_workspace_trust(
         else:
             configured = None if restricted else user.environment.get("CODEX_HOME")
             path = (Path(configured) if configured else user.home / ".codex") / "config.toml"
-        if not path.is_absolute():
+        if not path.is_absolute() or (expected_workspace is not None and workspace != Path(expected_workspace)):
             raise ValueError(_ERROR)
         with _WRITE_LOCK, ExitStack() as stack:
             if restricted:

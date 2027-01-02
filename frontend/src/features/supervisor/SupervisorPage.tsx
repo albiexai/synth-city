@@ -15,6 +15,7 @@ import { errorCode, SUPERVISOR_ERRORS, supervisorErrorText, type ErrorText } fro
 import { LaunchDialog } from './LaunchDialog'
 import { FreshStart } from './LinkChatDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
+import { SetupProposals } from './SetupProposals'
 import { SupervisorTerminal } from './SupervisorTerminal'
 import { TeamSupervisors } from './TeamSupervisors'
 import { UnownedSupervisors } from './UnownedSupervisors'
@@ -172,6 +173,7 @@ export function SupervisorPage() {
       )} />}
       {error !== null && <Refusal text={supervisorErrorText(error)} />}
       {isAdmin && users.error && <Refusal text={supervisorErrorText(users.error)} />}
+      {isAdmin && me?.credential === 'session' && <SetupProposals key={me.user_id} />}
       {bound.error && <Refusal text={supervisorErrorText(bound.error)} />}
       {!loaded || (own === null && bound.data === null && bound.error === null) ? <p className="text-muted-foreground">Reading your Supervisor…</p> : own === null ? (
         <section aria-label={none} className="flex flex-col items-start gap-3 rounded-lg border bg-card p-6">
