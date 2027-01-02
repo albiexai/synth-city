@@ -38,6 +38,7 @@ class _Factory implements FactoryTransport {
   int choicesStatus = 200;
   bool olderChoices = false; // As a 4.6 controller answers.
   bool noRepository = false;
+  String? hostWarning; // Null: as a factory without the field answers.
   String observed = 'absent'; // The status of the team's Supervisor.
   String? source; // Who set it: 'team' or 'factory'.
   var directed = [2];
@@ -114,6 +115,7 @@ class _Factory implements FactoryTransport {
         'campaign': null,
       }),
       'supervisor-sessions/launch-options' => reply({
+        if (hostWarning != null) 'host_warning': hostWarning,
         'default_model': 'opus',
         'default_effort': 'high',
         'team_models': [
@@ -699,4 +701,50 @@ void main() {
       });
     }
   }
+
+  for (final (name, sent, shown) in [
+    ('a warning', _words, _words),
+    ('a factory without the field', null, null),
+    ('a blank warning', '  ', null),
+    ('control characters', 'Low\u001b disk\n\u202espace', 'Low disk space'),
+    ('a very long warning', 'x' * 400, 'x' * 300),
+  ]) {
+    testWidgets('$name before Launch, and Launch still works', (tester) async {
+      final factory = _Factory()..hostWarning = sent;
+      await _show(tester, factory);
+      expect(
+        find.byIcon(Icons.warning_amber_outlined),
+        shown == null ? findsNothing : findsOneWidget,
+      );
+      if (shown != null) expect(find.text(shown), findsOneWidget);
+
+      await tester.ensureVisible(_launch);
+      await tester.tap(_launch);
+      await tester.pumpAndSettle();
+      expect(factory.posts, hasLength(1));
+    });
+  }
+
+  for (final mode in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('launch warning golden, ${scale}x text in ${mode.name}', (
+        tester,
+      ) async {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await _show(tester, _Factory()..hostWarning = _words, mode: mode);
+        await tester.ensureVisible(_launch);
+        await tester.pumpAndSettle();
+        final suffix = scale == 1.0 ? '' : '_200pct';
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile('goldens/launch_warning_${mode.name}$suffix.png'),
+        );
+      });
+    }
+  }
 }
+
+const _words =
+    'The host is low on memory. New work waits until this ends. You can '
+    'start anyway.';

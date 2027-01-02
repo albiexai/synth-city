@@ -166,3 +166,20 @@ class SupervisorCard extends StatelessWidget {
     );
   }
 }
+
+/// The host warning before a Supervisor starts. The person can go on.
+class HostWarning extends StatelessWidget {
+  const HostWarning(this.words, {super.key});
+
+  final String words;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    child: StatusChip(
+      label: words,
+      icon: Icons.warning_amber_outlined,
+      tone: ChipTone.warning,
+    ),
+  );
+}

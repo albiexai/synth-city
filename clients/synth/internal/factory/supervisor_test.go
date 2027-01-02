@@ -334,3 +334,51 @@ func TestSupervisorChoicesComeFromTheTeamAndTheHarness(t *testing.T) {
 		t.Error("an unknown harness was read")
 	}
 }
+
+func TestSupervisorHostWarning(t *testing.T) {
+	const words = "The host is low on memory. New work waits until this ends. You can start anyway."
+	answer, status, asked := "", http.StatusOK, 0
+	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/supervisor-sessions/launch-options":
+			if q := r.URL.Query(); q.Get("provider") != "codex-cli" || q.Get("preset_id") != "3" {
+				t.Errorf("warning read with %v", q)
+			}
+			asked++
+			w.WriteHeader(status)
+			io.WriteString(w, answer)
+		case "/api/v1/providers/codex-cli/launch-options":
+			io.WriteString(w, `{"model_options":[],"reasoning_effort_options":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	signedIn(t, c)
+	for name, tc := range map[string]struct {
+		status       int
+		answer, want string
+	}{
+		"warning":            {200, `{"host_warning":"` + words + `","team_models":[]}`, words},
+		"without team list":  {200, `{"host_warning":"` + words + `"}`, words},
+		"no warning":         {200, `{"host_warning":null,"team_models":[]}`, ""},
+		"older factory":      {200, `{"team_models":[]}`, ""},
+		"no route":           {404, `{}`, ""},
+		"refused":            {403, `{"detail":"not_team_director"}`, ""},
+		"unreadable":         {200, `{"host_warning":7}`, ""},
+		"control characters": {200, `{"host_warning":"Low \u001b[31mdisk\nspace"}`, Plain("Low \x1b[31mdisk\nspace")},
+		"too long":           {200, `{"host_warning":"` + strings.Repeat("é", 400) + `"}`, strings.Repeat("é", 300)},
+	} {
+		status, answer = tc.status, tc.answer
+		if got := c.SupervisorHostWarning(t.Context(), 3, "codex-cli"); got != tc.want {
+			t.Errorf("%s: restart got %q", name, got)
+		}
+		o, err := c.SupervisorLaunchOptions(t.Context(), 3, "codex-cli")
+		if err != nil || o.HostWarning != tc.want {
+			t.Errorf("%s: launch form got %q %v", name, o.HostWarning, err)
+		}
+	}
+	before := asked
+	if got := c.SupervisorHostWarning(t.Context(), 3, "../x"); got != "" || asked != before {
+		t.Errorf("an unknown harness was read: %q", got)
+	}
+}

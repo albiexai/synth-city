@@ -45,14 +45,10 @@ On WSL, the Linux disk is a file on a Windows drive, and a full drive can damage
 **Windows drive**. The factory asks Windows which drive holds the Linux disk. Without one clear answer the row cannot be
 read: the factory does not assume `C:`.
 
-The **Host limits** page has no field for the drive letter. To choose the drive, add this line to `backend/.env` and
-restart the factory:
-
-```bash
-HOST_MONITORING={"windows_drive":"D"}
-```
-
-The drive must be mounted in Linux.
+To choose the drive, an admin opens **Host limits** and selects the letter under
+**Drive that holds the Linux disk**. Then the admin selects **Save**. The list shows only on WSL, after the first disk
+reading. **Ask Windows** returns to the question to Windows. The drive must be mounted in Linux. A change counts from the
+next disk reading.
 
 ### Memory
 

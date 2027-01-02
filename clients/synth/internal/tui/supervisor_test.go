@@ -497,6 +497,17 @@ type actionScript struct {
 	team      *factory.SupervisorOptions // what a controller that knows the team's settings gives for claude-code
 	modes     []string                   // the permission modes the controller lists; none is an older controller
 	stopState string                     // the state the stop answer carries
+	warning   string                     // the host warning that a restart reads
+	warned    []string                   // "team harness" of each warning read
+	warnLimit time.Duration              // the time limit of the last warning read
+}
+
+func (r *actionScript) SupervisorHostWarning(ctx context.Context, team int64, harness string) string {
+	r.warned = append(r.warned, fmt.Sprint(team, " ", harness))
+	if deadline, ok := ctx.Deadline(); ok {
+		r.warnLimit = time.Until(deadline)
+	}
+	return r.warning
 }
 
 func (r *actionScript) fail() error {
@@ -1003,5 +1014,81 @@ func TestSupervisorReconnectOpensTheSameConsoleInTheSameMode(t *testing.T) {
 	m.receiveSupervisor(m.supervisorKey("r")().(supervisorResult), epoch)
 	if m.supervisorKey("c") != nil || !strings.Contains(render(m.screen(epoch)), "That console has ended") || strings.Contains(render(m.screen(epoch)), "c reconnect") {
 		t.Fatal("reconnect went to an ended console")
+	}
+}
+
+const hostWarningWords = "The host is low on memory. New work waits until this ends. You can start anyway."
+
+// oneLine is the screen without its line breaks, so that a wrapped sentence can be found.
+func oneLine(m *model) string { return strings.Join(strings.Fields(render(m.screen(epoch))), " ") }
+
+func TestSupervisorLaunchFormShowsTheHostWarning(t *testing.T) {
+	m, r := actionModel(t)
+	r.team = &factory.SupervisorOptions{HostWarning: hostWarningWords}
+	r.failures = []error{&factory.HTTPError{Status: 409, Code: "external_supervisor_recent"}}
+	press(m, "L")
+	if !strings.Contains(oneLine(m), hostWarningWords) {
+		t.Fatalf("the form:\n%s", render(m.screen(epoch)))
+	}
+	assertGolden(t, "supervisor_launch_warning", render(m.screen(epoch)))
+	press(m, "enter") // the warning does not stop the launch
+	if view := oneLine(m); len(r.launches) != 1 || !strings.Contains(view, "Did you stop the other Supervisor?") || !strings.Contains(view, hostWarningWords) {
+		t.Fatalf("the second question:\n%s", render(m.screen(epoch)))
+	}
+	press(m, "y")
+	if len(r.launches) != 2 || strings.Contains(oneLine(m), "low on memory") {
+		t.Fatalf("after the launch:\n%s", render(m.screen(epoch)))
+	}
+}
+
+func TestSupervisorRestartShowsTheHostWarningBeforeItsAnswers(t *testing.T) {
+	m, r := actionModel(t, console(7, "type"))
+	r.warning = hostWarningWords
+	r.failures = []error{&factory.HTTPError{Status: 409, Code: "supervisor_resume_unverified"}}
+	read := m.supervisorKey("R")
+	if read == nil || !strings.Contains(oneLine(m), "reading the host warning") || strings.Contains(oneLine(m), "r resume") {
+		t.Fatalf("while it reads:\n%s", render(m.screen(epoch)))
+	}
+	if m.supervisorKey("r") != nil || m.supervisorKey("p") != nil || len(r.restarts) != 0 {
+		t.Fatalf("an answer was taken before the warning: %+v", r.restarts)
+	}
+	m.receiveSupervisor(read().(supervisorResult), epoch)
+	if view := oneLine(m); !strings.Contains(view, hostWarningWords) || !strings.Contains(view, "r resume") {
+		t.Fatalf("the question:\n%s", render(m.screen(epoch)))
+	}
+	assertGolden(t, "supervisor_restart_warning", render(m.screen(epoch)))
+	if !slices.Equal(r.warned, []string{"3 claude-code"}) || r.warnLimit <= 0 || r.warnLimit > 3*time.Second {
+		t.Fatalf("reads %v, limit %v", r.warned, r.warnLimit)
+	}
+	press(m, "r") // the warning does not stop the restart
+	if view := oneLine(m); len(r.restarts) != 1 || !strings.Contains(view, "Start a fresh conversation instead?") || !strings.Contains(view, hostWarningWords) {
+		t.Fatalf("the fresh question:\n%s", render(m.screen(epoch)))
+	}
+	press(m, "y")
+	press(m, "X")
+	if view := oneLine(m); len(r.restarts) != 2 || !strings.Contains(view, "Stop your Supervisor?") || strings.Contains(view, "low on memory") {
+		t.Fatalf("a stop shows no warning:\n%s", render(m.screen(epoch)))
+	}
+}
+
+func TestSupervisorDropsAWarningThatComesAfterCancel(t *testing.T) {
+	m, r := actionModel(t, console(7, "type"))
+	r.warning = hostWarningWords
+	first := m.supervisorKey("R")
+	m.supervisorKey("x") // cancel works while it reads
+	late := first().(supervisorResult)
+	m.receiveSupervisor(late, epoch)
+	if view := oneLine(m); strings.Contains(view, "low on memory") || strings.Contains(view, "Restart your Supervisor?") {
+		t.Fatalf("after cancel:\n%s", render(m.screen(epoch)))
+	}
+	r.warning = ""
+	second := m.supervisorKey("R")
+	m.receiveSupervisor(late, epoch) // the answer of the cancelled question
+	if view := oneLine(m); !strings.Contains(view, "reading the host warning") || strings.Contains(view, "low on memory") {
+		t.Fatalf("an old answer opened the question:\n%s", render(m.screen(epoch)))
+	}
+	m.receiveSupervisor(second().(supervisorResult), epoch)
+	if view := oneLine(m); !strings.Contains(view, "r resume") || strings.Contains(view, "low on memory") {
+		t.Fatalf("a question without a warning:\n%s", render(m.screen(epoch)))
 	}
 }

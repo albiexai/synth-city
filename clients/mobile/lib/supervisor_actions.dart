@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'factory_client.dart';
@@ -59,24 +61,60 @@ class _SupervisorActionsState extends State<SupervisorActions> {
     }
   }
 
-  Future<T?> _ask<T>(String title, Map<String, T> answers) => showDialog<T>(
+  /// Asks once. With [warning], the answers wait until that read ends, so that
+  /// a person sees the warning before an answer. Cancel works all the time.
+  Future<T?> _ask<T>(
+    String title,
+    Map<String, T> answers, {
+    Future<String?>? warning,
+  }) => showDialog<T>(
     context: context,
-    builder: (context) => AlertDialog(
-      scrollable: true,
-      title: Text(title),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Cancel'),
-        ),
-        for (final MapEntry(:key, :value) in answers.entries)
-          TextButton(
-            onPressed: () => Navigator.pop(context, value),
-            child: Text(key),
-          ),
-      ],
+    builder: (context) => FutureBuilder<String?>(
+      future: warning,
+      builder: (context, read) {
+        final waits =
+            warning != null && read.connectionState != ConnectionState.done;
+        return AlertDialog(
+          scrollable: true,
+          title: Text(title),
+          content: waits
+              ? const Text('Reading the host warning…')
+              : read.data == null
+              ? null
+              : HostWarning(read.data!),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            if (!waits)
+              for (final MapEntry(:key, :value) in answers.entries)
+                TextButton(
+                  onPressed: () => Navigator.pop(context, value),
+                  child: Text(key),
+                ),
+          ],
+        );
+      },
     ),
   );
+
+  /// The host warning for a restart. A read that fails, is refused or takes
+  /// more than 3 seconds gives none: the person can still restart.
+  Future<String?> _hostWarning(SupervisorSession session) async {
+    final provider = session.provider;
+    if (provider == null) return null;
+    try {
+      final options = await widget.client
+          .launchOptions(widget.origin, session.presetId, provider)
+          .timeout(const Duration(seconds: 3));
+      return options.hostWarning;
+    } on TimeoutException {
+      return null;
+    } on FactoryReadException {
+      return null;
+    }
+  }
 
   Future<void> _stop() async {
     final session = widget.session;
@@ -98,6 +136,7 @@ class _SupervisorActionsState extends State<SupervisorActions> {
         if (session.canResume) 'Resume the last conversation': true,
         'Start fresh': false,
       },
+      warning: _hostWarning(session),
     );
     if (resume == null) return;
     await _run(
