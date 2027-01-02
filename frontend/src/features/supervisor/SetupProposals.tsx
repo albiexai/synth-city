@@ -127,7 +127,8 @@ function ProposalReview({ proposal, unavailable, previousHash, rememberUnclear, 
   const reason = expired ? 'This proposal expired. Review the current proposals.' : unavailable
   const hash = initialHash ?? preview?.plan_hash ?? null
   const rawPlan = preview?.plan
-  const plan = completePlan(rawPlan, proposal) ? rawPlan : null
+  const planText = preview?.resolvedPlanText
+  const plan = planText && completePlan(rawPlan, proposal) ? rawPlan : null
   const checksReady = preview && ['ready', 'repairable'].includes(preview.status) && Object.values(preview.checks ?? {}).length > 0
     && Object.values(preview.checks).every(check => ['ready', 'repairable'].includes(check.status))
   const canDecide = decision.kind === 'review' && !reason && (!!preview || !!previewError)
@@ -200,7 +201,7 @@ function ProposalReview({ proposal, unavailable, previousHash, rememberUnclear, 
           {preview.deferred?.length > 0 && <p>Checks after cloning: {preview.deferred.join(', ')}</p>}
           {!checksReady && <p className="font-medium text-[hsl(36_92%_32%)] dark:text-warning">Setup cannot start until the checks are ready.</p>}
         </section>}
-        {plan && fullHash(hash) && <SetupPlanView plan={plan} hash={hash} />}
+        {plan && planText && fullHash(hash) && <SetupPlanView plan={plan} hash={hash} planText={planText} />}
         {!plan && hash && <p className="break-all text-xs">Plan hash: {hash}</p>}
         {preview && checksReady && (!plan || !fullHash(hash)) && <Refusal text="The complete setup plan could not be read. Review it again." />}
         {decision.kind === 'refused' && <Refusal text={decision.text} />}
