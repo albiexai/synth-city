@@ -492,8 +492,8 @@ func TestQuitDuringRedemptionWaitsAndEndsTheNewSession(t *testing.T) {
 			screen := &output{}
 			ended := make(chan error, 1)
 			go func() {
-				ended <- Watch(t.Context(), c, factory.Query{}, 0, time.Hour, "", "test", true,
-					tea.WithInput(keys), tea.WithOutput(screen), tea.WithWindowSize(100, 24))
+				ended <- Watch(t.Context(), c, factory.Query{}, 0, time.Hour, "", "test", true, screen,
+					tea.WithInput(keys), tea.WithWindowSize(100, 24))
 			}()
 			io.WriteString(typed, "I")
 			screen.waitFor(t, "Code:")

@@ -52,6 +52,7 @@ DISPLAYABLE_SETTINGS: frozenset[str] = frozenset({
     "cors_headers",
     "installation_layout_path",
     "installation_check_interval_seconds",
+    "setup_checkout_root",
     "factory_read_concurrency",
     "factory_read_requests_per_second",
     "factory_read_burst",

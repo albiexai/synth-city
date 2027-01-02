@@ -95,7 +95,7 @@ Finish the work before you upgrade. A factory that already has all five v4.6 sig
 
    ```bash
    git fetch --tags
-   git checkout v4.7.0
+   git checkout v4.7.1
    ./scripts/install.sh
    ./scripts/build.sh   # only if you serve the built frontend
    ```
@@ -142,7 +142,7 @@ For an upgrade from v4.6 to v4.7, do not start with these steps: follow [Upgradi
 
    ```bash
    git fetch --tags
-   git checkout v4.7.0
+   git checkout v4.7.1
    ./scripts/install.sh
    ```
 

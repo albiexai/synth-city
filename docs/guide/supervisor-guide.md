@@ -52,6 +52,75 @@ Before one of these actions, the Supervisor sends its owner a `confirmation_requ
 
 Items 4 to 7 are for a Director or an admin. A "yes" does not let a Supervisor use their routes: it does the part that it may do, or hands the step to its owner. A confirmation never replaces a check of the factory. The list is a rule for the Supervisor, not a barrier: the factory cannot stop it from using GitHub directly.
 
+## Propose a setup for another repository
+
+In Quick start mode, a managed Supervisor can propose a new repository, team and repository scope. The Supervisor already serves a team of its owner. The proposal uses the same setup service as [`synth-city setup`](/guide/quick-start#set-up-from-the-factory-terminal).
+
+### Send the proposal
+
+Use the exact factory script command in the Supervisor's charter. Run it from the managed Supervisor's own pane. The script uses the current pane identity. Its permission mode still applies. An external Supervisor cannot use this action.
+
+Save a JSON request as `setup-proposal.json` in the Supervisor's checkout. Use the names of the repository and the team the owner wants.
+
+The following example includes all seven fields. `Example/Project` is a sample repository.
+
+```json
+{
+  "repo_owner": "Example",
+  "repo_name": "Project",
+  "base_ref": "origin/HEAD",
+  "repo_path": null,
+  "team_name": null,
+  "harness": "codex-cli",
+  "builders": 2
+}
+```
+
+| Field | Value |
+|---|---|
+| `repo_owner` | Required GitHub owner name. |
+| `repo_name` | Required GitHub repository name. |
+| `base_ref` | `origin/HEAD` by default, or a branch such as `origin/main`. |
+| `repo_path` | `null` for the factory's setup folder, or an existing primary checkout in the factory account's home. |
+| `team_name` | `null` to use the repository name, or a team name. |
+| `harness` | Required. `claude-code` or `codex-cli` for the team members. |
+| `builders` | Integer from 1 to 4, default 2. |
+
+Use printable, single-line names and paths. The factory refuses unknown fields and invalid values. The roster has one Leader, the selected number of Builders, and one Reviewer. The request has no fields for charters, area labels, models, effort or launch options.
+
+Append these arguments to the exact script command in the charter (`supervisor_api.py` with its installed Python path).
+
+```text
+POST /api/v1/factory/setup-proposals --json setup-proposal.json
+```
+
+Use the path of the request file if it is different. The script reads the JSON file and sends the request to the controller. Use only the Supervisor's pane identity. Do not supply a user session, the emergency key or any other credential.
+
+If submission succeeds, the answer contains `proposal_id` and `"status": "open"`. Give the owner that ID. Tell the owner where to review it.
+
+The factory checks the request form and the proposing Supervisor's authority. It does not resolve repository facts or start setup during submission. If the script refuses the proposal, tell the owner what it reported. In Dedicated mode, tell the owner to use **Add a repository** in the web app.
+
+### Review and decide
+
+1. The original owner signs in as an admin. Open **Supervisor → Setup proposals** in the web app. Open the proposal for the requested repository.
+2. Read the full resolved plan and preflight checks. The plan includes the repository, checkout, labels, members, harness, settings, computer changes and what stays off.
+3. Compare the proposal ID and full plan hash. Select **Approve**, then **Confirm approval** for the displayed plan. To refuse the proposal, select **Decline** instead. A blocked or unknown check prevents approval.
+4. Read setup progress. When setup completes, follow the link to **Teams**. Review the separate member launch plan before starting agents.
+
+The v4.7.1 design also provides proposal review in the `synth` terminal client. Use that review when it is available in your client. Leave an attached terminal to reach the Supervisor screen. The same owner and exact-plan confirmation rules apply.
+
+A chat answer never approves setup. The Supervisor submits only a proposal. The owner decides in the review interface. The factory checks the owner, active admin session, proposing Supervisor and team binding again at approval. It checks the full plan hash before any setup effect. The reserved-action list and its chat confirmation rules remain in force.
+
+### If the proposal or result changes
+
+- A proposal lasts 30 minutes. A newer proposal from the same Supervisor replaces its open proposal. A controller restart loses proposals.
+- If submission returns an unclear answer, ask the owner to check the proposal list before submitting another request.
+- If a plan changes or the proposal expires, review a current preview. If a check blocks setup, correct the cause before a new approval.
+- If approval or decline returns an unclear answer, read the result by the original proposal ID. Do not repeat the decision. A missing proposal alone does not establish whether approval succeeded.
+- If setup stops, review its recorded state before confirming a new preview. The factory does not continue setup by itself.
+
+Setup binds the new team to the proposing Supervisor. The Supervisor's first team and checkout stay in use. The new team autonomy and repository scope switches both stay off. Launching the members and enabling automatic work are separate owner actions.
+
 ## Permission limits
 
 You choose the permission mode when you start a Supervisor. An admin lists the allowed modes in [`SUPERVISOR_PERMISSION_MODES`](/reference/environment-variables); the first one is the default. The default list is `unattended,ask`.

@@ -9,7 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
-from typing import Any, Literal, Protocol, get_args
+from typing import Any, Literal, Protocol, TYPE_CHECKING, get_args
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, model_validator
@@ -48,6 +48,9 @@ from .charter import CHAT_REVISION, charter
 from .private_folders import claude_project_folder
 from .store import ENDED_WITHOUT_STOP, active_for_actor, ended_without_stop
 from .tmux import PaneProbe, SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command, supervisor_tmux_problem
+
+if TYPE_CHECKING:
+    from app.services.factory_setup.supervisor import SetupExpectation
 
 logger = logging.getLogger(__name__)
 _PENDING_REMOVALS = "supervisor_sessions.pending_removals"
@@ -133,8 +136,8 @@ def require_user(principal: Principal | None) -> Principal:
     return principal
 
 
-async def _owned_actor(db: AsyncSession, user_id: int, preset_id: int) -> MailExternalActor:
-    actor = await db.scalar(
+async def _select_owned_actor(db: AsyncSession, user_id: int, preset_id: int | None) -> MailExternalActor | None:
+    return await db.scalar(
         select(MailExternalActor)
         .join(AgentTeamPreset, AgentTeamPreset.supervisor_actor_id == MailExternalActor.id)
         .join(TeamDirector, TeamDirector.preset_id == AgentTeamPreset.id)
@@ -148,6 +151,10 @@ async def _owned_actor(db: AsyncSession, user_id: int, preset_id: int) -> MailEx
         .order_by((AgentTeamPreset.id == preset_id).desc(), AgentTeamPreset.id)
         .limit(1)
     )
+
+
+async def _owned_actor(db: AsyncSession, user_id: int, preset_id: int) -> MailExternalActor:
+    actor = await _select_owned_actor(db, user_id, preset_id)
     if actor is None:
         return await external_agent_mail_service.stage_owned_actor(db, owner_user_id=user_id)
     return actor
@@ -171,12 +178,17 @@ def _still_bound(team: AgentTeamPreset, actor: MailExternalActor | None, user_id
 async def _reserve(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, recording_actor: dict,
     *, replacement_actor_id: int | None, resume_id: str | None, resume_revision: int | None, proven: set[tuple],
+    setup_expectations: "SetupExpectation | None" = None, setup_probe: PaneProbe = PaneProbe(),
 ) -> tuple[SupervisorSession, TeamGithubScope, str, int | None]:
     await serialize_policy_write(db)
     scope = await _authorized_scope(db, principal, request)
     mode = await _check_launch_choices(db, request)
     team = await db.get(AgentTeamPreset, request.preset_id, populate_existing=True)
-    if replacement_actor_id is None:
+    if setup_expectations is not None:
+        from app.services.factory_setup.supervisor import check_reservation
+
+        actor = await check_reservation(db, principal, request, setup_expectations, setup_probe)
+    elif replacement_actor_id is None:
         actor = await _owned_actor(db, principal.user_id, request.preset_id)
     else:
         actor = await db.get(MailExternalActor, replacement_actor_id, populate_existing=True)
@@ -218,9 +230,13 @@ async def _reserve(
         record.harness_session_id = str(uuid4())
     binding_version = None
     if team.supervisor_actor_id != actor.id or team.supervisor_binding_source != "team":
+        expected = {} if setup_expectations is None else {
+            "expected_binding_version": setup_expectations[0].supervisor.expected_binding_version,
+            "expected_team_context_key": setup_expectations[1].team_context_key,
+        }
         applied = await binding.apply_binding(
             db, request.preset_id, actor_id=actor.id, grace_seconds=None, set_grace=False,
-            recording_actor=recording_actor, reason="supervisor_session_launch",
+            recording_actor=recording_actor, reason="supervisor_session_launch", **expected,
         )
         binding_version = applied["binding_version"]
     await db.commit()
@@ -454,6 +470,27 @@ async def _cleanup_spawn(spawner: Spawner, name: str) -> bool:
         return False
 
 
+async def _cleanup_observed_spawn(spawner: Spawner, name: str, identity: tuple[str, int, str, str],
+                                 probe: PaneProbe) -> bool:
+    """After an unlocked observation, signal only the original proved pane."""
+    pane, pid, start, boot = identity
+
+    def observe() -> tuple[bool, bool]:
+        current_boot = probe.boot_id()
+        if current_boot and current_boot != boot:
+            return True, False
+        panes = probe.panes()
+        matches = probe.process_matches(pid, start)
+        return (bool(current_boot) and name not in panes and not matches,
+                current_boot == boot and panes.get(name) == [(pane, pid)] and matches)
+
+    try:
+        ended, proved = await asyncio.to_thread(observe)
+    except OSError:
+        return False
+    return ended or (proved and await _cleanup_spawn(spawner, name))
+
+
 def _failure_code(step: str, exc: Exception) -> str | None:
     if step == "trust":
         return "supervisor_trust_busy" if isinstance(exc, AgentConfigBusy) else "supervisor_trust_refused"
@@ -475,6 +512,7 @@ async def launch(
     db: AsyncSession, principal: Principal, request: SupervisorLaunch, *, spawner: Spawner = spawn,
     probe: PaneProbe = PaneProbe(), replacement_actor_id: int | None = None, resume_id: str | None = None,
     resume_checkout: str | None = None, resume_revision: int | None = None,
+    setup_expectations: "SetupExpectation | None" = None,
 ) -> SupervisorSession:
     require_user(principal)
     actor = audit.derive_actor(actor_kind="operator")
@@ -482,28 +520,38 @@ async def launch(
         proven = await _proven_ends(db, principal.user_id, probe)
         record, scope, display_name, version = await _reserve(
             db, principal, request, actor, replacement_actor_id=replacement_actor_id, resume_id=resume_id,
-            resume_revision=resume_revision, proven=proven,
+            resume_revision=resume_revision, proven=proven, setup_expectations=setup_expectations, setup_probe=probe,
         )
     except Exception:
         await db.rollback()
         raise
 
-    session_id, name = record.id, record.tmux_session
+    session_id, name, reserved_actor_id = record.id, record.tmux_session, record.actor_id
     spawned = None
+    setup_failure = None
+    observed_identity = None
+    identity_current = True
     step = "terminal"
     try:
         if (problem := await asyncio.to_thread(supervisor_tmux_problem)) is not None:
             raise SupervisorSessionError(problem)
         step = "checkout"
         scope_identity = _scope_identity(scope)
+        checkout_options = {}
+        if setup_expectations is not None:
+            from app.services.factory_setup.supervisor import materialize_worktree
+
+            plan, _ = setup_expectations
+            checkout_options = {"setup_expected": materialize_worktree(plan.supervisor, record.actor_id),
+                                "setup_base_commit": plan.base_commit}
         checkout = await github_workspace_service.prepare_supervisor_checkout(
-            scope, record.actor_id, actor_display_name=display_name,
+            scope, record.actor_id, actor_display_name=display_name, **checkout_options,
         )
         if resume_id is not None and str(checkout) != resume_checkout:
             raise SupervisorSessionError("supervisor_resume_unverified")
         trust_prepared = None
         step = "trust"
-        if uses_agent_config(record.provider):
+        if setup_expectations is None and uses_agent_config(record.provider):
             trust_prepared = await asyncio.to_thread(
                 prepare_workspace_trust_via_helper, record.provider, str(checkout),
             )
@@ -519,6 +567,15 @@ async def launch(
         if record.state != "starting" or record.ended_at is not None:
             raise SupervisorSessionError("supervisor_launch_context_changed")
         await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
+        if setup_expectations is not None:
+            from app.services.factory_setup.supervisor import check_launch_after_reserve, prepare_setup_trust
+
+            await check_launch_after_reserve(db, principal, setup_expectations, record, version, reserved_actor_id)
+            step = "trust"
+            trust_prepared = await prepare_setup_trust(plan, record.actor_id, str(checkout))
+            step = "recheck"
+            if trust_prepared is not None:
+                await check_launch_after_reserve(db, principal, setup_expectations, record, version, reserved_actor_id)
         options = await _launch_options(db, record, str(checkout))
         step = "spawn"
         spawned = await asyncio.to_thread(
@@ -532,13 +589,44 @@ async def launch(
         record.checkout_path = str(checkout)
         record.model = options.model or options.bedrock_model
         record.effort = options.reasoning_effort
+        started = datetime.now(timezone.utc).replace(tzinfo=None)
+        if setup_expectations is not None:
+            from app.services.factory_setup.supervisor import SetupSupervisorError, record_supervisor_success, setup_screen_failure
+
+            # Keep the starting reservation and exact pane identity durable. No database transaction
+            # stays open while the terminal is observed.
+            observed_identity = (record.pane_id, record.pane_pid, record.pane_proc_start, record.boot_id)
+            identity_current = False
+            await db.commit()
+            setup_failure = await setup_screen_failure(record, probe, wait=True)
+            await serialize_policy_write(db)
+            await db.refresh(record)
+            identity_current = (
+                (record.pane_id, record.pane_pid, record.pane_proc_start, record.boot_id) == observed_identity
+                and record.tmux_session == name and record.actor_id == reserved_actor_id
+                and (record.owner_user_id, record.preset_id, record.scope_id, record.checkout_path) == (
+                    principal.user_id, request.preset_id, request.scope_id, str(checkout))
+                and (record.provider, record.permission_mode, record.model, record.effort) == (
+                    request.provider, request.permission_mode, options.model or options.bedrock_model, options.reasoning_effort)
+            )
+            if not identity_current or record.state != "starting" or record.ended_at is not None:
+                raise SetupSupervisorError("setup_supervisor_changed")
+            await _recheck_launch_context(db, principal, request, reserved_actor_id, scope_identity)
+            await check_launch_after_reserve(db, principal, setup_expectations, record, version, reserved_actor_id)
+            if not await asyncio.to_thread(_proved_pane, record, probe):
+                raise SetupSupervisorError("setup_supervisor_unready")
         record.state = "running"
-        record.started_at = record.verified_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        record.started_at = started
+        record.verified_at = started if setup_expectations is None else datetime.now(timezone.utc).replace(tzinfo=None)
         await _audit_launch(db, record, actor, "succeeded")
+        if setup_expectations is not None and setup_failure is None:
+            await record_supervisor_success(db, principal, setup_expectations, record.actor_id)
         await db.commit()
-        return record
     except Exception as exc:
-        if spawned is not None:
+        if observed_identity is not None:
+            cleaned = await _cleanup_observed_spawn(spawner, name, observed_identity, probe)
+            definite = cleaned and identity_current
+        elif spawned is not None:
             definite = spawned.get("session_name") == name and await _cleanup_spawn(spawner, name)
         else:
             definite = not (isinstance(exc, spawn.SpawnSessionError) and exc.outcome_uncertain)
@@ -561,6 +649,12 @@ async def launch(
         if isinstance(exc, SupervisorSessionError) and definite:
             raise
         raise SupervisorSessionError(code, failure_code=failure_code) from None
+    if setup_failure is not None:
+        from app.services.factory_setup.supervisor import SetupSupervisorError
+
+        # Keep the proved live pane for the owner's answer. The setup step is incomplete.
+        raise SetupSupervisorError(setup_failure)
+    return record
 
 
 class HarnessRecords:

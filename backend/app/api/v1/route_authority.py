@@ -412,6 +412,13 @@ _V1_AUTHORITIES: dict[tuple[str, str], Authority] = {
 
     # factory
     ("POST", "/factory/setup-preflight"): Authority("admin"),
+    ("POST", "/factory/setup-proposals"): Authority("agent", inline=True,
+        reason="A managed Supervisor's own pane, checked by require_replying_supervisor."),
+    ("POST", "/factory/setup-proposals/{proposal_id}/preview"): Authority("admin", reason="Only the signed-in admin owner of this Supervisor can preview."),
+    ("POST", "/factory/setup-proposals/{proposal_id}/approve"): Authority("admin", reason="Only the original signed-in admin owner can approve the plan."),
+    ("POST", "/factory/setup-proposals/{proposal_id}/decline"): Authority("admin", reason="Only the original signed-in admin owner can decline the proposal."),
+    ("POST", "/factory/setups/preview"): Authority("admin", reason="Preview requires a signed-in admin."),
+    ("POST", "/factory/setups"): Authority("admin", reason="Setup requires a signed-in admin."),
     ("PUT", "/factory/supervisor"): Authority("admin", reason="Bind the factory Supervisor, the admin's own delegate."),
     ("POST", "/factory/review-acceptances"): Authority(
         "admin", reason="The work item is supplied in the body and has no route target.",

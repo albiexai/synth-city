@@ -36,7 +36,7 @@ class Settings(BaseSettings):
 
     # Application settings
     app_name: str = "Albiex Synth City"
-    app_version: str = "4.7.0"
+    app_version: str = "4.7.1"
     debug: bool = False
 
     # API settings
@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     # Installation health settings.
     installation_layout_path: str | None = None
     installation_check_interval_seconds: int = Field(default=600, ge=1)
+    setup_checkout_root: str = "~/synth-city-repositories"
 
     # Process-local admission for the shared factory read projections.
     factory_read_concurrency: int = Field(default=3, ge=1, le=32)

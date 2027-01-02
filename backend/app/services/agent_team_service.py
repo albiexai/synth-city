@@ -191,6 +191,16 @@ class AgentTeamService:
     async def create_preset(
         self, db: AsyncSession, request: AgentTeamPresetCreate, *, principal: Principal | None = None,
     ) -> AgentTeamPresetResponse:
+        preset = await self.stage_preset(db, request, principal=principal)
+        await db.commit()
+        await db.refresh(preset)
+        return await self._preset_response(db, preset)
+
+    async def stage_preset(
+        self, db: AsyncSession, request: AgentTeamPresetCreate, *, principal: Principal | None = None,
+        reject_factory_supervisor: bool = False,
+    ) -> AgentTeamPreset:
+        """Create a preset in the caller's transaction without committing it."""
         name = self._clean_required(request.name, "Team name")
         _validate_ack_windows(request.leader_ack_timeout_seconds, request.leader_ack_max_wait_seconds)
         await self._ensure_preset_name_is_unique(db, name)
@@ -210,6 +220,12 @@ class AgentTeamService:
         await db.flush()
         if principal is not None:
             await assign_preset_creator(db, preset, principal)
+        if reject_factory_supervisor:
+            from app.services.factory_supervisor import read_factory_supervisor
+
+            await db.refresh(preset)
+            if preset.supervisor_actor_id is not None or (await read_factory_supervisor(db))["actor_id"] is not None:
+                raise ValueError("setup_factory_supervisor_present")
         # #1298: the team lifetime has a name from its first moment, in the transaction that inserts the team.
         from app.services.factory_audit_service import context_key_for
 
@@ -224,9 +240,8 @@ class AgentTeamService:
             await self._provision_slot_workspace_trust(slot)
             db.add(slot)
 
-        await db.commit()
-        await db.refresh(preset)
-        return await self._preset_response(db, preset)
+        await db.flush()
+        return preset
 
     async def set_leader(
         self,
@@ -239,15 +254,30 @@ class AgentTeamService:
         reason: str,
         actor: dict | None = None,
     ) -> AgentTeamPresetResponse:
+        try:
+            preset = await self.stage_leader(
+                db, preset_id, leader_slot_id=leader_slot_id, expected_leader_slot_id=expected_leader_slot_id,
+                expected_updated_at=expected_updated_at, reason=reason, actor=actor,
+            )
+        except ValueError:
+            await db.rollback()
+            raise
+        await db.commit()
+        await db.refresh(preset)
+        return await self._preset_response(db, preset)
+
+    async def stage_leader(
+        self, db: AsyncSession, preset_id: int, *, leader_slot_id: int,
+        expected_leader_slot_id: int | None, expected_updated_at: datetime, reason: str,
+        actor: dict | None = None,
+    ) -> AgentTeamPreset:
         """Change Leader authority only while the team is stopped and quiescent."""
         preset = await self._lock_preset_for_mutation(db, preset_id)
         expected_time = expected_updated_at.replace(tzinfo=None)
         if (preset.leader_slot_id != expected_leader_slot_id
                 or preset.updated_at != expected_time):
-            await db.rollback()
             raise ValueError("leader_assignment_changed")
         if preset.autonomy_enabled:
-            await db.rollback()
             raise ValueError("leader_assignment_team_active")
         slot = (await db.execute(select(AgentTeamSlot).where(
             AgentTeamSlot.id == leader_slot_id,
@@ -255,7 +285,6 @@ class AgentTeamService:
             AgentTeamSlot.enabled.is_(True),
         ))).scalar_one_or_none()
         if slot is None:
-            await db.rollback()
             raise ValueError("leader_slot_unavailable")
 
         scope_ids = select(TeamGithubScope.id).where(TeamGithubScope.preset_id == preset_id)
@@ -285,10 +314,8 @@ class AgentTeamService:
                      GithubWorkspace.released_at.is_(None))),
         ).limit(1))).scalar_one_or_none()
         if active_item is not None or pending_approval is not None or active_revision is not None or active_workspace is not None:
-            await db.rollback()
             raise ValueError("leader_assignment_team_not_quiescent")
         if not reason.strip():
-            await db.rollback()
             raise ValueError("leader_assignment_reason_required")
         preset.leader_slot_id = slot.id
         preset.updated_at = datetime.utcnow()
@@ -317,9 +344,7 @@ class AgentTeamService:
             action_outcome="applied",
             correlation_id=f"leader-assignment:{preset.id}:{slot.id}",
         )
-        await db.commit()
-        await db.refresh(preset)
-        return await self._preset_response(db, preset)
+        return preset
 
     async def update_preset(
         self,

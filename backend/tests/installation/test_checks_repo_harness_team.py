@@ -507,39 +507,84 @@ async def test_dedicated_agent_home_needs_traverse_only(database, tmp_path, monk
         agent.chmod(0o700)
 
 
-def codex_login(home: Path, expires: datetime) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"exp": int(expires.timestamp())}).encode()).decode().rstrip("=")
-    token = f"header.{payload}.private-signature-value"
+def codex_token(expires: datetime | bool) -> str:
+    expiry = int(expires.timestamp()) if isinstance(expires, datetime) else expires
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": expiry}).encode()).decode().rstrip("=")
+    return f"header.{payload}.private-signature-value"
+
+
+def codex_login(home: Path, expires: datetime, *, refresh: bool = False) -> str:
+    token = codex_token(expires)
+    tokens = {"id_token": codex_token(expires - timedelta(days=60)), "access_token": token}
+    if refresh:
+        tokens["refresh_token"] = "fake-refresh-value"
     home.mkdir(parents=True, exist_ok=True)
-    (home / "auth.json").write_text(json.dumps({"tokens": {"id_token": token}}), encoding="utf-8")
+    (home / "auth.json").write_text(json.dumps({"tokens": tokens}), encoding="utf-8")
     return token
 
 
+async def assert_setup_codex_expiry(monkeypatch, ctx, state, expected_status):
+    from app.services.factory_setup import preflight
+    from app.services.factory_setup.contracts import SetupRequest
+
+    async def ready(_ctx, *, selected):
+        assert selected == "codex-cli"
+        return [harnesses.Reading("pass", "Fixture ready")]
+
+    monkeypatch.setattr(harnesses, "_binary", ready)
+    monkeypatch.setattr(harnesses, "_agent_mail", ready)
+    request = SetupRequest(repo_owner="example", repo_name="project", harness="codex-cli")
+    checks = await preflight.harness_checks(request, ctx.layout)
+    check = checks["harness.codex_login_expiry"]
+    remedy = "No action required." if expected_status == "ready" else "Run codex login."
+    assert (check.status, check.code, check.remedy) == (
+        expected_status, f"harness_codex_login_expiry_{state}", remedy)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("days", "state"), [(-1, "fail"), (3, "warn"), (30, "pass")])
-async def test_codex_login_expiry_without_token_value(database, tmp_path, monkeypatch, caplog, days, state):
-    token = codex_login(tmp_path / "codex", NOW + timedelta(days=days))
+@pytest.mark.parametrize(("days", "refresh", "state", "setup_status"), [
+    (-1, False, "fail", "blocked"), (-1, True, "warn", "ready"),
+    (3, False, "warn", "ready"), (30, True, "pass", "ready"),
+])
+async def test_codex_login_expiry_without_token_value(database, tmp_path, monkeypatch, caplog, days, refresh,
+                                                       state, setup_status):
+    ctx = context(database, tmp_path)
+    ctx.now = datetime.now(UTC)
+    expires = ctx.now + timedelta(days=days)
+    token = codex_login(tmp_path / "codex", expires, refresh=refresh)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     await team(database, ("codex-cli", "builder", None))
 
-    [row] = await harnesses._codex_login_expiry(context(database, tmp_path))
+    [row] = await harnesses._codex_login_expiry(ctx)
 
     assert row.state == state
-    assert row.evidence == {"expires_at": (NOW + timedelta(days=days)).date().isoformat()}
+    assert row.evidence == {"expires_at": expires.date().isoformat()}
+    if state in {"warn", "fail"}:
+        assert row.fix.text == "Log in to Codex again as the agent user: codex login"
     assert token.split(".")[1] not in repr(row) + caplog.text
+    assert "fake-refresh-value" not in repr(row) + caplog.text
+    await assert_setup_codex_expiry(monkeypatch, ctx, state, setup_status)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("document", "state"), [({}, "unknown"), ({"OPENAI_API_KEY": "fake-key"}, "pass")])
-async def test_codex_login_needs_affirmative_evidence(database, tmp_path, monkeypatch, document, state):
+@pytest.mark.parametrize(("document", "state", "setup_status"), [
+    ({}, "unknown", "unknown"), ({"OPENAI_API_KEY": "fake-key"}, "pass", "ready"),
+    ({"tokens": {"access_token": "invalid-token", "refresh_token": "fake-refresh-value"}}, "unknown", "unknown"),
+    ({"tokens": {"access_token": codex_token(True), "refresh_token": "fake-refresh-value"}}, "unknown", "unknown"),
+    ({"tokens": {"access_token": codex_token(NOW - timedelta(days=1)), "refresh_token": ""}}, "fail", "blocked"),
+    ({"tokens": {"id_token": codex_token(NOW + timedelta(days=30))}}, "unknown", "unknown"),
+])
+async def test_codex_login_needs_affirmative_evidence(database, tmp_path, monkeypatch, document, state, setup_status):
     (tmp_path / "codex").mkdir()
     (tmp_path / "codex/auth.json").write_text(json.dumps(document), encoding="utf-8")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     await team(database, ("codex-cli", "builder", None))
+    ctx = context(database, tmp_path)
 
-    [row] = await harnesses._codex_login_expiry(context(database, tmp_path))
+    [row] = await harnesses._codex_login_expiry(ctx)
 
     assert row.state == state
+    await assert_setup_codex_expiry(monkeypatch, ctx, state, setup_status)
 
 
 @pytest.mark.asyncio

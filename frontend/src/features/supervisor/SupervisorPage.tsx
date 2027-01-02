@@ -15,6 +15,7 @@ import { errorCode, SUPERVISOR_ERRORS, supervisorErrorText, type ErrorText } fro
 import { LaunchDialog } from './LaunchDialog'
 import { FreshStart } from './LinkChatDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
+import { SetupProposals } from './SetupProposals'
 import { SupervisorTerminal } from './SupervisorTerminal'
 import { UnownedSupervisors } from './UnownedSupervisors'
 import { hasEnded, modeOf, providerLabel, type ChatLink, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
@@ -153,6 +154,7 @@ export function SupervisorPage() {
       )} />}
       {error !== null && <Refusal text={supervisorErrorText(error)} />}
       {isAdmin && users.error && <Refusal text={supervisorErrorText(users.error)} />}
+      {isAdmin && me?.credential === 'session' && <SetupProposals key={me.user_id} />}
       {!loaded ? <p className="text-muted-foreground">Reading your Supervisor…</p> : own === null ? (
         <section aria-label="No Supervisor yet" className="flex flex-col items-start gap-3 rounded-lg border bg-card p-6">
           <h2 className="text-lg font-semibold">You have no Supervisor yet</h2>

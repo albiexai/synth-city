@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.1] - 2027-01-02
+
+Set up a repository, a team and a Supervisor in one step. This release is for **Quick start** installations; in Dedicated mode, use **Add a repository** as before. The database does not change.
+
+### Set up in one step
+
+- **`synth-city setup`.** Run it on the factory's computer. It asks for the repository and for Claude Code or Codex, checks the sign-ins and the access, and shows the plan. After your `yes` it clones the repository, creates the two labels, makes the team (a Leader, one to four builders and a reviewer) and starts your Supervisor. Then it asks if it may start the agents. Automatic work stays off until you turn it on in **Teams → Autonomy**. With `--dry-run` you only see the plan. See [Quick start](https://github.com/albiexai/synth-city/blob/v4.7.1/docs/guide/quick-start.md). ([#3771](https://github.com/albiexai/synth-city/issues/3771), [#3779](https://github.com/albiexai/synth-city/issues/3779))
+- **If it stops halfway, run it again.** It uses only what it made itself, and it makes nothing twice.
+- **Your Supervisor can propose the next one.** Ask it, in the terminal or in Slack, to add a repository. It prepares a proposal. You see the plan and approve it on the **Supervisor** page or in `synth`; a chat answer never approves a setup. The same Supervisor then serves the new team too. A proposal is open for 30 minutes. See the [Supervisor guide](https://github.com/albiexai/synth-city/blob/v4.7.1/docs/guide/supervisor-guide.md). ([#3780](https://github.com/albiexai/synth-city/issues/3780), [#3781](https://github.com/albiexai/synth-city/issues/3781), [#3782](https://github.com/albiexai/synth-city/issues/3782))
+- **`SETUP_CHECKOUT_ROOT`** sets the folder for new clones. The default is `~/synth-city-repositories`.
+
+### Fixed
+
+- The Installation page said that a working Codex sign-in had expired. ([#3805](https://github.com/albiexai/synth-city/issues/3805))
+
+### Upgrade
+
+From 4.7.0: stop the factory, get the new version, run `./scripts/install.sh`, and start it. Upgrade `synth` too: an older one does not show proposals.
+
 ## [4.7.0] - 2026-12-31
 
 You can now talk to your Supervisor from Slack, and control it from your phone. GitHub's "blocked by" links decide when an issue may start. Every person signs in, and the first sign-in needs no GitHub account and no key: the factory's own computer shows a link.
