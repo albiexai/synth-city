@@ -137,6 +137,15 @@ type HTTPError struct {
 }
 
 var messages = map[string]string{
+	"setup_proposal_not_found":     "Proposal expired or was replaced.",
+	"setup_proposal_decided":       "This proposal already has a decision.",
+	"setup_plan_changed":           "The plan changed. Read a new preview before deciding.",
+	"setup_admin_session_required": "Only the signed-in admin owner can decide.",
+	"setup_dedicated_unsupported":  "Use Add a repository in the factory instead.",
+	"setup_supervisor_changed":     "The proposing Supervisor changed.",
+	"setup_preflight_blocked":      "The setup checks are blocked.",
+	"setup_busy":                   "Another setup is running.",
+
 	"invalid_filter":     "Select valid compatible filters.",
 	"invalid_cursor":     "Refresh from start with the selected filters.",
 	"resource_not_found": "The selected resource was not found.",
@@ -187,6 +196,7 @@ type call struct {
 	params        url.Values
 	body          []byte
 	authenticated bool
+	sessionOnly   bool
 	session       string
 }
 
@@ -202,7 +212,7 @@ func (c *Client) credentials(ctx context.Context, k call) (header, value string,
 	switch {
 	case k.session != "":
 		header, value = sessionHeader, k.session
-	case k.authenticated:
+	case k.authenticated && !k.sessionOnly:
 		if header, value, err = c.credential(ctx); err != nil {
 			return "", "", false, err
 		}
@@ -212,8 +222,11 @@ func (c *Client) credentials(ctx context.Context, k call) (header, value string,
 		stored = header == sessionHeader
 	default:
 		session, found, err := c.sessions.Load(c.origin)
+		if err == nil && !found && k.sessionOnly {
+			err = ErrSignInNeeded
+		}
 		if err != nil || !found {
-			return "", "", false, err // no credential: the read goes out as it always did
+			return "", "", false, err // ordinary reads can still go out without a credential
 		}
 		header, value, stored = sessionHeader, session, true
 	}

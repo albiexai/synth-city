@@ -183,6 +183,7 @@ type model struct {
 	account              string
 	inbox                *inboxPanel
 	supervisor           *supervisorPanel
+	proposalAttempts     map[string]bool
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
 	teamName             string
 	host                 string
@@ -946,6 +947,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case factory.Versions:
 		m.versions = msg
 	case tea.WindowSizeMsg:
+		if a := m.supervisor; a != nil && a.proposal != nil && (m.width != msg.Width || m.height != msg.Height) {
+			a.proposal.page, a.proposal.seen = 0, 0
+		}
 		m.width, m.height = msg.Width, msg.Height
 		if m.issue != nil {
 			m.issue.layout(m.width, m.height)
@@ -1017,6 +1021,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case supervisorResult:
 		m.receiveSupervisor(msg, now)
+	case proposalResult:
+		cmd = m.receiveProposal(msg)
 	case inboxResult:
 		m.receiveInbox(msg, now)
 	case previewResult:
@@ -1234,7 +1240,12 @@ func (m *model) View() tea.View {
 	return v
 }
 
-func (m *model) view() string { return render(m.screen(time.Now())) }
+func (m *model) view() string {
+	if a := m.supervisor; a != nil && a.proposal != nil && a.form == nil && a.prompt == "" && !m.quitAsk && m.signIn == nil {
+		a.proposal.displayed(m.width, m.height)
+	}
+	return render(m.screen(time.Now()))
+}
 
 // helpKey handles a key while the help is open. Esc closes it, and the scroll keys move it when it is cut off.
 func (m *model) helpKey(key string, now time.Time) tea.Cmd {
