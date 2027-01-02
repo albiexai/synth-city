@@ -1,5 +1,6 @@
 """Terminal setup uses a single approved plan and a separate launch confirmation."""
 
+import json
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -8,7 +9,9 @@ from uuid import UUID
 import pytest
 from app.cli import setup
 from app.cli.local_session import LocalSessionError
-from app.services.factory_setup.contracts import SetupRequest
+from app.services.factory_setup.contracts import (
+    BindSupervisor, CheckoutPlan, ComputerChange, FirstSupervisor, SetupRequest, SupervisorWorktree,
+)
 from app.services.factory_setup.plan import build_plan, plan_hash
 
 from tests.test_factory_setup_plan import facts  # noqa: F401
@@ -125,7 +128,8 @@ def test_dry_run_stops_after_preview(terminal, capsys, monkeypatch, path):
     assert terminal.calls[0][2]["repo_path"] == ("/home/example/project" if path else None)
     assert not terminal.prompts
     assert terminal.entered == terminal.exited == 1
-    assert "Dry run" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert output.index(f"Plan hash: {terminal.hash}") < output.index("Setup summary:") < output.index("Dry run.")
 
 
 @pytest.mark.parametrize("status", ["blocked", "unknown"])
@@ -221,3 +225,72 @@ def test_preview_hash_mismatch_refuses_before_approval(terminal):
     assert setup.main(ARGS) == 2
     assert paths(terminal) == [f"{SETUPS}/preview"]
     assert not terminal.prompts
+
+
+@pytest.mark.parametrize("kind", ["existing", "new", "bind"])
+def test_summary_shows_the_validated_plan_before_approval(terminal, facts, monkeypatch, capsys, kind):  # noqa: F811
+    if kind == "new":
+        facts = facts.model_copy(update={
+            "checkout": CheckoutPlan(path=facts.checkout.path, clone=True),
+            "reused_records": (),
+            "supervisor": FirstSupervisor(actor_id=None, expected_binding_version=0,
+                expected_team_context_key=None, permission_mode="ask", model=None, effort=None, session_id=None,
+                worktree=SupervisorWorktree(path="/home/example/supervisors/{actor_id}",
+                    branch="supervisor/{actor_id}", existing=False)),
+        })
+    elif kind == "bind":
+        facts = facts.model_copy(update={"supervisor": BindSupervisor(actor_id=12, session_id=9,
+            source_team_id=7, expected_binding_version=1, expected_team_context_key="source-team-key")})
+    changes = tuple(ComputerChange(kind=name, path=f"/home/example/{name}")
+                    for name in ("worktree", "folder_trust", "mail_configuration"))
+    plan = build_plan(SetupRequest.model_validate(terminal.request), facts.model_copy(update={"computer_changes": changes}))
+    if kind == "existing":
+        leader = plan.roster[0].model_copy(update={"display_name": "Leader\x1b[2J"})
+        plan = plan.model_copy(update={"roster": (leader, *plan.roster[1:])})
+    digest = plan_hash(plan)
+    terminal.preview.update(plan=plan.model_dump(mode="json"), plan_hash=digest)
+    check_names = {"harness.binary": "Harness installation", "harness.login": "Harness sign-in",
+                   "harness.agent_mail": "Harness Agent Mail", "harness.codex_login_expiry": "Codex access token expiry"}
+    terminal.preview["checks"].update({key: {"status": "ready", "code": "fixture_ready", "remedy": "No action required."}
+                                       for key in check_names})
+
+    captured = []
+
+    def cancel(prompt):
+        captured.append((prompt, capsys.readouterr().out))
+        return "no"
+
+    monkeypatch.setattr("builtins.input", cancel)
+    assert setup.main(ARGS) == 0
+    assert paths(terminal) == [f"{SETUPS}/preview"]
+    (prompt, output), = captured
+    assert prompt == "Apply this setup plan? Type yes to continue: "
+    assert "\x1b" not in output
+    full, summary = output.split("Setup summary:\n", 1)
+    raw = full.split("Full setup plan:\n", 1)[1].split("\nPlan hash:", 1)[0]
+    assert json.loads(raw) == plan.model_dump(mode="json")
+    assert full.rstrip().endswith(f"Plan hash: {digest}")
+    for name in check_names.values():
+        assert f"{name}: ready. No action required." in full
+    assert f"Repository: {plan.repo_owner}/{plan.repo_name}" in summary
+    assert f"Branch: {plan.base_branch}" in summary and plan.base_commit in summary
+    checkout_action = "New clone" if plan.checkout.clone else "Use existing checkout"
+    assert f"{checkout_action}: {plan.checkout.path}" in summary
+    assert f"Create label: {plan.design_label.name}" in summary
+    assert f"Keep label: {plan.dispatch_label.name}" in summary
+    assert plan.team_name in summary and plan.harness in summary
+    for member in plan.roster:
+        name = member.display_name.replace("\x1b", "\\u001b")
+        assert f"{name} ({member.role})" in summary
+    if kind == "bind":
+        assert "Bind existing Supervisor 12 from team 7 (session 9)" in summary
+    else:
+        assert ("New Supervisor" if kind == "new" else "Existing Supervisor 12") in summary
+        assert f"Permission mode: {plan.supervisor.permission_mode}" in summary
+        assert plan.supervisor.worktree.path in summary and plan.supervisor.worktree.branch in summary
+    for change in changes:
+        assert f"{change.kind.replace('_', ' ').capitalize()}: {change.path}" in summary
+    for record in plan.reused_records:
+        assert f"Reuse recorded step: {record.step}" in summary
+    assert "Automatic work: team off, repository scope off." in summary
+    assert summary.rstrip().endswith("Merge policy: a person merges.")

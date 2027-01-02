@@ -15,6 +15,12 @@ import {
 const STEPS = ['accepted', 'prepare', 'team', 'leader', 'scope', 'supervisor']
 const STEP_LABELS = ['Approval recorded', 'Repository prepared', 'Team created', 'Leader set', 'Repository scope saved', 'Supervisor bound']
 const repository = (proposal: SetupProposal) => `${proposal.request.repo_owner}/${proposal.request.repo_name}`
+const HARNESS_CHECK_NAMES = new Map([
+  ['harness.binary', 'Harness installation'],
+  ['harness.login', 'Harness sign-in'],
+  ['harness.agent_mail', 'Harness Agent Mail'],
+  ['harness.codex_login_expiry', 'Codex access token expiry'],
+])
 const isId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)
 const fullHash = (hash: string | null): hash is string => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)
 type ProposalSnapshot = SetupProposal & { expiresAt: number }
@@ -189,7 +195,7 @@ function ProposalReview({ proposal, unavailable, previousHash, rememberUnclear, 
         {preview && <section aria-label="Preflight checks" className="space-y-1 rounded-md border p-3 text-sm">
           <h3 className="font-semibold">Preflight checks</h3>
           {Object.entries(preview.checks ?? {}).map(([name, check]) => (
-            <p key={name}>{name.replaceAll('_', ' ')}: <strong>{check.status}</strong>. {check.remedy}</p>
+            <p key={name}>{HARNESS_CHECK_NAMES.get(name) ?? name.replaceAll('_', ' ')}: <strong>{check.status}</strong>. {check.remedy}</p>
           ))}
           {preview.deferred?.length > 0 && <p>Checks after cloning: {preview.deferred.join(', ')}</p>}
           {!checksReady && <p className="font-medium text-[hsl(36_92%_32%)] dark:text-warning">Setup cannot start until the checks are ready.</p>}
