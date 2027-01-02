@@ -21,6 +21,7 @@ The work is in the [v4.8 milestone](https://github.com/albiexai/synth-city/miles
 - **Buttons in Slack** to confirm a request, instead of a typed "yes".
 - **Several factories on one project,** without taking each other's work.
 - **Messages between the maintainer of a factory and its Supervisors.**
+- **A limit on review rounds.** When an item is sent back too often, it stops and a person decides how it goes on.
 
 ## Then: 4.9, voice and WhatsApp
 
@@ -31,13 +32,14 @@ The work is in the [v4.8 milestone](https://github.com/albiexai/synth-city/miles
 
 - **Team kits:** layered harness configuration per installation, team, role or slot, provisioned into the agents' harnesses (#979).
 - **A dedicated installer** that sets up the accounts, services, sign-in and first admin of a shared factory.
+- **Installation with Docker,** to be explored: the whole factory in one container (#3683).
 - **A team's own GitHub identity** (#1964).
 - **Migration** from a Quick start install to a dedicated one, keeping users, teams and history.
 - **Push instead of poll** for clients (#1903), and heavy work off the request path (#1652), so a shared factory stays responsive with many clients.
 
 ## Backlog
 
-Valuable but unscheduled: splitting a large issue in one action (#1287), a stronger builder after repeated failed reviews (#1288), full team launch support for preview harnesses (such as Antigravity CLI and real-provider oh-my-pi), additional harnesses, read-only Codex session history, acting on a bottleneck from the retrospective, and smaller settings and UI improvements. See the Backlog milestone.
+Valuable but unscheduled: full team launch support for preview harnesses (such as Antigravity CLI and real-provider oh-my-pi), additional harnesses, read-only Codex session history, acting on a bottleneck from the retrospective, splitting a large issue in one action (#1287), a stronger builder after repeated failed reviews (#1288), and smaller settings and UI improvements. See the Backlog milestone.
 
 ## How this roadmap is made
 
