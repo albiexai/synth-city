@@ -27,6 +27,7 @@ describe("the in-app documentation links", () => {
 const GUIDE = "guide/host-monitoring";
 const PAGES = [
   "frontend/src/features/host/HostPage.tsx", "frontend/src/features/host/HostSections.tsx",
+  "frontend/src/features/host/FreeSpaceChart.tsx",
   "frontend/src/features/host/HostSettingsPage.tsx", "frontend/src/features/host/hostSections.ts",
   "frontend/src/features/host/hostSettings.ts", "frontend/src/features/host/hostReport.ts",
   "frontend/src/components/layout/navTable.ts", "frontend/src/features/factory/components/overview/HostProblemCard.tsx",
