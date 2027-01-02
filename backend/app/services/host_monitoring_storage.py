@@ -52,14 +52,17 @@ async def prepare_host_monitoring_start(db: AsyncSession, *, now: datetime) -> l
     factory_id = await read_factory_instance_id(db)
     ended = await db.execute(delete(HostHoldException).where(
         HostHoldException.factory_id == factory_id,
-    ).returning(HostHoldException.id, HostHoldException.expires_at))
-    for exception_id, expires_at in ended:
-        if expires_at > now:
-            await audit.record_event(
-                db, event_kind="host_hold_exception_ended_on_start", source=__name__,
-                occurred_at=now, actor=audit.derive_actor(actor_kind="system"),
-                action_outcome="applied", correlation_id=str(exception_id),
-            )
+    ).returning(HostHoldException.id, HostHoldException.expires_at, HostHoldException.reason))
+    for exception_id, expires_at, condition in ended:
+        end = {"event_kind": "host_hold_exception_ended_on_start"} if expires_at > now else {
+            # It expired while the factory was off: the same event as in a running factory, noticed only now.
+            "event_kind": "host_hold_exception_ended", "sanitized_reason": "expired",
+            "fact_source": HostHoldException.__tablename__, "fact_time": expires_at,
+            "before_values": {"host_condition": condition}}
+        await audit.record_event(
+            db, source=__name__, occurred_at=now, actor=audit.derive_actor(actor_kind="system"),
+            action_outcome="applied", correlation_id=str(exception_id), **end,
+        )
 
     cutoff = now - STARTUP_HOLD_MAX_AGE
     await db.execute(delete(HostHold).where(HostHold.factory_id == factory_id, HostHold.last_read_at < cutoff))
