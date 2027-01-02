@@ -226,16 +226,29 @@ async def test_cancelled_approval_keeps_accepted_id(world, monkeypatch):
         await release.wait()
         return result
     monkeypatch.setattr(runner.setup_runner, "start", delayed_answer)
+    world.clock.now = 1790
     task = asyncio.create_task(world.owner.post(f"{URL}/{proposal_id}/approve", json=approval))
     await asyncio.wait_for(accepted.wait(), timeout=5)
     task.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    result = (await world.owner.get(f"{URL}/{proposal_id}")).json()
+    world.clock.now = 1801
+    response = await world.owner.get(f"{URL}/{proposal_id}")
+    assert response.status_code == 200
+    result = response.json()
     assert result["status"] == "accepted" and result["setup_id"]
     assert (await world.owner.get(f"/api/v1/factory/setups/{result['setup_id']}")).status_code == 200
-    assert (await world.owner.post(f"{URL}/{proposal_id}/approve", json=approval)).status_code == 409
+    for action, payload in (("approve", approval), ("decline", None)):
+        refused = await world.owner.post(f"{URL}/{proposal_id}/{action}", json=payload)
+        assert refused.status_code == 409 and refused.json()["detail"] == "setup_proposal_decided"
+    async with world.environment.sessions() as db:
+        events = await setup_events(db)
+        assert [event.correlation_id for event in events] == [result["setup_id"]]
+    world.clock.now = 3589
+    assert (await world.owner.get(f"{URL}/{proposal_id}")).json() == result
+    world.clock.now = 3590
+    assert (await world.owner.get(f"{URL}/{proposal_id}")).status_code == 404
 
 
 async def test_dedicated_refuses_proposals_before_inspection(world, monkeypatch):
