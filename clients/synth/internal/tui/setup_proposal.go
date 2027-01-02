@@ -24,10 +24,19 @@ type setupProposals interface {
 	SetupProgress(context.Context, string) (string, error)
 }
 
+type proposalAttempt uint8
+
+const (
+	proposalNotAttempted proposalAttempt = iota
+	proposalAttempted
+	proposalDeclined
+)
+
 type proposalView struct {
 	row                              factory.SetupProposal
 	preview                          factory.SetupProposalPreview
 	busy, message, setupID, progress string
+	declined                         bool
 	page                             int
 	frame                            *proposalFrame
 }
@@ -47,7 +56,11 @@ func (m *model) openProposal() tea.Cmd {
 		return nil
 	}
 	a.proposal = &proposalView{row: *a.offer}
-	if m.proposalAttempts[a.offer.ID] {
+	switch m.proposalAttempts[a.offer.ID] {
+	case proposalDeclined:
+		a.proposal.declined = true
+		return nil
+	case proposalAttempted:
 		return m.proposalCall("recover")
 	}
 	return m.proposalCall("preview")
@@ -62,9 +75,9 @@ func (m *model) proposalCall(kind string) tea.Cmd {
 	p.busy, p.frame = kind, nil
 	if kind == "approve" || kind == "decline" {
 		if m.proposalAttempts == nil {
-			m.proposalAttempts = map[string]bool{}
+			m.proposalAttempts = map[string]proposalAttempt{}
 		}
-		m.proposalAttempts[p.row.ID] = true
+		m.proposalAttempts[p.row.ID] = proposalAttempted
 	}
 	row, hash, setupID, ctx := p.row, p.preview.Hash, p.setupID, m.ctx
 	return func() tea.Msg {
@@ -120,7 +133,8 @@ func (m *model) receiveProposal(msg proposalResult) tea.Cmd {
 	case "approve", "decline", "recover":
 		p.preview.Ready = false
 		if msg.kind == "decline" && msg.err == nil {
-			p.message = "Proposal declined."
+			m.proposalAttempts[p.row.ID] = proposalDeclined
+			p.declined = true
 			return nil
 		}
 		if msg.err == nil && msg.id != "" {
@@ -156,6 +170,8 @@ func (p *proposalView) lines(width int) []string {
 		text += "\nReading proposal plan…"
 	case p.busy != "":
 		text += "\nWorking · " + p.busy + "…"
+	case p.declined:
+		text += "\nProposal declined."
 	case p.message != "":
 		text += "\n" + p.message
 	default:
@@ -260,18 +276,18 @@ func (m *model) proposalKey(key string) tea.Cmd {
 			p.page, p.frame = p.page-1, nil
 		}
 	case "A":
-		if shown && m.supervisor.cancel == nil && !m.supervisor.busy && !m.proposalAttempts[p.row.ID] && p.canApprove(pages) {
+		if shown && m.supervisor.cancel == nil && !m.supervisor.busy && m.proposalAttempts[p.row.ID] == proposalNotAttempted && p.canApprove(pages) {
 			return m.proposalCall("approve")
 		}
 	case "D":
-		if p.setupID == "" && p.message == "" && !m.proposalAttempts[p.row.ID] {
+		if p.setupID == "" && p.message == "" && m.proposalAttempts[p.row.ID] == proposalNotAttempted {
 			return m.proposalCall("decline")
 		}
 	case "r":
 		if p.setupID != "" {
 			return m.proposalCall("progress")
 		}
-		if m.proposalAttempts[p.row.ID] {
+		if m.proposalAttempts[p.row.ID] == proposalAttempted {
 			return m.proposalCall("recover")
 		}
 	}
@@ -299,7 +315,7 @@ func renderSetupProposal(s screen, p ink) string {
 	hints := "PgDn next  PgUp back  D decline  Esc close"
 	if v.busy == "approve" || v.busy == "decline" || v.busy == "recover" {
 		hints = "Wait for the result"
-	} else if v.busy != "" {
+	} else if v.busy != "" || v.declined {
 		hints = "Esc back"
 	} else if v.setupID != "" || v.message != "" {
 		hints = "r read again  Esc back"

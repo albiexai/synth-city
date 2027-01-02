@@ -157,7 +157,27 @@ func TestProposalRefreshAndLateAnswerKeepFixedIdentity(t *testing.T) {
 	}
 }
 
-func TestProposalUnclearAnswerReadsAcceptedIDWithoutRepeat(t *testing.T) {
+func TestProposalDecisionReadsAcceptedIDWithoutRepeat(t *testing.T) {
+	t.Run("confirmed decline", func(t *testing.T) {
+		m, r := setupProposalModel(t)
+		r.recoveryErr = &factory.HTTPError{Status: 404}
+		m.receiveProposal(m.key("P", epoch)().(proposalResult))
+		m.receiveProposal(m.key("D", epoch)().(proposalResult))
+		if read := m.key("r", epoch); read != nil {
+			m.receiveProposal(read().(proposalResult))
+		}
+		if !strings.Contains(m.view(), "Proposal declined.") || strings.Contains(m.view(), "r read again") || r.recoveryReads != 0 {
+			t.Fatal("confirmed decline changed or offered a result read")
+		}
+		m.key("esc", epoch)
+		if read := m.key("P", epoch); read != nil {
+			m.receiveProposal(read().(proposalResult))
+		}
+		if !strings.Contains(m.view(), "Proposal declined.") || strings.Contains(m.view(), "r read again") || m.key("r", epoch) != nil || m.key("A", epoch) != nil || m.key("D", epoch) != nil || r.declines != 1 || r.approvals != 0 || r.recoveryReads != 0 {
+			t.Fatal("reopened decline did not retain the confirmed result")
+		}
+	})
+
 	for _, key := range []string{"A", "D"} {
 		t.Run(key, func(t *testing.T) {
 			m, r := setupProposalModel(t)
@@ -177,9 +197,15 @@ func TestProposalUnclearAnswerReadsAcceptedIDWithoutRepeat(t *testing.T) {
 			}
 			if key == "A" {
 				r.recoveryErr, r.accepted = nil, testSetupID
+				progress := m.receiveProposal(m.key("r", epoch)().(proposalResult))
+				if m.supervisor.proposal.setupID != testSetupID || progress == nil {
+					t.Fatal("lost accepted ID or progress read")
+				}
+				m.receiveProposal(progress().(proposalResult))
+				reads := r.recoveryReads
 				m.receiveProposal(m.key("r", epoch)().(proposalResult))
-				if m.supervisor.proposal.setupID != testSetupID {
-					t.Fatal("lost accepted ID")
+				if !strings.Contains(m.view(), "Setup completed.") || r.recoveryReads != reads {
+					t.Fatal("accepted setup did not refresh its progress")
 				}
 			}
 			reads := r.recoveryReads
