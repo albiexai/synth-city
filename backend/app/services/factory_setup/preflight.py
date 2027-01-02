@@ -280,7 +280,8 @@ async def harness_checks(request: SetupRequest, layout: LayoutResult) -> dict[st
                 "codex_login_expiry": "Run codex login."}
     return {f"harness.{name}": Check("ready" if reading.state in {"pass", "warn"} else
                                      "blocked" if reading.state == "fail" else "unknown",
-                                     f"harness_{name}_{reading.state}", remedies[name])
+                                     f"harness_{name}_{reading.state}",
+                                     "No action required." if reading.state in {"pass", "warn"} else remedies[name])
             for name, reading in results.items()}
 
 

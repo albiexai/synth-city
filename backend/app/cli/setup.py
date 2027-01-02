@@ -18,7 +18,7 @@ from app.cli.local_session import (
     local_session,
 )
 from app.models.schemas import AgentTeamLaunchPlan, AgentTeamLaunchResult
-from app.services.factory_setup.contracts import SetupRequest
+from app.services.factory_setup.contracts import FirstSupervisor, SetupRequest
 from app.services.factory_setup.plan import SetupPlan, plan_hash
 
 _SETUPS = "/factory/setups"
@@ -28,6 +28,12 @@ _STEPS = ("accepted", "prepare", "team", "leader", "scope", "supervisor")
 _STEP_TEXT = ("Approval recorded", "Repository prepared", "Team created", "Leader set",
               "Repository scope saved", "Supervisor ready")
 _CHECK_STATES = ("ready", "repairable", "blocked", "unknown")
+_HARNESS_CHECK_NAMES = {
+    "harness.binary": "Harness installation",
+    "harness.login": "Harness sign-in",
+    "harness.agent_mail": "Harness Agent Mail",
+    "harness.codex_login_expiry": "Codex access token expiry",
+}
 _LAUNCH_OPTIONS = {"reuse_existing": True, "adopt_unbound_sessions": False,
                    "include_disabled": False, "skip_plan_confirmation": False}
 
@@ -53,6 +59,48 @@ def _request(args) -> SetupRequest:
     return request
 
 
+def _show_setup_summary(plan: SetupPlan) -> None:
+    checkout_action = "New clone" if plan.checkout.clone else "Use existing checkout"
+    lines = [
+        "Setup summary:",
+        f"  Repository: {plan.repo_owner}/{plan.repo_name}",
+        f"  Branch: {plan.base_branch} ({plan.base_commit})",
+        f"  {checkout_action}: {plan.checkout.path}",
+    ]
+    for label in (plan.dispatch_label, plan.design_label):
+        action = "Create label" if label.create else "Keep label"
+        lines.append(f"  {action}: {label.name}")
+    harness_name = "Claude Code" if plan.harness == "claude-code" else "Codex"
+    lines.extend((f"  Team: {plan.team_name}", f"  Harness: {harness_name} ({plan.harness})",
+                  "  Members: " + ", ".join(f"{slot.display_name} ({slot.role})" for slot in plan.roster)))
+    supervisor = plan.supervisor
+    if isinstance(supervisor, FirstSupervisor):
+        lines.append("  New Supervisor" if supervisor.actor_id is None else f"  Existing Supervisor {supervisor.actor_id}")
+        lines.append(f"  Permission mode: {supervisor.permission_mode}")
+        if supervisor.session_id is not None:
+            lines.append(f"  Session: {supervisor.session_id}")
+        if supervisor.model is not None:
+            lines.append(f"  Model: {supervisor.model}")
+        if supervisor.effort is not None:
+            lines.append(f"  Effort: {supervisor.effort}")
+        worktree = supervisor.worktree
+        action = "Use existing worktree" if worktree.existing else "Create worktree"
+        branch = "existing branch" if worktree.branch_exists else "new branch"
+        lines.append(f"  {action}: {worktree.path} ({branch} {worktree.branch})")
+    else:
+        lines.append(f"  Bind existing Supervisor {supervisor.actor_id} from team {supervisor.source_team_id} "
+                     f"(session {supervisor.session_id})")
+        lines.append("  Permission mode: current session")
+    lines.extend(f"  Reuse recorded step: {record.step}" for record in plan.reused_records)
+    lines.append("  Changes on this computer:")
+    lines.extend(f"    {change.kind.replace('_', ' ').capitalize()}: {change.path}" for change in plan.computer_changes)
+    if not plan.computer_changes:
+        lines.append("    No additional changes.")
+    lines.append(f"  Automatic work: team {'on' if plan.autonomy_enabled else 'off'}, "
+                 f"repository scope {'on' if plan.scope.enabled else 'off'}.")
+    lines.append("  Merge policy: a person merges.")  # The validated scope has the fixed human merge policy.
+    print("\n".join(_visible(line) for line in lines))
+
 def _preview(session: LocalSession, request: SetupRequest) -> SetupPlan | None:
     response = session.request("POST", f"{_SETUPS}/preview", json=request.model_dump(mode="json"),
                                timeout=_LONG_REQUEST_LIMIT)
@@ -68,7 +116,8 @@ def _preview(session: LocalSession, request: SetupRequest) -> SetupPlan | None:
                 or not isinstance(check.get("remedy"), str)):
             raise LocalSessionError("The controller returned incomplete setup checks.")
         statuses.append(check["status"])
-        print(f"  {_visible(name.replace('_', ' '))}: {check['status']}. {_visible(check['remedy'])}")
+        label = _HARNESS_CHECK_NAMES.get(name, name.replace("_", " "))
+        print(f"  {_visible(label)}: {check['status']}. {_visible(check['remedy'])}")
     if response["status"] in {"blocked", "unknown"} or any(status in {"blocked", "unknown"} for status in statuses):
         print("Setup cannot start. Follow the instructions above and preview again.")
         return None
@@ -86,6 +135,7 @@ def _preview(session: LocalSession, request: SetupRequest) -> SetupPlan | None:
     print("Full setup plan:")
     print(json.dumps(plan.model_dump(mode="json"), indent=2))
     print("Plan hash:", plan_hash(plan))
+    _show_setup_summary(plan)
     return plan
 
 

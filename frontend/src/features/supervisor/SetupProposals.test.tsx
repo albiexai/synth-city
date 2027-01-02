@@ -152,3 +152,26 @@ it('retains a read-only decision after an unclear decline and removal from the l
   expect(calls.filter(call => call.method === 'GET' && call.path === `${ROOT}/${PROPOSAL_ID}`)).toHaveLength(2)
   expect(writes()).toHaveLength(1)
 })
+
+
+it('shows readable harness names and the server ready remedy', async () => {
+  const labels = {
+    'harness.binary': 'Harness installation',
+    'harness.login': 'Harness sign-in',
+    'harness.agent_mail': 'Harness Agent Mail',
+    'harness.codex_login_expiry': 'Codex access token expiry',
+  }
+  const preview = { ...PREVIEW, checks: {
+    ...PREVIEW.checks, ...Object.fromEntries(Object.keys(labels).map(key => [key, {
+      status: 'ready', code: 'fixture_ready', remedy: 'No action required.',
+    }]))
+  } }
+  const { writes } = serve(call => call.path === `${ROOT}/${PROPOSAL_ID}/preview` ? json(preview) : undefined)
+  const dialog = await open(show())
+  const section = within(dialog).getByRole('region', { name: 'Preflight checks' })
+  for (const label of Object.values(labels)) {
+    expect(within(section).getByText(new RegExp(`${label}:`))).toHaveTextContent('ready. No action required.')
+  }
+  expect(section).not.toHaveTextContent('harness.codex login expiry')
+  expect(writes()).toHaveLength(0)
+})
