@@ -4,7 +4,7 @@ import type { SetupPlan } from './setupProposalApi'
 const field = (name: string) => name.replaceAll('_', ' ')
 const setting = (value: string | number | boolean) => typeof value === 'boolean' ? value ? 'On' : 'Off' : String(value)
 
-export function SetupPlanView({ plan, hash }: { plan: SetupPlan; hash: string }) {
+export function SetupPlanView({ plan, hash, planText }: { plan: SetupPlan; hash: string; planText: string }) {
   return (
     <div className="min-w-0 space-y-3 break-words text-sm">
       <section aria-label="Repository and checkout" className="space-y-1 rounded-md border p-3">
@@ -61,7 +61,7 @@ export function SetupPlanView({ plan, hash }: { plan: SetupPlan; hash: string })
       </section>
       <details open className="min-w-0 rounded-md border bg-accent p-3">
         <summary className="cursor-pointer font-medium">Complete resolved plan</summary>
-        <pre className="mt-2 whitespace-pre-wrap break-all text-xs">{JSON.stringify(plan, null, 2)}</pre>
+        <pre className="mt-2 whitespace-pre-wrap break-all text-xs">{planText}</pre>
       </details>
       <p className="break-all text-xs"><span className="font-medium">Plan hash: </span><span>{hash}</span></p>
     </div>

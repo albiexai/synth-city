@@ -1,4 +1,4 @@
-import { apiClient, apiErrorMessage } from '@/lib/api'
+import { apiClient, apiErrorMessage, apiFetch, errorFromResponse, notifyApiWrite } from '@/lib/api'
 
 export interface SetupProposal {
   proposal_id: string
@@ -31,6 +31,7 @@ export interface SetupPreview {
   checks: Record<string, { status: CheckStatus; code: string; remedy: string }>
   deferred: string[]
   plan: SetupPlan | null
+  resolvedPlanText: string | null
   plan_hash: string | null
 }
 export interface SetupState {
@@ -44,7 +45,64 @@ type SetupAcceptance = { setup_id: string; status: 'running' }
 const ROOT = 'factory/setup-proposals'
 const path = (id: string) => `${ROOT}/${encodeURIComponent(id)}`
 export const listSetupProposals = (signal?: AbortSignal) => apiClient<SetupProposal[]>(ROOT, { signal })
-export const previewSetupProposal = (id: string, signal?: AbortSignal) => apiClient<SetupPreview>(`${path(id)}/preview`, { method: 'POST', signal })
+// The server plan can contain filesystem integers outside JavaScript's safe range.
+// Format tokens from the validated JSON so the full plan retains their exact digits.
+function resolvedPlanText(source: string): string | null {
+  const tokens = source.match(/"(?:\\[\s\S]|[^"\\])*"|[{}[\],:]|[^\s{}[\],:"]+/g) ?? []
+  let depth = 0
+  let start = -1
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]
+    if (depth === 1 && token.startsWith('"') && tokens[index + 1] === ':' && JSON.parse(token) === 'plan') {
+      start = index + 2
+    }
+    if (token === '{' || token === '[') depth++
+    else if (token === '}' || token === ']') depth--
+  }
+  if (tokens[start] !== '{') return null
+
+  let text = ''
+  let indent = 0
+  const newline = () => '\n' + '  '.repeat(indent)
+  for (let index = start; index < tokens.length; index++) {
+    const token = tokens[index]
+    switch (token) {
+      case '{':
+      case '[':
+        text += token
+        indent++
+        if (tokens[index + 1] !== '}' && tokens[index + 1] !== ']') text += newline()
+        break
+      case '}':
+      case ']':
+        indent--
+        if (tokens[index - 1] !== '{' && tokens[index - 1] !== '[') text += newline()
+        text += token
+        if (indent === 0) return text
+        break
+      case ',':
+        text += ',' + newline()
+        break
+      case ':':
+        text += ': '
+        break
+      default:
+        text += token
+    }
+  }
+  return null
+}
+
+export async function previewSetupProposal(id: string, signal?: AbortSignal): Promise<SetupPreview> {
+  const endpoint = `${path(id)}/preview`
+  const response = await apiFetch(endpoint, { method: 'POST', signal })
+  if (!response.ok) throw await errorFromResponse(response)
+  notifyApiWrite('POST', endpoint)
+  if (response.status === 204) return { resolvedPlanText: null } as SetupPreview
+  const source = await response.text()
+  const preview = JSON.parse(source) as SetupPreview
+  return { ...preview, resolvedPlanText: resolvedPlanText(source) }
+}
 export const approveSetupProposal = (id: string, hash: string) => apiClient<SetupAcceptance>(`${path(id)}/approve`, {
   method: 'POST', body: JSON.stringify({ plan_hash: hash }),
 })

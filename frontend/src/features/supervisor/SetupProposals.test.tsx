@@ -175,3 +175,34 @@ it('shows readable harness names and the server ready remedy', async () => {
   expect(section).not.toHaveTextContent('harness.codex login expiry')
   expect(writes()).toHaveLength(0)
 })
+
+it.each([false, true])('displays the exact original plan and approves its hash (clone=%s)', async (clone) => {
+  const plan = {
+    ...PREVIEW.plan,
+    checkout: { ...PREVIEW.plan.checkout, clone, existing: clone ? null : PREVIEW.plan.checkout.existing },
+    computer_changes: [{ kind: 'folder_trust', path: '/home/factory/"plan": {inodes} \\ quoted' }],
+  }
+  const exactIntegers = (text: string) => text.replace(/"inode":( *)2\b/, (_match, spaces) => `"inode":${spaces}9007199254740993`)
+    .replace(/"inode":( *)3\b/, (_match, spaces) => `"inode":${spaces}18446744073709551615`)
+  const raw = exactIntegers(JSON.stringify({ ...PREVIEW, plan })).replace('"plan":', '"pl\\u0061n":')
+  const expected = exactIntegers(JSON.stringify(plan, null, 2))
+  const { writes } = serve(call => call.path === `${ROOT}/${PROPOSAL_ID}/preview`
+    ? new Response(raw, { headers: { 'Content-Type': 'application/json' } }) : undefined)
+  const actor = show()
+  const dialog = await open(actor)
+  expect(dialog.querySelector('pre')?.textContent).toBe(expected)
+  await confirm(actor, dialog)
+  expect(writes()).toEqual([{ method: 'POST', path: `${ROOT}/${PROPOSAL_ID}/approve`, body: { plan_hash: HASH } }])
+})
+
+it('prevents approval when the preview has no complete plan', async () => {
+  const { writes } = serve(call => call.path === `${ROOT}/${PROPOSAL_ID}/preview`
+    ? json({ ...PREVIEW, plan: null, extra: { plan: PREVIEW.plan } }) : undefined)
+  const actor = show()
+  await actor.click(await screen.findByRole('button', { name: 'Review Example/Project' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Review setup proposal' })
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent('The complete setup plan could not be read.')
+  expect(dialog.querySelector('pre')).toBeNull()
+  expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(writes()).toHaveLength(0)
+})
