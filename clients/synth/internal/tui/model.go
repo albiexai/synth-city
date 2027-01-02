@@ -904,6 +904,9 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	earliest(m.agentRefreshDue())
 	if m.supervisor != nil {
 		earliest(m.supervisor.due)
+		if p := m.supervisor.proposal; p != nil {
+			earliest(p.due)
+		}
 	} else if m.inbox != nil && !m.overlayHidden && m.agents == nil {
 		earliest(m.inbox.due)
 	}
@@ -1092,11 +1095,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if t := m.agentRefreshDue(); !t.IsZero() && !now.Before(t) {
 			agents = m.refreshAgents()
 		}
-		var supervisor tea.Cmd
+		var supervisor, proposal tea.Cmd
 		if p := m.supervisor; p != nil && !p.due.IsZero() && !now.Before(p.due) {
 			supervisor = m.readSupervisor()
 		}
-		cmd = tea.Batch(a, b, campaigns, inbox, agents, supervisor)
+		if a := m.supervisor; a != nil && a.proposal != nil && !a.proposal.due.IsZero() && !now.Before(a.proposal.due) {
+			proposal = m.proposalCall("progress")
+		}
+		cmd = tea.Batch(a, b, campaigns, inbox, agents, supervisor, proposal)
 	}
 	return m, tea.Batch(cmd, m.schedule(now))
 }

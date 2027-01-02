@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -21,33 +22,41 @@ type setupProposals interface {
 	ApproveSetupProposal(context.Context, string, string) (string, error)
 	DeclineSetupProposal(context.Context, string) error
 	AcceptedSetup(context.Context, string) (string, error)
-	SetupProgress(context.Context, string) (string, error)
+	SetupProgress(context.Context, string) (factory.SetupProgress, error)
 }
 
-type proposalAttempt uint8
+type proposalDecision uint8
 
 const (
-	proposalNotAttempted proposalAttempt = iota
+	proposalNotAttempted proposalDecision = iota
 	proposalAttempted
 	proposalDeclined
 )
 
+type proposalAttempt struct {
+	decision proposalDecision
+	hash     string
+}
+
 type proposalView struct {
-	row                              factory.SetupProposal
-	preview                          factory.SetupProposalPreview
-	busy, message, setupID, progress string
-	declined                         bool
-	page                             int
-	frame                            *proposalFrame
+	row                    factory.SetupProposal
+	preview                factory.SetupProposalPreview
+	busy, message, setupID string
+	progress               factory.SetupProgress
+	due                    time.Time
+	declined               bool
+	page                   int
+	frame                  *proposalFrame
 }
 
 type proposalResult struct {
-	panel        *supervisorPanel
-	view         *proposalView
-	kind         string
-	preview      factory.SetupProposalPreview
-	id, progress string
-	err          error
+	panel    *supervisorPanel
+	view     *proposalView
+	kind     string
+	preview  factory.SetupProposalPreview
+	id       string
+	progress factory.SetupProgress
+	err      error
 }
 
 func (m *model) openProposal() tea.Cmd {
@@ -56,11 +65,13 @@ func (m *model) openProposal() tea.Cmd {
 		return nil
 	}
 	a.proposal = &proposalView{row: *a.offer}
-	switch m.proposalAttempts[a.offer.ID] {
+	attempt := m.proposalAttempts[a.offer.ID]
+	switch attempt.decision {
 	case proposalDeclined:
 		a.proposal.declined = true
 		return nil
 	case proposalAttempted:
+		a.proposal.preview.Hash = attempt.hash
 		return m.proposalCall("recover")
 	}
 	return m.proposalCall("preview")
@@ -72,12 +83,16 @@ func (m *model) proposalCall(kind string) tea.Cmd {
 	if !ok || p.busy != "" {
 		return nil
 	}
-	p.busy, p.frame = kind, nil
+	p.busy, p.frame, p.due = kind, nil, time.Time{}
 	if kind == "approve" || kind == "decline" {
 		if m.proposalAttempts == nil {
 			m.proposalAttempts = map[string]proposalAttempt{}
 		}
-		m.proposalAttempts[p.row.ID] = proposalAttempted
+		attempt := proposalAttempt{decision: proposalAttempted}
+		if kind == "approve" {
+			attempt.hash = p.preview.Hash
+		}
+		m.proposalAttempts[p.row.ID] = attempt
 	}
 	row, hash, setupID, ctx := p.row, p.preview.Hash, p.setupID, m.ctx
 	return func() tea.Msg {
@@ -123,7 +138,10 @@ func (m *model) receiveProposal(msg proposalResult) tea.Cmd {
 		return nil
 	}
 	p := a.proposal
-	p.busy, p.page, p.frame = "", 0, nil
+	p.busy, p.frame = "", nil
+	if msg.kind != "progress" {
+		p.page = 0
+	}
 	switch msg.kind {
 	case "preview":
 		p.preview = msg.preview
@@ -133,7 +151,7 @@ func (m *model) receiveProposal(msg proposalResult) tea.Cmd {
 	case "approve", "decline", "recover":
 		p.preview.Ready = false
 		if msg.kind == "decline" && msg.err == nil {
-			m.proposalAttempts[p.row.ID] = proposalDeclined
+			m.proposalAttempts[p.row.ID] = proposalAttempt{decision: proposalDeclined}
 			p.declined = true
 			return nil
 		}
@@ -151,21 +169,51 @@ func (m *model) receiveProposal(msg proposalResult) tea.Cmd {
 		}
 		p.message = "Decision outcome unclear · r reads the accepted ID. Do not decide again."
 	case "progress":
-		p.message = "Setup accepted · start members separately after it completes."
-		if msg.err != nil {
-			p.progress = "Cannot read setup progress · r to read again."
-		} else {
-			p.progress = msg.progress
+		expectedHash := p.preview.Hash
+		if expectedHash == "" {
+			expectedHash = p.progress.Hash // A recovered acceptance may have no open preview.
+		}
+		if msg.err != nil || msg.progress.Hash == "" || expectedHash != "" && expectedHash != msg.progress.Hash ||
+			msg.progress.Steps < p.progress.Steps || p.progress.Status != "" && p.progress.Status != "running" && p.progress.Status != msg.progress.Status {
+			p.message, p.page = "Cannot read setup progress · r to read again.", 0
+			return nil
+		}
+		if p.progress.Status != msg.progress.Status || p.progress.Steps != msg.progress.Steps {
+			p.page = 0
+		}
+		p.message, p.progress = "Setup accepted", msg.progress
+		if attempt := m.proposalAttempts[p.row.ID]; attempt.decision == proposalAttempted && attempt.hash == "" {
+			attempt.hash = p.progress.Hash
+			m.proposalAttempts[p.row.ID] = attempt
+		}
+		if p.progress.Status == "running" {
+			p.due = time.Now().Add(2 * time.Second)
 		}
 	}
 	return nil
 }
 
-func (p *proposalView) lines(width int) []string {
+func proposalLines(text string, width int) []string {
+	var lines []string
+	for line := range strings.SplitSeq(text, "\n") {
+		lines = append(lines, strings.Split(ansi.Hardwrap(factory.Plain(line), max(1, width), true), "\n")...)
+	}
+	return lines
+}
+
+func (p *proposalView) lines(width, size int) []string {
 	text := "Proposal ID: " + p.row.ID
 	switch {
 	case p.setupID != "":
-		text += "\nSetup ID: " + p.setupID + "\n" + p.message + "\n" + p.progress
+		text += "\nSetup ID: " + p.setupID + "\n" + p.message
+		if p.progress.Text != "" {
+			if p.message != "Setup accepted" {
+				text += "\nLast confirmed progress:"
+			}
+			text += "\n" + p.progress.Text
+		} else if p.busy == "progress" {
+			text += "\nReading setup progress…"
+		}
 	case p.busy == "preview":
 		text += "\nReading proposal plan…"
 	case p.busy != "":
@@ -175,18 +223,22 @@ func (p *proposalView) lines(width int) []string {
 	case p.message != "":
 		text += "\n" + p.message
 	default:
-		text += "\nPlan hash: " + p.preview.Hash + "\n" + p.preview.Text
+		if p.preview.Hash != "" {
+			text += "\nPlan hash: " + p.preview.Hash
+		}
+		lines := proposalLines(text+"\n"+p.preview.Summary, width)
+		// Begin the complete plan on its own page, even when the summary is short.
+		for len(lines)%size != 0 {
+			lines = append(lines, "")
+		}
+		return append(lines, proposalLines("Full setup plan and checks:\n"+p.preview.Text, width)...)
 	}
-	var lines []string
-	for line := range strings.SplitSeq(text, "\n") {
-		lines = append(lines, strings.Split(ansi.Hardwrap(factory.Plain(line), max(1, width), true), "\n")...)
-	}
-	return lines
+	return proposalLines(text, width)
 }
 
 func (p *proposalView) geometry(width, height int) ([]string, int, bool) {
-	lines := p.lines(width)
 	size := max(1, height-2)
+	lines := p.lines(width, size)
 	pages := max(1, (len(lines)+size-1)/size)
 	safe := width >= 20 && height >= 4
 	for _, line := range lines {
@@ -253,7 +305,7 @@ func (m *model) proposalTitle() string {
 }
 
 func (p *proposalView) canApprove(pages int) bool {
-	return p.preview.Ready && len(p.preview.Hash) == 64 && p.preview.Text != "" && p.busy == "" && p.message == "" && p.setupID == "" && p.page == pages-1
+	return p.preview.Ready && len(p.preview.Hash) == 64 && p.preview.Summary != "" && p.preview.Text != "" && p.busy == "" && p.message == "" && p.setupID == "" && p.page == pages-1
 }
 
 func (m *model) proposalKey(key string) tea.Cmd {
@@ -276,18 +328,18 @@ func (m *model) proposalKey(key string) tea.Cmd {
 			p.page, p.frame = p.page-1, nil
 		}
 	case "A":
-		if shown && m.supervisor.cancel == nil && !m.supervisor.busy && m.proposalAttempts[p.row.ID] == proposalNotAttempted && p.canApprove(pages) {
+		if shown && m.supervisor.cancel == nil && !m.supervisor.busy && m.proposalAttempts[p.row.ID].decision == proposalNotAttempted && p.canApprove(pages) {
 			return m.proposalCall("approve")
 		}
 	case "D":
-		if p.setupID == "" && p.message == "" && m.proposalAttempts[p.row.ID] == proposalNotAttempted {
+		if p.setupID == "" && p.message == "" && m.proposalAttempts[p.row.ID].decision == proposalNotAttempted {
 			return m.proposalCall("decline")
 		}
 	case "r":
 		if p.setupID != "" {
 			return m.proposalCall("progress")
 		}
-		if m.proposalAttempts[p.row.ID] == proposalAttempted {
+		if m.proposalAttempts[p.row.ID].decision == proposalAttempted {
 			return m.proposalCall("recover")
 		}
 	}
@@ -319,6 +371,9 @@ func renderSetupProposal(s screen, p ink) string {
 		hints = "Esc back"
 	} else if v.setupID != "" || v.message != "" {
 		hints = "r read again  Esc back"
+		if pages > 1 {
+			hints = "PgDn next  PgUp back  " + hints
+		}
 	} else if safe && s.supervisor.cancel == nil && !s.supervisor.busy && v.canApprove(pages) {
 		hints = "A approve  D decline  PgUp back  Esc close"
 	}
