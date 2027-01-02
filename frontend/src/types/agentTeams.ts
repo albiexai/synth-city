@@ -1,5 +1,6 @@
 import type { AgentProviderId } from './providers'
 import type { AgentStatus } from './agentStatus'
+import type { DependencyProblem } from './factory'
 
 export type AgentTeamProvider = AgentProviderId
 export type AgentTeamLaunchAction = 'reuse' | 'adopt' | 'spawn' | 'skip' | 'blocked'
@@ -66,6 +67,8 @@ export interface AgentTeamSlot {
   capability_tier?: CapabilityTier | null
   warnings?: string[]
   workspace_trust_status?: 'pending' | 'ready' | 'failed' | null
+  /** Why the last start ended at once; absent when there is nothing to say. */
+  last_start_notice?: string
   enabled: boolean
   created_at: string
   updated_at: string
@@ -99,6 +102,7 @@ export type UnansweredRequestReason =
 
 export interface TeamSummaryAttention {
   code: TeamSummaryAttentionCode
+  reason?: 'plan_unacknowledged' | null
   work_item_id?: number | null
   scope_id?: number | null
   issue_number?: number | null
@@ -161,6 +165,25 @@ export interface CampaignUnderWayItem {
 }
 export interface CampaignDecision { text: string; state: 'later' | 'now' | 'done' }
 
+// The exact count (#2621): the five groups of the repositories that are read, and why they may not be the whole truth.
+export interface CampaignCounts {
+  done: number
+  under_way: number
+  attention: number
+  held_or_queued: number
+  not_started: number
+  total: number
+}
+export type CampaignNote = 'reading' | 'no_scope' | 'partial' | 'not_found' | 'too_large' | 'failed'
+export interface CampaignBacklogRepository {
+  scope_id: number
+  repository: string
+  state: 'read' | 'unread' | 'not_found' | 'too_large'
+  missing?: string | null
+  observed_at?: string | null
+  stale?: boolean
+}
+
 // The progress of one team's campaign (#548, #587). Counts come from the server.
 export interface TeamCampaignSummary {
   /** The open campaign's ID and selector. Older responses omit these fields. */
@@ -169,6 +192,11 @@ export interface TeamCampaignSummary {
   backlog_state: 'available' | 'backlog unavailable'
   backlog_observed_at?: string | null
   backlog_stale?: boolean
+  /** Older controllers omit these four fields. */
+  counts?: CampaignCounts | null
+  backlog_note?: CampaignNote | null
+  backlog_repositories?: CampaignBacklogRepository[]
+  uncertain_closed_count?: number
   done_count: number
   in_scope_count?: number | null
   closed_without_delivery_count?: number | null
@@ -266,6 +294,7 @@ export interface ReminderAttention {
   waiting_since?: string | null
   elapsed_seconds?: number | null
   notification_budget_resets_at?: string | null
+  retries_by_itself?: boolean
 }
 
 export interface TeamSummaryCoverageReason {
@@ -300,6 +329,7 @@ export interface AgentTeamSummary {
   // Missing on an older server. A row that cannot be read is ignored.
   reminder_attention?: ReminderAttention[]
   reminder_attention_complete?: boolean
+  release_retries?: ReminderAttention[]
   checked_at: string
   valid_until: string
   coverage_complete: boolean
@@ -307,6 +337,9 @@ export interface AgentTeamSummary {
   hold_code: 'hold' | 'recovery_only' | 'hold_unavailable' | null
   attention: TeamSummaryAttention[]
   required_ci_unreadable?: TeamRequiredCIUnreadable[]
+  // Missing on an older server, and when they could not be read. The list has the first 64, the count has all.
+  dependency_problems?: DependencyProblem[]
+  dependency_problem_count?: number
   human_actions: TeamSummaryHumanAction[]
   remaining_work: TeamRemainingWork
   next_actors: ('owner' | 'leader' | 'operator' | 'controller' | 'reviewer')[]

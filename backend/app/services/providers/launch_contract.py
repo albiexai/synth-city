@@ -125,8 +125,8 @@ MODEL_EXAMPLES: dict[str, tuple[dict[str, str], ...]] = {
         {"value": "muse-spark-1.3", "label": "Muse Spark", "source": "example"},
     ),
     PROVIDER_CLAUDE_CODE: (
-        {"value": "claude-opus-5-5", "label": "Claude Opus 5.5", "source": "example"},
-        {"value": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "source": "example"},
+        {"value": "claude-opus-5-6", "label": "Claude Opus 5.6", "source": "example"},
+        {"value": "claude-sonnet-5-6", "label": "Claude Sonnet 5.6", "source": "example"},
         {
             "value": "arn:aws:bedrock:REGION:ACCOUNT:inference-profile/PROFILE_ID",
             "label": "Amazon Bedrock inference profile ARN",
@@ -139,11 +139,8 @@ MODEL_EXAMPLES: dict[str, tuple[dict[str, str], ...]] = {
             "label": "OpenAI GPT-5.5 via Bedrock gateway",
             "source": "example",
         },
-        {
-            "value": "gpt-5.5",
-            "label": "GPT-5.5 through Codex default provider",
-            "source": "example",
-        },
+        {"value": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "source": "example"},
+        {"value": "gpt-6.3-astra", "label": "GPT-6.3 Astra", "source": "example"},
     ),
     PROVIDER_COPILOT_CLI: (
         {

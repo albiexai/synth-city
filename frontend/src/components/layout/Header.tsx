@@ -38,12 +38,13 @@ export function Header() {
 
   return (
     <header className={cn("border-b border-t-4 bg-background", instance ? accentClasses.headerBorder : "border-t-transparent")}>
-      <div className="flex min-h-16 items-center justify-between gap-2 px-3 py-2 md:px-6">
+      <div className="group/header flex min-h-16 items-center justify-between gap-2 px-3 py-2 md:px-6">
         <div className="flex shrink-0 items-center gap-3">
           <img
             src={theme === "light" ? "/albiex-logo-compact.svg" : "/albiex-logo-compact-dark.svg"}
             alt="Albiex Synth City"
-            className="h-10 w-auto shrink-0"
+            // #3225: a session takes room, so a phone gets a smaller logo then. Signed out, nothing changes.
+            className="h-10 w-auto shrink-0 max-sm:group-has-[[data-session-controls]]/header:h-8"
           />
           <p className="hidden text-xs text-muted-foreground sm:block">Self-directing AI product teams</p>
         </div>

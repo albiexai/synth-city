@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 
 from app.models.database import (
@@ -28,9 +29,16 @@ from app.services.agent_mail_service import (
 )
 from app.utils import peer_process
 from app.utils.repo_utils import derive_repo_identity
+from tests.agent_mail.conftest import session_on_file
 
 
 _REAL_OPENCODE_WAKE_GATE = AgentMailService.__dict__["_require_opencode_2_pane"]
+
+
+@pytest_asyncio.fixture
+async def db(tmp_path):
+    async with session_on_file(tmp_path) as session:
+        yield session
 
 
 @pytest.fixture(autouse=True)
@@ -166,8 +174,10 @@ async def test_slot_member_change_is_once_per_durable_binding(db, svc, tmp_path)
         source="mcp", provider="codex-cli", cwd=str(cwd), session_key="mcp:first",
         team_preset_id=preset.id, team_slot_id=slot.id,
     )
-    first, _ = await svc.register_session(db, request)
-    repeated, _ = await svc.register_session(db, request)
+    pane = peer_process.PeerPane(4242, "test-start", None, None)
+    first, session = await svc.register_session(db, request, pane=pane)
+    token = await svc.ensure_capability_token(db, session)
+    repeated, _ = await svc.register_session(db, request, pane=pane, capability_token=token)
     restarted, _ = await svc.register_session(db, request.model_copy(update={"session_key": "mcp:second"}))
     await svc.register_session(db, _register(str(cwd), session_key="outside"))
     assert first.id == repeated.id == restarted.id
@@ -349,6 +359,7 @@ async def test_reused_session_key_clears_stale_team_slot_context(db, svc, tmp_pa
     repo_a.mkdir()
     repo_b.mkdir()
     preset, slot = await _slot(db, str(repo_a), "Planner")
+    pane = peer_process.PeerPane(4242, "test-start", None, None)
     slot_member, session = await svc.register_session(
         db,
         MailAgentRegisterRequest(
@@ -359,7 +370,9 @@ async def test_reused_session_key_clears_stale_team_slot_context(db, svc, tmp_pa
             team_preset_id=preset.id,
             team_slot_id=slot.id,
         ),
+        pane=pane,
     )
+    token = await svc.ensure_capability_token(db, session)
 
     preserved_member, preserved_session = await svc.register_session(
         db,
@@ -369,6 +382,8 @@ async def test_reused_session_key_clears_stale_team_slot_context(db, svc, tmp_pa
             cwd=str(repo_a),
             session_key="mcp:reused",
         ),
+        pane=pane,
+        capability_token=token,
     )
 
     assert preserved_member.id == slot_member.id
@@ -383,6 +398,8 @@ async def test_reused_session_key_clears_stale_team_slot_context(db, svc, tmp_pa
             cwd=str(repo_b),
             session_key="mcp:reused",
         ),
+        pane=pane,
+        capability_token=token,
     )
 
     assert moved_member.participant_kind == "repo"
@@ -414,7 +431,7 @@ async def test_reused_manual_mcp_key_keeps_opt_in_only_for_same_registration_ide
     session.bound_pane_proc_start = "process-start-a"
     await db.commit()
 
-    _same_member, refreshed = await svc.register_session(db, request)
+    _same_member, refreshed = await svc.register_session(db, request, capability_token="manual-token")
     assert refreshed.wake_enabled is True
     assert refreshed.bound_pane_pid == 5101
     assert refreshed.bound_pane_proc_start == "process-start-a"
@@ -422,6 +439,7 @@ async def test_reused_manual_mcp_key_keeps_opt_in_only_for_same_registration_ide
     _new_member, rebound = await svc.register_session(
         db,
         request.model_copy(update={"cwd": str(repo_b), "pid": 5102}),
+        capability_token="manual-token",
     )
     assert rebound.wake_enabled is False
     assert rebound.bound_pane_pid is None
@@ -461,7 +479,8 @@ async def test_reregister_same_session_key_updates_not_duplicates(db, svc, tmp_p
     cwd = tmp_path / "r"
     cwd.mkdir()
     _, s1 = await svc.register_session(db, _register(str(cwd)))
-    _, s2 = await svc.register_session(db, _register(str(cwd)))
+    token = await svc.ensure_capability_token(db, s1)
+    _, s2 = await svc.register_session(db, _register(str(cwd)), capability_token=token)
     assert s1.id == s2.id
 
 
@@ -1817,8 +1836,13 @@ async def test_sync_observed_removes_stale_observed_only_members(db, svc, tmp_pa
         await svc.sync_observed_sessions(db)
     assert len(await svc.list_team(db)) == 1
 
+    # The host can have a real process 4242, so the test answers for it (#2972).
     with patch("app.services.agent_mail_service.discover_agent_sessions", return_value=[]):
-        await svc.sync_observed_sessions(db)
+        with patch.object(svc, "_pid_is_running", side_effect=lambda pid: pid == 4242):
+            await svc.sync_observed_sessions(db)
+        assert len((await svc.list_team(db))[0].sessions) == 1  # A live process stays after one missed discovery.
+        with patch.object(svc, "_pid_is_running", return_value=False):
+            await svc.sync_observed_sessions(db)
 
     assert await svc.list_team(db) == []
 
@@ -1854,7 +1878,9 @@ async def test_sync_observed_keeps_stale_member_with_mail_history(db, svc, tmp_p
     )
     await db.commit()
 
-    with patch("app.services.agent_mail_service.discover_agent_sessions", return_value=[]):
+    with patch("app.services.agent_mail_service.discover_agent_sessions", return_value=[]), patch.object(
+        svc, "_pid_is_running", return_value=False  # Not the host's process 4242 (#2972).
+    ):
         await svc.sync_observed_sessions(db)
 
     members = await svc.list_team(db)

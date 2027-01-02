@@ -20,6 +20,7 @@ const (
 	operatorHeader = "X-Synth-City-Operator-Token"
 	sessionHeader  = "X-Synth-City-User-Session"
 	statusPath     = "/api/v1/auth/status"
+	healthPath     = "/health"
 )
 
 // A source supplies one HTTP header per authenticated controller request. An empty
@@ -31,8 +32,8 @@ func operatorToken() string { return os.Getenv("SYNTH_CITY_OPERATOR_TOKEN") }
 
 // credentialFor is the source New installs. A stored session for this origin
 // always wins and the operator token is then never read. Without a session, the
-// operator token goes out only after a fresh status read says sign-in is off.
-// Sign-in on needs a session; a state the client cannot establish sends nothing.
+// operator token goes out only to a v4.6 controller with sign-in off. Every other
+// controller needs a session; a state the client cannot establish sends nothing.
 func (c *Client) credentialFor(ctx context.Context) (string, string, error) {
 	session, found, err := c.sessions.Load(c.origin)
 	if err != nil {
@@ -41,11 +42,11 @@ func (c *Client) credentialFor(ctx context.Context) (string, string, error) {
 	if found {
 		return sessionHeader, session, nil
 	}
-	on, err := c.signinRequired(ctx)
+	needed, err := c.sessionNeeded(ctx)
 	if err != nil {
 		return "", "", err
 	}
-	if on {
+	if needed {
 		return "", "", ErrSignInNeeded
 	}
 	return operatorHeader, operatorToken(), nil
@@ -53,7 +54,7 @@ func (c *Client) credentialFor(ctx context.Context) (string, string, error) {
 
 // OperatorTokenIgnored says that SYNTH_CITY_OPERATOR_TOKEN is set and this
 // client will not send it: a session is stored for this origin, or the
-// controller says sign-in is on. A state it cannot establish is false: the TUI
+// controller needs one. A state it cannot establish is false: the TUI
 // then says nothing it cannot back. It never returns the token.
 func (c *Client) OperatorTokenIgnored(ctx context.Context) bool {
 	if operatorToken() == "" {
@@ -66,8 +67,34 @@ func (c *Client) OperatorTokenIgnored(ctx context.Context) bool {
 	if found {
 		return true
 	}
+	needed, err := c.sessionNeeded(ctx)
+	return err == nil && needed
+}
+
+// sessionNeeded says that the controller takes no operator token from this
+// client. Only "sign-in off" from a controller whose /health shows a 4.6 version
+// says otherwise. v4.6 shows its version there only with sign-in off. Delete the
+// operator token path in v4.8, when v4.6 is no longer supported.
+func (c *Client) sessionNeeded(ctx context.Context) (bool, error) {
 	on, err := c.signinRequired(ctx)
-	return err == nil && on
+	if err != nil || on {
+		return on, err
+	}
+	// Like "off", the version is never kept: the controller can be upgraded.
+	raw, err := c.getJSON(ctx, healthPath, nil, false)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, ErrSignInUnknown
+	}
+	health, ok := decodeObject(raw)
+	if !ok {
+		return false, ErrSignInUnknown
+	}
+	label, _ := health["version"].(string)
+	major, minor, ok := releaseLine(label)
+	return !(ok && major == 4 && minor == 6), nil
 }
 
 // signinRequired reads the controller's sign-in state. "On" is kept for the life

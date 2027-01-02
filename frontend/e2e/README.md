@@ -1,6 +1,6 @@
 # Deck E2E journeys
 
-The E2E journeys drive the built Deck UI in Chromium against one isolated Deck instance. They use synthetic seed data. They use no real agents, no credentials and no network except the local instance.
+The E2E journeys drive the built Deck UI in Chromium against an isolated Deck instance. They use synthetic seed data. They use no real agents, no real credentials and no network except the local instance.
 
 ## Terms
 
@@ -20,6 +20,22 @@ Use `gap` to describe missing coverage tracked under #1579. An entry may include
 
 The required `e2e` job checks the map against the candidate source and the active journey manifest. It rejects missing or stale entries and specs absent from the active collection.
 
+## The person of a journey
+
+The instance always requires sign-in.
+
+The fixture option `person` says whose credential the page has. It is stored once, before the first page load of each tab. It is `admin` unless a spec says otherwise: `test.use({ person: 'member' })`.
+
+| Person | Credential |
+|---|---|
+| `admin` | The session of `e2e-admin`, who directs every seeded team. |
+| `member` | The session of `e2e-member`, who directs no team. |
+| `key` | The Director key. A page with only the key sends its first reads without it, gets a 401 and repeats them. The guard reports that. |
+| `nobody` | None. |
+
+- `page.request` and `request` send no credential of the person. A page of `browser.newContext()` has none either. To read as the admin, pass `AS_ADMIN` from `support/person.ts` and assert that the answer is `ok`: a refused read must not pass as an empty list.
+- Do not end a seeded session: no "Sign out", and no "Sign out everywhere" for these two people. Later journeys use the same session. `lane-f/local-signin.spec.ts` signs in with a session of its own.
+
 ## The isolated instance
 
 `scripts/e2e-instance.sh` does these steps:
@@ -29,17 +45,20 @@ The required `e2e` job checks the map against the candidate source and the activ
 3. It runs the seed, the backend and tmux with an allowlisted environment (`env -i`). `PATH` is the fake binaries and the system directories only. `SYNTH_CITY_URL` is the instance itself.
 4. It proves that tmux is private: a probe session must show the private socket, no other session and the instance `HOME`.
 5. It builds `frontend/dist`, unless `E2E_SKIP_BUILD=1`.
-6. It writes the seed database with `scripts/e2e/seed.py`. The seed starts four fake panes for the "Release crew" team in the private tmux server.
+6. It writes the seed database with `scripts/e2e/seed.py`. The seed starts four fake panes for the "Release crew" team in the private tmux server. It always creates the admin and the member, with one session each, and stores only the digests of the sessions.
 7. It starts the backend on `127.0.0.1:$E2E_PORT` from the temporary root, so no `.env` file loads. The backend serves the UI on the same origin. The backend reports the instance root and the run token on `/health` (only on a test instance).
-8. On exit, it stops the backend, kills only the private tmux server and removes only a marked root.
+8. It writes `run/sign-in` into the root. That script runs the sign-in command with the instance's own environment. The command prints a one-time code, and only in a terminal. Never let a code reach a step title, a message or a trace. Playwright also logs each address that a page opens while it waits for a locator.
+9. On exit, it stops the backend, kills only the private tmux server and removes only a marked root.
 
 The instance sets `TEST_INSTANCE=1`. The backend does not start the dispatch scheduler or run the start-up relay cleanup.
 
 All GitHub HTTP calls fail as connection errors and open no socket. A separate offline campaign client reads fixed milestones from the seed.
 
-Only the test-instance campaign poll fills the campaign cache. Observations expire after 60 seconds. The poll opens no socket and changes no stored rows.
+Only the test-instance campaign poll fills the campaign cache. Observations expire after 60 seconds. The poll also stores a reading for every seeded scope, idle ones too, which no page shows yet. It opens no socket and changes no other stored rows.
 
 The live duplicate-name `Retired crew` has one not-started milestone issue. `Release crew` has an unavailable backlog. `Quiet team` keeps its idle state.
+
+`Chain crew` is for the chain view. Its repository `chain-shop` has 60 campaign issues in five lanes, one cycle, two outside blockers and one merged pull request. Its second repository, `chain-docs`, has two issues.
 
 ### Refusals
 
@@ -56,9 +75,9 @@ The instance refuses to start (exit status 2) when:
 
 ### Ports and run identity
 
-`playwright.config.ts` chooses two free ports for each run: `E2E_PORT` for the instance and `E2E_ISOLATION_PORT` for a second instance, started by `g0/isolation.spec.ts` and by `lane-f/signin.spec.ts` (a sign-in instance with `E2E_SIGNIN=1`). The run has one worker, so the two never use the port at the same time; each stops only the process it started. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set `E2E_PORT` or `E2E_ISOLATION_PORT` to choose a port yourself.
+`playwright.config.ts` chooses two free ports for each run: `E2E_PORT` for the run's instance, and `E2E_ISOLATION_PORT` for one more instance, started by `g0/isolation.spec.ts` and, with the fake GitHub (`E2E_SIGNIN=1`), by `lane-f/signin.spec.ts` and `lane-f/multi-user-directors.spec.ts`. The run has one worker, so these specs never use the port at the same time; each stops only the process it started. It also makes a random run token, `E2E_RUN_TOKEN`. So several runs on one host do not collide. Set one of these variables to choose a port yourself.
 
-Before the first journey, the guard fixture reads `/health` and refuses to run when the server is not a Deck test instance, or when it reports another run token. A run therefore never tests another agent's instance. The refusal message shows neither the token nor the root. Teardown stops the instance, so both ports are free again.
+Before the first journey, the guard fixture reads `/health` and refuses to run when the server is not a Deck test instance, or when it reports another run token. A run therefore never tests another agent's instance. The refusal message shows neither the token nor the root. Teardown stops the instance, so the port is free again.
 
 ### The seed clock
 
@@ -79,7 +98,7 @@ The guard has a self-test in `g0/guard.spec.ts`.
 
 Use the helpers:
 
-- `e2e/support/director-key.ts` enters the synthetic Director key when Deck asks for it.
+- `e2e/support/director-key.ts` enters the synthetic Director key, the emergency key, on the sign-in page (`submitKeyOnSignIn`).
 - `e2e/support/time.ts` gives the fixed browser zone and locale, the seed clock (`seedNow()`, `seedAgo()`) and local-time assertions (`localClockPattern()`, `localTimeText()`, `expectLocalTime()`).
 
 Use seeded names from `scripts/e2e/scenarios.py`. Do not depend on database IDs that the seed does not fix.
@@ -93,6 +112,7 @@ npm run e2e            # all @active journeys; starts and stops the instance
 npm run e2e:pending    # all @pending journeys
 npx playwright test e2e/g0/routes.spec.ts             # one file
 npx playwright test --grep "Overview"                 # journeys whose title matches
+E2E_SIGNIN=1 npx playwright test e2e/lane-f/fake-github.spec.ts   # the fake GitHub's own journeys
 ```
 
 The first run needs the backend venv (`backend/venv`), tmux and Chromium (`npx playwright install chromium`).

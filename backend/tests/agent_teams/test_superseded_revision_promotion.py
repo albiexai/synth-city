@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select, update
 
-from app.config import settings
 from app.models.database import (
     AgentTeamPreset, AgentTeamSlot, GithubAttemptScopeRevision, GithubHeadReview, GithubOwnerObservationPause,
     GithubWorkItem, GithubWorkspace, MailTeamMember, TeamGithubScope,
@@ -39,7 +38,6 @@ EVIDENCE = "https://github.com/o/r/pull/5#pullrequestreview-77"
 
 @pytest.fixture(autouse=True)
 def enforcement(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(github_approval_service, "github_read_token", AsyncMock(return_value=None))
 
 

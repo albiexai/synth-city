@@ -28,7 +28,7 @@ from app.services.team_directors_service import remove_director
 from app.services.user_sessions import create_session
 from tests.users.test_user_sessions import signin_config as signin_config
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("signin_config")]
 
 OWNER, ADMIN, BOTH, ONE, MEMBER = 1, 2, 3, 4, 5
 PANE, PID, START = "%7", 4242, "1234"

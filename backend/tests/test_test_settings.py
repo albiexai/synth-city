@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from app.config import Settings, settings
+from app.config import RETIRED_SETTINGS, Settings, settings
 
 
 def test_global_settings_use_disposable_defaults():
@@ -14,7 +14,7 @@ def test_global_settings_use_disposable_defaults():
     assert settings.github_token == ""
     assert settings.github_app_id == ""
     assert settings.github_coordination_hold_paths == []
-    assert settings.mail_capability_tokens_required is True
+    assert [getattr(settings, name) for name in RETIRED_SETTINGS] == [None, None]
 
 
 def test_attachment_default_uses_new_home_without_changing_explicit_location():

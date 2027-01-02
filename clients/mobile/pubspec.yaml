@@ -1,7 +1,7 @@
 name: synth_mobile
-description: Read-only Synth City Factory Overview for Android.
+description: Synth City for Android. View the factory, and control your Supervisor if you allow it.
 publish_to: none
-version: 4.6.1+40601
+version: 4.7.0+40602
 
 environment:
   sdk: ^3.10.0

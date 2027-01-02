@@ -129,6 +129,19 @@
     "title": "synth_city_check_inboxArguments",
     "type": "object"
   },
+  "synth_city_claim_confirmation": {
+    "properties": {
+      "request_reference": {
+        "title": "Request Reference",
+        "type": "string"
+      }
+    },
+    "required": [
+      "request_reference"
+    ],
+    "title": "synth_city_claim_confirmationArguments",
+    "type": "object"
+  },
   "synth_city_create_handoff": {
     "properties": {
       "files": {
@@ -1297,6 +1310,86 @@
       "body"
     ],
     "title": "synth_city_replyArguments",
+    "type": "object"
+  },
+  "synth_city_reply_to_owner": {
+    "properties": {
+      "action": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Action"
+      },
+      "body": {
+        "title": "Body",
+        "type": "string"
+      },
+      "files": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Files"
+      },
+      "idempotency_key": {
+        "title": "Idempotency Key",
+        "type": "string"
+      },
+      "kind": {
+        "enum": [
+          "progress",
+          "final",
+          "confirmation_request",
+          "unprompted"
+        ],
+        "title": "Kind",
+        "type": "string"
+      },
+      "reference": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Reference"
+      },
+      "target": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Target"
+      }
+    },
+    "required": [
+      "body",
+      "kind",
+      "idempotency_key"
+    ],
+    "title": "synth_city_reply_to_ownerArguments",
     "type": "object"
   },
   "synth_city_report_backlog_assessment": {

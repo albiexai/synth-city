@@ -64,7 +64,7 @@ Sensitive values (tokens, secrets, passwords, API keys) are automatically masked
 
 ## Access and Scope
 
-- **Director key:** When `OPERATOR_TOKEN` is configured in `backend/.env`, saving configuration changes requires the Director key (`X-Synth-City-Operator-Token`). Reading raw file contents in **Raw Viewer** (`GET /api/v1/config/raw`, `GET /api/v1/codex-config/file`, `GET /api/v1/codex-config/raw`) also requires the Director key whenever one is configured. With sign-in on, a signed-in admin or the emergency key can save changes and read raw files.
+- **Access:** Reading and saving configuration need a [signed-in admin](/guide/users-and-team-directors#roles-and-the-first-admin) or the [emergency key](/guide/users-and-team-directors#the-emergency-operator-key). This includes raw file contents in **Raw Viewer** (`GET /api/v1/config/raw`, `GET /api/v1/codex-config/file`, `GET /api/v1/codex-config/raw`).
 - **Global scope on two-user installs:** Claude Code Configuration follows the **Global scope of** selector (`X-Harness-Scope-User`, defaulting to `HARNESS_AGENT_USER` when set). Codex Configuration always reads and writes the controller user's `$CODEX_HOME`.
 
 ## Codex CLI

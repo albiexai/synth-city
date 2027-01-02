@@ -54,6 +54,7 @@ export function factoryQuery(params: URLSearchParams, category = false) {
   }
   const campaign = params.get("campaign_id");
   if (category && isCampaignId(campaign)) result.set("campaign_id", campaign);
+  if (category && params.get("dependency") === "true") result.set("dependency", "true");
   return result.toString();
 }
 export function workLink(params: URLSearchParams, category?: string, campaign?: number | "all") {

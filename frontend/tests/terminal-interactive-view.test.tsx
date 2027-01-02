@@ -10,6 +10,8 @@ import { PermissionsProvider } from '@/features/auth/usePermissions'
 import { refreshAuth, resetAuthState } from '@/features/auth/useSession'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 const terminal = vi.hoisted(() => ({
   attach: vi.fn(),
   detach: vi.fn(),

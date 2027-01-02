@@ -6,6 +6,8 @@ import os
 import subprocess
 import textwrap
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -15,9 +17,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.api.v1.agent_teams as agent_teams_routes
 from app.config import settings
-from app.database import Base, get_db
-from app.main import app
+from app.database import Base
 from app.models.database import (
+    AgentPaneBinding,
     AgentTeamPreset,
     AgentTeamSlot,
     FactoryAuditEvent,
@@ -40,13 +42,9 @@ from app.services.github_workspace_service import (
     github_workspace_service,
 )
 from app.utils import peer_process
+from tests import auth_clients
 
 DEFAULT_TOKEN = "default-owner-token"
-
-
-@pytest.fixture(autouse=True)
-def require_capabilities(monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
 
 
 @pytest.fixture(autouse=True)
@@ -81,20 +79,14 @@ async def client_and_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def _get_db():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _get_db
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
-    ) as ac:
-        yield ac, maker
-    app.dependency_overrides.clear()
+    with auth_clients.gated_app(maker) as gated:
+        transport = httpx.ASGITransport(app=gated)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
+        ) as ac:
+            yield ac, maker
     await engine.dispose()
 
 
@@ -105,21 +97,25 @@ async def wal_client_and_db(tmp_path):
         await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def _get_db():
-        async with maker() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = _get_db
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport,
-        base_url="http://test",
-        headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
-    ) as ac:
-        yield ac, maker
-    app.dependency_overrides.clear()
+    with auth_clients.gated_app(maker) as gated:
+        transport = httpx.ASGITransport(app=gated)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-Synth-City-Session-Token": DEFAULT_TOKEN},
+        ) as ac:
+            yield ac, maker
     await engine.dispose()
+
+
+async def _bind_pane(db, slot_id):
+    """Bind the live pane of a slot's Mail token, which sign-in requires. Return the slot's team."""
+    slot = None if slot_id is None else await db.get(AgentTeamSlot, slot_id)
+    pane = select(AgentPaneBinding.id).where(AgentPaneBinding.slot_id == slot_id)
+    if slot is not None and await db.scalar(pane) is None:
+        db.add(AgentPaneBinding(pane_pid=1000 + slot_id, pane_proc_start=f"start-{slot_id}",
+                                slot_id=slot_id, preset_id=slot.preset_id))
+    return None if slot is None else slot.preset_id
 
 
 async def _seed_item(maker, **overrides):
@@ -179,6 +175,7 @@ async def _seed_item(maker, **overrides):
         existing_session.team_slot_id = owner.id
         existing_session.bound_pane_pid = 1000 + owner.id
         existing_session.bound_pane_proc_start = f"start-{owner.id}"
+        await _bind_pane(db, owner.id)
         values = {
             "scope_id": scope.id,
             "issue_number": 1,
@@ -281,6 +278,7 @@ async def _seed_leased_item(
         existing_session.team_slot_id = owner.id
         existing_session.bound_pane_pid = 1000 + owner.id
         existing_session.bound_pane_proc_start = f"start-{owner.id}"
+        await _bind_pane(db, owner.id)
         scope = TeamGithubScope(
             preset_id=preset.id,
             repo_owner="o",
@@ -334,6 +332,7 @@ async def _token_for_slot(maker, slot_id: int | None, *, key: str = "mcp:auth") 
                 source="mcp",
                 session_key=key,
                 team_slot_id=slot_id,
+                team_preset_id=await _bind_pane(db, slot_id),
                 capability_token_hash=agent_mail_service.hash_capability_token(token),
                 bound_pane_pid=(1000 + slot_id if slot_id is not None else None),
                 bound_pane_proc_start=(
@@ -362,54 +361,6 @@ def _statuses_the_route_accepts() -> set[str]:
         and isinstance(node.comparators[0], ast.Constant)
         and isinstance(node.comparators[0].value, str)
     }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "extra"),
-    [
-        ("triaging", {"note": "n"}),
-        ("revision_requested", {}),
-        ("handoff_initiated", {"reassign_to_slot_id": 2}),
-        ("handoff_accepted", {}),
-        ("handoff_withdrawn", {}),
-        ("blocked", {"note": "n"}),
-        ("ack_received", {}),
-        ("pr_opened", {"pr_number": 7, "lease_token": "lease"}),
-        ("pr_ready", {"head_ref": "deck/test-attempt", "lease_token": "lease"}),
-        ("diagnostic_completed", {}),
-        ("in_progress", {}),
-        ("workspace_released", {"lease_token": "lease"}),
-    ],
-)
-@pytest.mark.invariant
-async def test_grace_mode_refuses_every_dispatch_write(
-    client_and_db, monkeypatch, status, extra
-):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    ac, maker = client_and_db
-    item_id = await _seed_item(maker, approval_round_count=1)
-    async with maker() as db:
-        item = await db.get(GithubWorkItem, item_id)
-        before = {
-            column.name: getattr(item, column.name)
-            for column in GithubWorkItem.__table__.columns
-        }
-
-    response = await ac.post(
-        "/api/v1/agent-teams/dispatch-status",
-        json={"work_item_id": item_id, "status": status, **extra},
-    )
-
-    assert response.status_code == 409
-    assert response.json()["detail"] == "tokens_not_enforced"
-    async with maker() as db:
-        item = await db.get(GithubWorkItem, item_id)
-        after = {
-            column.name: getattr(item, column.name)
-            for column in GithubWorkItem.__table__.columns
-        }
-    assert after == before
 
 
 @pytest.mark.asyncio
@@ -1906,8 +1857,8 @@ async def test_an_unbound_session_cannot_speak_for_a_slot(client_and_db):
         json={"work_item_id": item_id, "status": "triaging", "note": "n"},
         headers=_auth(token),
     )
-    assert response.status_code == 403
-    assert response.json()["detail"] == "session_not_slot_bound"
+    assert response.status_code == 401  # Sign-in refuses a token with no bound pane before the status rule.
+    assert response.json()["detail"] == "session_token_stale"
 
 
 @pytest.mark.asyncio
@@ -2117,6 +2068,51 @@ async def test_pr_opened_maps_upstream_failures_to_stable_http_contracts(
 
     assert response.status_code == status_code
     assert response.json()["detail"] == detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("status, extra", [("pr_opened", {"pr_number": 9}), ("pr_ready", {"head_ref": "deck/test-attempt"})])
+async def test_pull_report_of_a_cancelled_attempt_is_refused_and_saves_nothing(
+    wal_client_and_db, monkeypatch, status, extra,
+):
+    _, maker = wal_client_and_db
+    monkeypatch.setattr(settings, "signin_required", True)
+    item_id, owner_id, *_ = await _seed_leased_item(maker, dispatch_status="dispatched")
+    monkeypatch.setattr(settings, "github_app_bot_login", "deck[bot]")
+    monkeypatch.setattr(github_app_auth_service, "require_configuration", lambda **_kwargs: None)
+    monkeypatch.setattr(github_app_auth_service, "mint_repository_token", AsyncMock(return_value="fake"))
+    async with maker() as db:
+        scope = (await db.scalars(select(TeamGithubScope))).one()
+        scope.github_auth_mode, scope.github_app_installation_id = "app", 5
+        await db.commit()
+        repo = {"full_name": f"{scope.repo_owner}/{scope.repo_name}"}
+    cancelled = []
+
+    async def pulls(*_args, **_kwargs):
+        async with maker() as db:
+            item = await db.get(GithubWorkItem, item_id)
+            item.dispatch_status, item.status_note = "cancelled", "Ended by the operator."
+            await db.commit()
+            cancelled.extend((await db.execute(select(GithubWorkItem.__table__))).all())
+        return [{"number": 9, "state": "open", "merged": False, "merged_at": None, "user": {"login": "deck[bot]"},
+                 "base": {"ref": "master", "repo": repo}, "head": {"ref": "deck/test-attempt", "sha": "a" * 40, "repo": repo}}]
+
+    async def get_pull(*_args, **_kwargs):
+        return (await pulls())[0]
+
+    monkeypatch.setattr(agent_teams_routes, "github_client", SimpleNamespace(
+        get_pull=get_pull, list_pulls_for_head=pulls, get_ref=AsyncMock(return_value={"ref": "refs/heads/deck/test-attempt"}),
+        get_repository=AsyncMock(return_value={"default_branch": "master"})))
+
+    with auth_clients.gated_app(maker) as gated:
+        async with maker() as db, auth_clients.agent(gated, db, slot_id=owner_id) as owner:
+            response = await owner.post("/api/v1/agent-teams/dispatch-status", json={
+                "work_item_id": item_id, "status": status, "lease_token": "lease-current", **extra})
+
+    assert (response.status_code, response.json()["detail"]) == (409, "dispatch_report_context_changed")
+    async with maker() as db:
+        assert (await db.execute(select(GithubWorkItem.__table__))).all() == cancelled
 
 
 @pytest.mark.asyncio

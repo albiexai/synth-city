@@ -4,16 +4,16 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import func, select
 
-from app.config import settings
-from app.database import get_db
 from app.main import app
-from app.models.database import AgentTeamPreset, MailExternalActor
+from app.models.database import AgentTeamPreset, FactoryUser, MailExternalActor
+from tests.agent_teams.conftest import app_on, bind_pane, direct
 from tests.agent_teams.test_github_verification_service import _database as _team_database
 from tests.agent_teams.test_github_verification_service import db as db
+from tests.auth_clients import admin, member
 
 
 @pytest_asyncio.fixture
@@ -24,21 +24,10 @@ async def supervisor_client(db, monkeypatch):
 
 @asynccontextmanager
 async def _supervisor_client(db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "synthetic-director-token")
-
-    async def database():
-        yield db
-
-    previous = app.dependency_overrides.get(get_db)
-    app.dependency_overrides[get_db] = database
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    """A signed-in member. They direct the teams they create, and those of ``supervisor_team``."""
+    with app_on(db):
+        async with member(app, db) as client:
             yield client
-    finally:
-        if previous is None:
-            app.dependency_overrides.pop(get_db, None)
-        else:
-            app.dependency_overrides[get_db] = previous
 
 
 async def supervisor_team(db):
@@ -46,7 +35,9 @@ async def supervisor_team(db):
     actor = MailExternalActor(actor_key="supervisor-fixture", display_name="Supervisor",
                               kind="external_tool", token_hash=hashlib.sha256(b"synthetic-actor-token").hexdigest())
     db.add_all([team, actor])
-    await db.commit()
+    await db.flush()
+    actor.owner_user_id = await db.scalar(select(func.max(FactoryUser.id)))
+    await direct(db, team.id)
     return team, actor
 
 
@@ -55,8 +46,7 @@ async def supervisor_team(db):
 async def test_director_can_bind_supervisor_without_starting_automation(db, supervisor_client):
     team, actor = await supervisor_team(db)
     team_id, actor_id = team.id, actor.id
-    response = await supervisor_client.put(f"/api/v1/agent-teams/presets/{team_id}/supervisor",
-        headers={"X-Synth-City-Operator-Token": "synthetic-director-token"}, json={"actor_id": actor_id})
+    response = await supervisor_client.put(f"/api/v1/agent-teams/presets/{team_id}/supervisor", json={"actor_id": actor_id})
     assert response.status_code == 200
     assert response.json()["actor_id"] == actor_id
     assert response.json()["status"] == "absent"
@@ -114,29 +104,28 @@ def test_supervisor_refuses_invalid_promises():
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_supervisor_checkin_requires_the_bound_external_actor(db, supervisor_client):
+async def test_supervisor_checkin_requires_the_bound_external_actor(db, supervisor_client, nobody):
     team, actor = await supervisor_team(db)
     path = "/api/v1/external/agent-mail/supervisor-checkin"
     payload = {"preset_id": team.id, "next_check_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()}
-    assert (await supervisor_client.post(path, json=payload)).status_code == 401
-    assert (await supervisor_client.post(path, json=payload,
+    assert (await nobody.post(path, json=payload)).status_code == 401
+    assert (await nobody.post(path, json=payload,
         headers={"X-Synth-City-Session-Token": "synthetic-member-token"})).status_code == 401
     auth = {"Authorization": "Bearer synthetic-actor-token"}
-    assert (await supervisor_client.post(path, json=payload, headers=auth)).status_code == 403
+    assert (await nobody.post(path, json=payload, headers=auth)).status_code == 403
     bind = f"/api/v1/agent-teams/presets/{team.id}/supervisor"
-    assert (await supervisor_client.put(bind, json={"actor_id": actor.id}, headers=auth)).status_code == 401
-    await supervisor_client.put(bind, json={"actor_id": actor.id},
-        headers={"X-Synth-City-Operator-Token": "synthetic-director-token"})
-    response = await supervisor_client.post(path, json={**payload, "note": "token=private-note\nChecked."}, headers=auth)
+    assert (await nobody.put(bind, json={"actor_id": actor.id}, headers=auth)).status_code == 401
+    await supervisor_client.put(bind, json={"actor_id": actor.id})
+    response = await nobody.post(path, json={**payload, "note": "token=private-note\nChecked."}, headers=auth)
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
     assert "private-note" not in response.text
     assert response.json()["address"]["actor_id"] == actor.id
-    assert (await supervisor_client.post(path, json={**payload, "status": "healthy"}, headers=auth)).status_code == 422
+    assert (await nobody.post(path, json={**payload, "status": "healthy"}, headers=auth)).status_code == 422
     other = MailExternalActor(actor_key="foreign-fixture", display_name="Foreign", kind="external_tool",
         token_hash=hashlib.sha256(b"synthetic-foreign-token").hexdigest())
     db.add(other); await db.commit()
-    assert (await supervisor_client.post(path, json=payload,
+    assert (await nobody.post(path, json=payload,
         headers={"Authorization": "Bearer synthetic-foreign-token"})).status_code == 403
 
 
@@ -199,7 +188,7 @@ async def supervisor_member(db, team):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_team_member_can_address_only_the_current_supervisor(db, supervisor_client, monkeypatch):
+async def test_team_member_can_address_only_the_current_supervisor(db, nobody, monkeypatch):
     from app.services.agent_team_supervisor_service import bind_supervisor
     team, actor = await supervisor_team(db)
     team_id, actor_id = team.id, actor.id
@@ -207,39 +196,40 @@ async def test_team_member_can_address_only_the_current_supervisor(db, superviso
     session.bound_pane_pid = 321
     session.bound_pane_proc_start = "test-start"
     session.mailbox_status = "connected"
+    bind_pane(db, session)
     await db.commit()
     monkeypatch.setattr("app.utils.peer_process.pane_is_alive", lambda *_: True)
     path = "/api/v1/agent-mail/supervisor/messages"
     auth = {"X-Synth-City-Session-Token": "synthetic-member-token"}
     message = {"actor_id": actor_id, "body_markdown": "Please inspect the incident."}
-    assert (await supervisor_client.post(path, headers=auth, json=message)).status_code == 403
+    assert (await nobody.post(path, headers=auth, json=message)).status_code == 403
     await bind_supervisor(db, team_id, actor_id=actor_id, grace_seconds=None, set_grace=False)
-    response = await supervisor_client.post(path, headers=auth, json=message)
+    response = await nobody.post(path, headers=auth, json=message)
     assert response.status_code == 200
     assert response.json()["sender_type"] == "member"
     assert response.json()["payload"]["supervisor_actor_id"] == actor_id
     inbox_path = "/api/v1/external/agent-mail/supervisor-inbox"
-    inbox = await supervisor_client.get(inbox_path, headers={"Authorization": "Bearer synthetic-actor-token"})
+    inbox = await nobody.get(inbox_path, headers={"Authorization": "Bearer synthetic-actor-token"})
     assert inbox.status_code == 200
     assert [entry["id"] for entry in inbox.json()] == [response.json()["id"]]
     thread_id = response.json()["id"]
     actor_auth = {"Authorization": "Bearer synthetic-actor-token"}
     thread_path = f"/api/v1/external/agent-mail/threads/{thread_id}"
-    assert (await supervisor_client.get(thread_path, headers=actor_auth)).status_code == 200
-    reply = await supervisor_client.post(thread_path + "/replies", headers=actor_auth,
+    assert (await nobody.get(thread_path, headers=actor_auth)).status_code == 200
+    reply = await nobody.post(thread_path + "/replies", headers=actor_auth,
         json={"body_markdown": "I will inspect the incident."})
     assert reply.status_code == 200
     foreign = MailExternalActor(actor_key="foreign-message-fixture", display_name="Foreign", kind="external_tool",
         token_hash=hashlib.sha256(b"synthetic-foreign-token").hexdigest())
     db.add(foreign); await db.commit()
     foreign_auth = {"Authorization": "Bearer synthetic-foreign-token"}
-    assert (await supervisor_client.get(thread_path, headers=foreign_auth)).status_code == 404
-    assert (await supervisor_client.post(thread_path + "/replies", headers=foreign_auth,
+    assert (await nobody.get(thread_path, headers=foreign_auth)).status_code == 404
+    assert (await nobody.post(thread_path + "/replies", headers=foreign_auth,
         json={"body_markdown": "Foreign message."})).status_code == 404
-    assert (await supervisor_client.post(path, headers=auth, json={**message, "actor_id": actor_id + 100})).status_code == 403
+    assert (await nobody.post(path, headers=auth, json={**message, "actor_id": actor_id + 100})).status_code == 403
     await bind_supervisor(db, team_id, actor_id=None, grace_seconds=None, set_grace=False)
-    assert (await supervisor_client.get(inbox_path, headers={"Authorization": "Bearer synthetic-actor-token"})).status_code == 403
-    assert (await supervisor_client.get(thread_path, headers=actor_auth)).status_code == 404
+    assert (await nobody.get(inbox_path, headers={"Authorization": "Bearer synthetic-actor-token"})).status_code == 403
+    assert (await nobody.get(thread_path, headers=actor_auth)).status_code == 404
 
 
 @pytest.mark.invariant
@@ -267,15 +257,14 @@ async def test_actor_can_supervise_multiple_teams_and_grace_is_operator_controll
     from app.services.agent_team_supervisor_service import bind_supervisor, supervisor_checkin
     team, actor = await supervisor_team(db)
     second = AgentTeamPreset(name="Second supervised team")
-    db.add(second); await db.commit()
+    db.add(second); await db.commit(); await direct(db, second.id)
     now = datetime(2026, 10, 13, tzinfo=timezone.utc)
     for team_id in (team.id, second.id):
         await bind_supervisor(db, team_id, actor_id=actor.id, grace_seconds=60, set_grace=True, now=now)
         result = await supervisor_checkin(db, actor, team_id, now + timedelta(hours=24), now=now)
         assert result["status"] == "healthy" and result["grace_seconds"] == 60
     path = f"/api/v1/agent-teams/presets/{second.id}/supervisor"
-    assert (await supervisor_client.put(path, json={"actor_id": actor.id, "grace_seconds": 0},
-        headers={"X-Synth-City-Operator-Token": "synthetic-director-token"})).status_code == 422
+    assert (await supervisor_client.put(path, json={"actor_id": actor.id, "grace_seconds": 0})).status_code == 422
 
 
 def test_dispatch_brief_names_supervisor_without_changing_the_escalation_order():
@@ -323,19 +312,16 @@ async def test_supervisor_message_refuses_membership_changed_before_insert(db, m
 
 
 # #1298: a binding version and the team context key make an edit apply only to the binding that the operator reviewed.
-DIRECTOR = {"X-Synth-City-Operator-Token": "synthetic-director-token"}
-
-
 def supervisor_path(team_id: int) -> str:
     return f"/api/v1/agent-teams/presets/{team_id}/supervisor"
 
 
 async def put_supervisor(client, team_id: int, body: dict):
-    return await client.put(supervisor_path(team_id), headers=DIRECTOR, json=body)
+    return await client.put(supervisor_path(team_id), json=body)
 
 
 async def read_supervisor(client, team_id: int) -> dict:
-    return (await client.get(supervisor_path(team_id), headers=DIRECTOR)).json()
+    return (await client.get(supervisor_path(team_id))).json()
 
 
 async def reviewed(client, team_id: int) -> dict:
@@ -353,16 +339,24 @@ async def keyed_team(db):
     return team, actor
 
 
-async def make_actor(db, key: str) -> int:
+async def make_actor(db, key: str, *, owned: bool = False) -> int:
+    """``owned``: it belongs to whoever is signed in, so they can bind it."""
     actor = MailExternalActor(actor_key=key, display_name=key, kind="external_tool",
                               token_hash=hashlib.sha256(key.encode()).hexdigest())
+    if owned:
+        actor.owner_user_id = await db.scalar(select(func.max(FactoryUser.id)))
     db.add(actor)
     await db.commit()
     return actor.id
 
 
 async def make_team(client, name: str) -> int:
-    return (await client.post("/api/v1/agent-teams/presets", headers=DIRECTOR, json={"name": name})).json()["id"]
+    return (await client.post("/api/v1/agent-teams/presets", json={"name": name})).json()["id"]
+
+
+async def delete_team(db, team_id: int) -> None:
+    async with admin(app, db) as person:
+        assert (await person.delete(f"/api/v1/agent-teams/presets/{team_id}")).status_code == 204
 
 
 async def raw_team(db, name: str = "Raw", extra: str = "", value: str = "") -> int:
@@ -370,6 +364,7 @@ async def raw_team(db, name: str = "Raw", extra: str = "", value: str = "") -> i
     result = await db.execute(text(f"INSERT INTO agent_team_presets (name, created_at, updated_at, autonomy_enabled{extra}) "
                                    f"VALUES ('{name}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0{value})"))
     await db.commit()
+    await direct(db, result.lastrowid)
     return result.lastrowid
 
 
@@ -573,11 +568,11 @@ async def test_a_stale_update_cannot_write_to_a_recreated_team():
 
 async def _check_a_stale_removal_from_a_deleted_team_cannot_clear_the_team_that_reuses_its_id(db, supervisor_client):
     """V1, #1356: SQLite reuses a numeric team id, so the lifetime must tell the team lifetimes apart."""
-    actor_id = await make_actor(db, "lifetime-a")
+    actor_id = await make_actor(db, "lifetime-a", owned=True)
     first_id = await make_team(supervisor_client, "First lifetime")
     await put_supervisor(supervisor_client, first_id, {"actor_id": actor_id, "grace_seconds": 60})
     old = await reviewed(supervisor_client, first_id)
-    assert (await supervisor_client.delete(f"/api/v1/agent-teams/presets/{first_id}", headers=DIRECTOR)).status_code == 204
+    await delete_team(db, first_id)
     second_id = await make_team(supervisor_client, "Second lifetime")
     assert second_id == first_id, "the test needs SQLite to reuse the numeric team id"
     await put_supervisor(supervisor_client, second_id, {"actor_id": actor_id, "grace_seconds": 60})
@@ -591,10 +586,10 @@ async def _check_a_stale_removal_from_a_deleted_team_cannot_clear_the_team_that_
 
 
 async def _check_a_stale_bind_from_a_deleted_unbound_team_cannot_bind_the_team_that_reuses_its_id(db, supervisor_client):
-    actor_id = await make_actor(db, "lifetime-b")
+    actor_id = await make_actor(db, "lifetime-b", owned=True)
     first_id = await make_team(supervisor_client, "First")
     old = await reviewed(supervisor_client, first_id)
-    assert (await supervisor_client.delete(f"/api/v1/agent-teams/presets/{first_id}", headers=DIRECTOR)).status_code == 204
+    await delete_team(db, first_id)
     second_id = await make_team(supervisor_client, "Second")
     assert second_id == first_id
     assert (await reviewed(supervisor_client, second_id))["expected_binding_version"] == old["expected_binding_version"]
@@ -629,7 +624,7 @@ async def test_supervisor_binding_has_a_distinct_lifetime():
 
 async def _check_the_create_and_duplicate_paths_give_each_team_its_own_active_key(db, supervisor_client):
     created = await make_team(supervisor_client, "Api")
-    copy = (await supervisor_client.post(f"/api/v1/agent-teams/presets/{created}/duplicate", headers=DIRECTOR, json={"name": "Copy"})).json()["id"]
+    copy = (await supervisor_client.post(f"/api/v1/agent-teams/presets/{created}/duplicate", json={"name": "Copy"})).json()["id"]
     keys = [(await read_supervisor(supervisor_client, team_id))["team_context_key"] for team_id in (created, copy)]
     assert all(keys) and keys[0] != keys[1]
     assert all(key.startswith(f"team:{team_id}:") for key, team_id in zip(keys, (created, copy)))
@@ -640,7 +635,7 @@ async def _check_deleting_a_team_retires_its_key_and_the_recreated_team_gets_ano
     from app.models.database import FactoryContextKey
     first_id = await make_team(supervisor_client, "First")
     old = (await read_supervisor(supervisor_client, first_id))["team_context_key"]
-    assert (await supervisor_client.delete(f"/api/v1/agent-teams/presets/{first_id}", headers=DIRECTOR)).status_code == 204
+    await delete_team(db, first_id)
     retired = (await db.scalars(select(FactoryContextKey.retired_at).where(FactoryContextKey.context_key == old))).first()
     assert retired is not None
     second_id = await make_team(supervisor_client, "Second")
@@ -684,7 +679,7 @@ async def test_the_three_observations_read_the_key_in_the_same_statement_as_the_
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_a_check_in_whose_team_is_deleted_before_the_response_gets_the_defined_refusal(db, supervisor_client, monkeypatch):
+async def test_a_check_in_whose_team_is_deleted_before_the_response_gets_the_defined_refusal(db, supervisor_client, nobody, monkeypatch):
     """V1, #1356: the team can disappear after the check-in commits. The caller gets 409 and refreshes, not a 500."""
     from sqlalchemy import text
     import app.services.agent_team_supervisor_service as service
@@ -703,7 +698,7 @@ async def test_a_check_in_whose_team_is_deleted_before_the_response_gets_the_def
         return await real(connection, preset_id)
 
     monkeypatch.setattr(service, "_team_and_key", deleting_before_the_final_read)
-    refusal = await supervisor_client.post("/api/v1/external/agent-mail/supervisor-checkin",
+    refusal = await nobody.post("/api/v1/external/agent-mail/supervisor-checkin",
         headers={"Authorization": "Bearer synthetic-actor-token"},
         json={"preset_id": team_id, "next_check_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()})
     assert len(calls) == 2

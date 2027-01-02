@@ -1,12 +1,12 @@
 # Troubleshooting
 
-This guide maps concrete error codes and symptoms in Albiex Synth City **v4.6** to their verified causes and fixes.
+This guide maps concrete error codes and symptoms in Albiex Synth City to their verified causes and fixes.
 
 ::: tip Start with installation health
 Run `bash scripts/synth-city doctor` in the Synth City checkout, or open the **Installation** page in the web UI. Both use the same installation checks and show the fix for a check when it has one. The doctor runs without starting the controller. See [Installation health](/guide/installation-health).
 :::
 
-If the checks pass, use `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/install/status`, and the runbooks below. With sign-in off, `install/status` requires `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is set in strict mode. With sign-in on, `health/findings` requires a signed-in user and `install/status` requires an admin or the emergency key.
+If the checks pass, use `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/install/status`, and the runbooks below. `health/findings` needs a signed-in user or the emergency key. `install/status` needs an admin or the emergency key.
 
 ## Installation and startup
 
@@ -38,8 +38,8 @@ If the checks pass, use `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/i
 
 ### `503 operator_token_unconfigured`
 
-- **Cause:** With sign-in off, a route that needs the operator key (a strict operator route, an admin or Director action, or `GET /api/v1/agent-bridge/token?purpose=interactive`) was called while `OPERATOR_TOKEN` is empty in `backend/.env`. Sign-in cannot be on without `OPERATOR_TOKEN`, so this refusal only occurs with sign-in off.
-- **Fix:** Generate a secret, store it in `backend/.env`, lock permissions, and restart:
+- **Cause:** A request sent the emergency key, or needed it, but `OPERATOR_TOKEN` is empty in `backend/.env`. The key is optional: a signed-in user with the right role does the same actions without it.
+- **Fix:** Sign in, and remove the key header from the request. To have an emergency key, generate a secret, store it in `backend/.env`, lock permissions, and restart:
 
   ```bash
   umask 077
@@ -47,17 +47,16 @@ If the checks pass, use `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/i
   chmod 600 backend/.env
   ```
 
-### `401 operator_token_required` or `401 operator_token_invalid`
+### `401 signin_required`, `operator_token_required` or `operator_token_invalid`
 
-- **Cause:** The request omitted `X-Synth-City-Operator-Token` or sent a value that does not match `OPERATOR_TOKEN` in `backend/.env`.
+- **Cause:** `signin_required`: the request has no credential. `operator_token_required` or `operator_token_invalid`: the request omitted `X-Synth-City-Operator-Token`, or sent a value that does not match `OPERATOR_TOKEN` in `backend/.env`.
 - **Fix:**
-  - In the UI, click **Set Director key** (or **Clear Director key** and re-enter it). The browser stores the key in `sessionStorage` per tab, so opening a new tab requires entering it again.
-  - In API scripts, send `-H "X-Synth-City-Operator-Token: $OPERATOR_TOKEN"`.
-- **With sign-in on:** a request with no credential is refused with `401 signin_required` instead. Sign in with GitHub, or choose **Use the emergency key** on the sign-in page. A wrong emergency key still returns `401 operator_token_invalid`.
+  - In the UI, sign in. To use the emergency key, choose **Use the emergency key** on the sign-in page. To enter it again, choose **Forget key** first. The browser stores the key in `sessionStorage` per tab, so a new tab needs it again.
+  - In API scripts, send a signed-in session or `-H "X-Synth-City-Operator-Token: $OPERATOR_TOKEN"`.
 
 ### `403 director_action_not_via_mail` or `400 director_confirmation_required`
 
-- **`director_action_not_via_mail`:** An admin or Director endpoint was called with a current `X-Synth-City-Session-Token` header. Call it from the UI or directly via the operator API without an Agent Mail session header. With sign-in on, use a signed-in session or the emergency key.
+- **`director_action_not_via_mail`:** An admin or Director endpoint was called with a current `X-Synth-City-Session-Token` header. Call it from the UI, or call the API with a signed-in session or the emergency key and without an Agent Mail session header.
 - **`director_confirmation_required`:** The endpoint requires a typed confirmation string. Read the expected `"confirm"` value from the error payload and include `"confirm": "<exact-string>"` in the JSON request body.
 
 ### `403 path_not_allowed` or `403 project_not_registered`
@@ -72,7 +71,7 @@ If the checks pass, use `GET /api/v1/health/findings`, `GET /api/v1/agent-mail/i
 
 ### Sign-in refusals (`signin_required`, `not_admitted`, `admin_required`, `not_team_director`)
 
-With sign-in on, Synth City refuses a request that has no valid session, comes from an account that is not admitted, or lacks the role or Director assignment the action needs. Read the code in the response, then follow [Refusals and what to do](/guide/users-and-team-directors#refusals-and-what-to-do). The [v4.5 refusal reference](/reference/v4.5-refusals) lists the HTTP status, cause, and next step for each code. The [API authority inventory](/api/v4.5-authority) lists the authority each route requires.
+Synth City refuses a request that has no valid session, comes from an account that is not admitted, or lacks the role or Director assignment the action needs. Read the code in the response, then follow [Refusals and what to do](/guide/users-and-team-directors#refusals-and-what-to-do). The [v4.5 refusal reference](/reference/v4.5-refusals) lists the HTTP status, cause, and next step for each code. The [API authority inventory](/api/v4.5-authority) lists the authority each route requires.
 
 ## Two-user installs, harness scope, and live terminals
 
@@ -104,19 +103,24 @@ With sign-in on, Synth City refuses a request that has no valid session, comes f
 - **Symptom:** Agents report missing `deck_*` tools, or `GET /api/v1/agent-mail/install/status` shows `incomplete` or `needs_attention`.
 - **Cause:** v4.0.0 renamed all Agent Mail tools to `synth_city_*` under the `albiex-synth-city-mail` MCP server with no aliases, or an automatic provider upgrade could not verify a hand-edited config.
 - **Fix:**
-  1. Inspect `GET /api/v1/agent-mail/install/status` (with sign-in off, send `X-Synth-City-Operator-Token` when `OPERATOR_TOKEN` is configured and `MAIL_CAPABILITY_TOKENS_REQUIRED=true`; with sign-in on, use an admin session or the emergency key) and `~/.albiex-synth-city/provider-upgrade-status.json`.
+  1. Inspect `GET /api/v1/agent-mail/install/status` (with an admin session or the emergency key) and `~/.albiex-synth-city/provider-upgrade-status.json`.
   2. Resolve the state reported for the provider:
      - **`incomplete`:** Fix the transient condition named in `stage` (such as a missing provider CLI or unwritable config directory) and **restart Synth City** so startup `upgrade_providers()` retries and verifies the upgrade (the UI hides **Set up** and the install API refuses changes while an upgrade is blocked).
      - **`needs_attention`:** Inspect `~/.albiex-synth-city/provider-upgrade-status.json` and the provider's config file to resolve the unrecognized or conflicting entry manually, then restart Synth City.
      - **No blocked provider upgrade (missing or partial install):** Open **Harnesses → `<harness>` → Set up** in the UI and re-run Mail setup for that provider.
   3. Update any custom charters, skills, or scripts referencing `deck_*` tools or `X-Deck-*` headers, then relaunch affected agent sessions.
 
-### `401 session_token_stale` or agents register unbound
+### `401 session_token_invalid`, `session_token_closed` or `session_token_stale` on an admin or Director action
 
-- **Cause:** Either the agent's `tmux` pane exited/restarted after registration, or Synth City is running on macOS/Windows where Linux `/proc/net/tcp` and `/proc/<pid>/stat` do not exist.
+- **Cause:** The request also carried an `X-Synth-City-Session-Token` that is unknown, closed or stale. A person's write with such a token is refused, even when the key or the user session is valid.
+- **Fix:** Send the request without that header. Agents reconnect Mail to get a current token.
+
+### `401 session_token_stale`, or an agent cannot register
+
+- **Cause:** The agent's `tmux` pane exited or restarted after registration, the agent was not launched from a team (`409 bind_unverifiable` or `bind_pending`), or Synth City is running on macOS, where Linux `/proc/net/tcp` and `/proc/<pid>/stat` do not exist.
 - **Fix:**
-  - On Linux, relaunch or re-register the agent from inside its live `tmux` pane.
-  - On macOS/Windows, slot-bound capability-token enforcement cannot run (`MAIL_CAPABILITY_TOKENS_REQUIRED=true` requires Linux `/proc` pane binding).
+  - On Linux or WSL, launch the agent again from its team.
+  - On macOS, agents cannot register, so Agent Mail and Teams do not work. See [Supported platforms](/guide/installation#supported-platforms).
 
 ### `opencode_version_unsupported` (`OpenCode 2 or later is required`)
 
@@ -126,14 +130,38 @@ With sign-in on, Synth City refuses a request that has no valid session, comes f
 ### Pi extension not ready, or `oh-my-pi` real-provider launch blocked
 
 - **Pi (`pi-cli`):** Run `npm ci` inside `integrations/pi-agent-mail`, confirm Node.js `22.19.0+` and Pi `0.87.1`, and re-check **Harnesses → Pi**.
-- **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked in v4.6. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
+- **oh-my-pi (`omp-cli`):** Real-provider launches are intentionally blocked. `oh-my-pi` is restricted to isolated loopback-stub test trials (`kitstub/stub`) via the [Isolated Runtime Kit](/guide/isolated-runtime-kit#oh-my-pi).
+
+### A chat message gets no answer {#chat-no-answer}
+
+Read the notice that you got: [Message states](/features/supervisor-chat#message-states) says what to do for each one. With no notice, check the **Channels** card on **Installation → Checks**, then look at the Supervisor's terminal.
+
+### `The old Supervisor may still run` (`supervisor_end_unproven`) {#stale-supervisor-process}
+
+- **Cause:** A Supervisor shows as failed or lost while its old process still runs. The factory refuses a restart or a new launch until it can verify that the process ended. The web page has no control that stops that process.
+- **Fix (factory admin, on the factory's computer):**
+  1. As the account that runs the Supervisor tmux server, list its panes. The socket is the one that your tmux wrapper selects, normally `tmux-supervisor.sock` beside the agents' `tmux.sock` (see [Installation](/guide/installation#keep-managed-supervisors-running-across-controller-restarts)). On a quick start installation it is `~/.albiex-synth-city/tmux-<key>/supervisor.sock`.
+
+     ```bash
+     tmux -S <supervisor socket> list-panes -a -F '#{session_name} #{pane_pid}'
+     ```
+
+  2. Find the session of that Supervisor. Its name is `synth-supervisor-<actor id>-<session id>`. To check it, open it read-only: `tmux -S <supervisor socket> attach -r -t '=<name>'`. If you are not sure, stop nothing.
+  3. End that one session: `tmux -S <supervisor socket> kill-session -t '=<name>'`. Never end the tmux server, and never stop processes by their name.
+  4. Check that the process is gone with `ps -p <pane pid>`. If it still runs, stop that process ID only.
+  5. Launch or restart the Supervisor again. If the factory still refuses, check that `permissions.tmux_socket_reachable` passes on **Installation → Checks**.
+
+### A Supervisor is refused because of tmux {#supervisor-tmux}
+
+- **`supervisor_tmux_wrapper_missing`:** The `tmux` on the controller's `PATH` does not know the Supervisor server. A Dedicated installation never uses another server: put its tmux wrapper first on the controller's `PATH`. Synth City also refuses when it cannot read `layout.toml`; `bash scripts/synth-city doctor` then names the problem.
+- **`supervisor_tmux_unavailable`:** tmux did not answer in time, or not clearly. Launch again. If it stays on a quick start installation, check that `tmux` is installed and that `~/.albiex-synth-city/tmux-<key>` is a real folder of your user with mode `0700`. A very long home path also stops it: the path of the socket can have 107 bytes.
 
 ## Autonomous dispatch, workspaces, and rate limits
 
-### `github_rate_limited` in `/health` or work-item notes
+### `github_rate_limited` in `/api/v1/health` or work-item notes
 
 - **Cause:** GitHub API requests hit the primary or secondary rate limit.
-- **Fix:** Check `GET /api/v1/health` (with sign-in on, as a signed-in user) for `github_rate_limit.remaining` and `github_rate_limit.retry_at`. Polling resumes automatically after `retry_at`. If rate limiting recurs, increase `GITHUB_DISPATCH_INTERVAL_SECONDS` (default `60`) or switch from a shared PAT to a dedicated GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`).
+- **Fix:** Check `GET /api/v1/health` (signed in, or with the emergency key) for `github_rate_limit.remaining` and `github_rate_limit.retry_at`. Polling resumes automatically after `retry_at`. If rate limiting recurs, increase `GITHUB_DISPATCH_INTERVAL_SECONDS` (default `60`) or switch from a shared PAT to a dedicated GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`).
 
 ### Dispatch halted with `hold`, `recovery_only`, or `hold_unavailable`
 
@@ -152,21 +180,15 @@ With sign-in on, Synth City refuses a request that has no valid session, comes f
 
 - **Cause:** A work item ended abnormally or a pane exited while holding a dispatch workspace lease (the automatic stale-lease backstop `GITHUB_STALE_LEASE_BACKSTOP_SECONDS` defaults to 6 hours).
 - **Fix:**
-  - Inspect the workspace under **Repositories → `<scope>`** (with sign-in off, workspace status and release actions require the Director key; with sign-in on, workspace status requires an admin and release requires a Director of the scope's team, or the emergency key).
-  - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (send `{"force": true, "expected_leased_at": "...", "reason": "..."}` using `expected_leased_at` from the workspace record and `X-Synth-City-Operator-Token`, or with sign-in on a Team Director's session).
+  - Inspect the workspace under **Repositories → `<scope>`** (an admin or the emergency key reads the full workspace status, an active Director of the scope's team reads a limited view without workspace paths, and release requires a Director of the scope's team, or the emergency key).
+  - Operator release: `POST /api/v1/agent-teams/github-scopes/{scope_id}/workspaces/{workspace_id}/force-release` (send `{"force": true, "expected_leased_at": "...", "reason": "..."}` using `expected_leased_at` from the workspace record, with a Team Director's session or `X-Synth-City-Operator-Token`).
   - Leader recovery release: `POST /api/v1/agent-teams/github-work-items/{item_id}/leader-recovery/release-workspace` (from the current Leader's session).
 
 ## Operations findings, SQLite locks, and load shedding
 
-### `/health` or `/api/v1/health` reports `health: "degraded"`
+### `/api/v1/health` reports `health: "degraded"`
 
-Query `GET /api/v1/health/findings` to see open findings first, followed by recently resolved ones:
-
-```bash
-curl -fsS http://127.0.0.1:8000/api/v1/health/findings
-```
-
-With sign-in on, `GET /health` returns only `{"status": "running"}` for liveness, and `/api/v1/health` and `/api/v1/health/findings` require a signed-in user. Send `X-Synth-City-User-Session`, or the emergency key in `X-Synth-City-Operator-Token`.
+Query `GET /api/v1/health/findings` to see open findings first, followed by recently resolved ones. `/api/v1/health` and `/api/v1/health/findings` need a signed-in user (`X-Synth-City-User-Session`) or the emergency key (`X-Synth-City-Operator-Token`). The public `GET /health` returns only `{"status": "running"}` for liveness.
 
 | Reason code | Trigger | What to check |
 |---|---|---|
@@ -174,6 +196,7 @@ With sign-in on, `GET /health` returns only `{"status": "running"}` for liveness
 | `item_skipped` | Verification skipped the same work item on 5 consecutive polls | Inspect the work item detail and backend logs for transient check or workspace errors |
 | `admission_missing` | A labeled ready issue had no work item for 3 consecutive polls | Check repository scope labels, issue admission filters, and `GET /api/v1/factory/repositories/{scope_id}` |
 | `poll_rolled_back` | A repository poll raised an exception and rolled back its uncommitted writes | Check backend logs for the repo name and failing stage; resolves automatically on the next clean poll |
+| `dispatch_round_overdue` | No poll of a repository has ended for three poll intervals | Usually nothing: a poll that hangs is stopped after 30 minutes (or 15 intervals), and the backend log then names its stage. A long poll, for example with many workspaces to prepare, can open it too. If it stays open longer, restart the backend and report the stage |
 | `team_summary_overload` | 10+ timeouts or busy refusals on `/agent-teams` summary reads within 5 minutes | Reduce polling concurrency or inspect DB lock contention; activates `FACTORY_READ_OVERLOAD_FACTOR` until a 10-minute clean recovery window elapses |
 | `campaign_finish_poll_failed` | The background campaign-finish poller failed a tick | Check backend logs; clears on the next clean tick |
 | `github_rate_limited` | GitHub API quota temporarily exhausted | Check `github_rate_limit.retry_at` on `/api/v1/health` |
@@ -190,7 +213,7 @@ With sign-in on, `GET /health` returns only `{"status": "running"}` for liveness
 ### `429 read_budget_exceeded` or `429 read_pool_busy`
 
 - **Cause:** A client exceeded the process-local admission budget or concurrency limit on shared Factory read projections (tightened by `FACTORY_READ_OVERLOAD_FACTOR` whenever `team_summary_overload` is open).
-- **Fix:** Respect the `Retry-After` header, send `If-None-Match` with the previous response's `ETag` (`304 Not Modified`), check `read_admission` on `GET /health` (with sign-in on, on `GET /api/v1/health`), and tune `FACTORY_READ_*` in `backend/.env` only if legitimate traffic requires higher concurrency.
+- **Fix:** Respect the `Retry-After` header, send `If-None-Match` with the previous response's `ETag` (`304 Not Modified`), check `read_admission` on `GET /api/v1/health`, and tune `FACTORY_READ_*` in `backend/.env` only if legitimate traffic requires higher concurrency.
 
 ### Diagnosing controller memory growth
 
@@ -202,7 +225,7 @@ With sign-in on, `GET /health` returns only `{"status": "running"}` for liveness
    ```
 
 2. Restart the backend. Samples are appended as NDJSON to `~/.albiex-synth-city/memory-diagnostics.jsonl` (capped at 1 MiB per file with one rotated backup `memory-diagnostics.jsonl.1`, up to 2 MiB total; recording RSS, cgroup current/peak memory, and the top 20 `tracemalloc` allocation diffs).
-3. Fetch the log through the operator API (with sign-in on, a signed-in admin session also works):
+3. Fetch the log with a signed-in admin session or the emergency key:
 
    ```bash
    curl -fsS -H "X-Synth-City-Operator-Token: $OPERATOR_TOKEN" \

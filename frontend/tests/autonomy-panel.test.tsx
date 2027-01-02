@@ -7,6 +7,8 @@ import { clearOperatorToken, setOperatorToken } from '../src/features/agent-team
 import { fetchGithubRecoveryGateActive } from '../src/features/agent-teams/api'
 import type { AgentTeamPreset, GithubWorkItem, TeamGithubScope } from '../src/types/agentTeams'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 vi.mock('../src/features/agent-teams/BacklogCoordination', () => ({ BacklogCoordination: () => null }))
 // The publication reader has its own request, expiry and error tests.
 vi.mock('../src/features/agent-teams/WorkPublicationPanel', () => ({ WorkPublicationPanel: () => null }))

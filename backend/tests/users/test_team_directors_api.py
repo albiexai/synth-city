@@ -6,9 +6,11 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select, text
 
-from app.models.database import AgentTeamPreset, MailAgentSession, MailTeamMember, TeamDirector
+from app import main
+from app.models.database import AgentTeamPreset, AgentTeamSlot, TeamDirector
 from app.services.agent_mail_service import agent_mail_service
 from app.services.agent_team_service import agent_team_service
+from tests import auth_clients as callers
 from tests.users.test_users_api import (
     OPERATOR, USERS, acting_as, policy_events, refusal, seed_user, user_client, user_store,
 )
@@ -66,21 +68,18 @@ async def test_admin_exception_is_limited_to_adding_directors(user_client, user_
 
 
 async def test_mail_refusal_precedes_director_add_authority(user_client, user_store):
-    token = "synthetic-task-six-mail-token"
     async with user_store.begin() as db:
-        actor = MailTeamMember(identity_key="task-six-fixture", display_name="Fixture Mail",
-                               repo_path="/fixture", repo_id="fixture", repo_name="fixture")
-        db.add(actor)
-        await db.flush()
-        db.add(MailAgentSession(member_id=actor.id, source="mcp", session_key="task-six-fixture",
-                                capability_token_hash=agent_mail_service.hash_capability_token(token)))
         director = await seed_user(db, "director")
         team = await seed_directed_team(db, director)
-    response = await user_client.post(
-        f"{PRESETS}/{team.id}/directors",
-        headers={**OPERATOR, "X-Synth-City-Session-Token": token},
-        json={"user_id": director.id},
-    )
+        slot = AgentTeamSlot(preset_id=team.id, display_name="Fixture slot", provider="codex-cli",
+                             repo_path="/fixture", repo_id="fixture", repo_name="fixture")
+        db.add(slot)
+    async with user_store() as db, callers.agent(main.app, db, slot_id=slot.id) as agent:
+        response = await user_client.post(
+            f"{PRESETS}/{team.id}/directors",
+            headers={**OPERATOR, "X-Synth-City-Session-Token": agent.headers["X-Synth-City-Session-Token"]},
+            json={"user_id": director.id},
+        )
     assert refusal(response) == (403, "director_action_not_via_mail")
 
 
@@ -91,6 +90,30 @@ async def test_cannot_delete_the_last_director(user_client, user_store):
     response = await user_client.delete(f"{PRESETS}/{team.id}/directors/{director.id}",
                                         headers=acting_as(director.id))
     assert refusal(response) == (409, "last_team_director")
+
+
+async def test_director_changes_are_committed_before_the_answer(user_client, user_store):
+    """A client reads the list again at once. Another connection must see the change when the answer starts."""
+    async with user_store.begin() as db:
+        director = await seed_user(db, "director")
+        added = await seed_user(db, "added")
+        team = await seed_directed_team(db, director)
+    app, seen = user_client._transport.app, []
+
+    async def observed(scope, receive, send):
+        async def at_answer(message):
+            if message["type"] == "http.response.start":
+                async with user_store() as db:
+                    seen.append((message["status"], sorted(await db.scalars(select(TeamDirector.user_id)))))
+            await send(message)
+
+        await app(scope, receive, at_answer)
+
+    user_client._transport.app = observed
+    path = f"{PRESETS}/{team.id}/directors"
+    await user_client.post(path, headers=acting_as(director.id), json={"user_id": added.id})
+    await user_client.delete(f"{path}/{added.id}", headers=acting_as(director.id))
+    assert seen == [(201, [director.id, added.id]), (204, [director.id])]
 
 
 @pytest.mark.parametrize("remove_user", [False, True])

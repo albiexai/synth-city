@@ -4,6 +4,7 @@ import { Link, MemoryRouter, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProjectProvider, useProjectContext } from '../src/contexts/ProjectContext'
 import { ProjectSelector } from '../src/features/projects/ProjectSelector'
+import { asAdmin } from './helpers/authStatus'
 import { apiClient } from '../src/lib/api'
 import { fetchAgentTeamPresets } from '../src/features/agent-teams/api'
 
@@ -11,7 +12,11 @@ vi.mock('../src/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/lib/api')>()),
   apiClient: vi.fn(),
 }))
-vi.mock('../src/features/auth/api', async (importOriginal) => (await import('./helpers/authStatus')).withSigninOffStatus(await importOriginal<typeof import('../src/features/auth/api')>()))
+vi.mock('../src/features/auth/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/features/auth/api')>()),
+  fetchAuthStatus: async () => (await import('./helpers/authStatus')).SIGNIN_ON,
+  fetchMe: async () => (await import('./helpers/authStatus')).namedPerson(),
+}))
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),
   fetchAgentTeamPresets: vi.fn(),
@@ -26,6 +31,8 @@ function trackedProject(isActive: boolean) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // The project list is an admin read (useAdminReadAccess), so no smaller person makes these reads.
+  asAdmin()
   vi.mocked(apiClient).mockResolvedValue({ projects: [trackedProject(true)] })
   vi.mocked(fetchAgentTeamPresets).mockResolvedValue({
     presets: [{ id: 1, slots: [{ id: 2, display_name: 'F3 implementer', provider: 'claude-code', repo_path: TEAM_FOLDER }] }],

@@ -57,7 +57,6 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
 
   function directorName(director: TeamDirector) {
     const user = read.users?.find(({ id }) => id === director.user_id)
-    if (mode === 'signin_off' && user?.is_bootstrap) return 'Director'
     return user?.github_login ?? director.display_name
   }
 
@@ -148,7 +147,7 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
                   </div>
                   <Button type="button" size="sm" variant="outline" aria-label={isSelf ? undefined : `Remove ${name} as a Director`}
                     aria-disabled={!canRemove || undefined} aria-describedby={canRemove ? undefined : noticeId}
-                    className="aria-disabled:cursor-not-allowed aria-disabled:opacity-60" disabled={pending}
+                    disabled={pending}
                     onClick={() => openRemoval(director)}>{isSelf ? 'Remove yourself' : 'Remove'}</Button>
                 </li>
               })}
@@ -176,8 +175,7 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
               </label>
               <Button type="submit" disabled={pending || !candidates.length}
                 aria-disabled={!canAdd || !selectedCandidate || undefined}
-                aria-describedby={canAdd ? undefined : noticeId}
-                className="aria-disabled:cursor-not-allowed aria-disabled:opacity-60">Add</Button>
+                aria-describedby={canAdd ? undefined : noticeId}>Add</Button>
             </form>
           )}
           {error && !removing && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -202,7 +200,7 @@ export function TeamDirectorsPanel({ presetId, read, withOperatorToken }: TeamDi
             <Button type="button" variant="outline" disabled={pending} onClick={closeRemoval}>Cancel</Button>
             <Button type="button" variant="destructive" disabled={pending}
               aria-disabled={!canRemove || undefined} aria-describedby={canRemove ? undefined : noticeId}
-              className="aria-disabled:cursor-not-allowed aria-disabled:opacity-60" onClick={confirmRemoval}>
+              onClick={confirmRemoval}>
               {pending ? 'Removing…' : selfRemoval ? 'Remove myself' : 'Remove Director'}
             </Button>
           </DialogFooter>

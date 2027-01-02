@@ -1,0 +1,63 @@
+"""The limits of the conversation route. The v4.7 conversation plan fixes them, and the docs quote them."""
+from datetime import timedelta
+
+# The owner's messages
+MESSAGE_MAX_CHARS = 4_000
+WAITING_MESSAGES_PER_SUPERVISOR = 20
+MESSAGES_PER_LINK_PER_MINUTE = 10
+MESSAGES_PER_LINK_PER_HOUR = 60
+MESSAGE_EXPIRY = timedelta(minutes=20)  # from the time it was sent
+IMAGES_PER_MESSAGE = 5
+IMAGES_PER_SUPERVISOR_PER_DAY = 100  # in the last 24 hours, both directions together
+IMAGE_LOADS_AT_ONCE = 3  # for the whole factory
+IMAGE_LOAD_LIMIT = timedelta(seconds=60)  # one try, with the time for the disk
+IMAGE_LOOK_INTERVAL = timedelta(seconds=15)  # for a wake that was lost
+CLOCK_AHEAD_ACCEPTED = timedelta(minutes=2)  # beyond it, the received time is used
+CONNECTED_BEFORE = timedelta(seconds=10)  # The connection is this much older than a message, or it is not delivered.
+
+# Delivery to the terminal
+KEYSTROKE_PAUSE = timedelta(seconds=60)
+DELIVERY_WORK = timedelta(seconds=8)  # longer than the timeout of one tmux command
+DELIVERY_CLEAN_UP = timedelta(seconds=2)
+PASTE_VISIBLE_WAIT = timedelta(seconds=3)
+PASTE_READ_INTERVAL = timedelta(milliseconds=200)  # between two equal reads
+ABANDONED_SWEEP_INTERVAL = timedelta(seconds=15)
+WORKER_TICK = timedelta(seconds=2)
+
+# Notices
+WAITING_NOTICE_DELAY = timedelta(seconds=15)
+WAITING_NOTICES_PER_MESSAGE = 3
+
+# Replies
+REPLY_MAX_CHARS = 20_000
+PART_MAX_CHARS = 3_500
+REPLY_MAX_PARTS = 20
+SEND_ATTEMPTS_PER_PART = 5
+SEND_RETRY_DELAYS = tuple(timedelta(seconds=seconds) for seconds in (5, 30, 120, 420))
+UNSENT_PART_MAX_AGE = timedelta(minutes=30)  # from the creation of its message
+UNPROMPTED_PER_HOUR = 6
+UNPROMPTED_PER_DAY = 30
+REPLY_IMAGES_MAX_BYTES = 20 * 1024 * 1024  # all images of one reply together
+REPLY_IMAGES_TIME = timedelta(seconds=60)  # to wait for the turn and to read them
+IDEMPOTENCY_KEY_PATTERN = r"[A-Za-z0-9_-]{8,64}"
+
+# The sign on a message that the Supervisor has
+SEEN_SIGN_RETRY_DELAYS = (timedelta(seconds=5), timedelta(seconds=30))
+SEEN_SIGN_LONGEST_WAIT = timedelta(minutes=5)  # When the channel asks for more, the sign is given up.
+
+# Links
+LINK_CODE_PREFIX = "link-"
+LINK_CODE_CHARS = 8
+LINK_CODE_EXPIRY = timedelta(minutes=10)
+LINK_CODES_PER_USER_PER_HOUR = 10
+LINK_ATTEMPT_WINDOW = timedelta(minutes=10)
+LINK_ATTEMPTS_PER_SENDER = 5
+LINK_ATTEMPTS_PER_FACTORY = 30
+
+# Confirmations and clean-up
+ACCEPTED_YES_PATTERN = r"\s*[Yy][Ee][Ss][.!]?\s*"  # the whole message
+ACTION_MAX_CHARS = 200
+TARGET_MAX_CHARS = 300
+CONFIRMATION_MAX_AGE = timedelta(minutes=10)
+CLAIM_DEADLINE = timedelta(minutes=30)  # after the "yes"
+RETENTION = timedelta(days=30)  # from the creation of the row

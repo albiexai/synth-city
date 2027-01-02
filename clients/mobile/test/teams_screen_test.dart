@@ -3,11 +3,15 @@ import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:synth_mobile/blue_hour.dart';
 import 'package:synth_mobile/factory_client.dart';
 import 'package:synth_mobile/read_components.dart';
 import 'package:synth_mobile/relative_time.dart' show compactLocalTime;
+import 'package:synth_mobile/supervisor_card.dart' show PhoneControl;
+import 'package:synth_mobile/supervisor_launch.dart' show SupervisorLaunchButton;
+import 'package:synth_mobile/terminal_screen.dart';
 import 'package:synth_mobile/teams_screen.dart';
 
 import 'factory_fixture.dart' show fixture;
@@ -24,9 +28,18 @@ const _next = '2001-02-03T09:00:00+05:30';
 final class _Wire implements FactoryTransport {
   final replies = Queue<FutureOr<FactoryResponse>>();
   final visits = <Uri>[];
+  final consoleVisits = <String>[];
+  // Supervisor session reads have their own replies. The default is no session.
+  final consoles = Queue<FactoryResponse>();
 
   @override
   Future<FactoryResponse> request(Uri uri, {String? session, Map<String, Object?>? post}) async {
+    if (uri.path.startsWith('/api/v1/supervisor-sessions')) {
+      consoleVisits.add('${uri.path}?${uri.query}');
+      return consoles.isEmpty
+          ? FactoryResponse(200, utf8.encode('[]'))
+          : consoles.removeFirst();
+    }
     visits.add(uri);
     return replies.removeFirst();
   }
@@ -120,10 +133,14 @@ Future<void> _open(
   VoidCallback? onAuth,
   double textScale = 1,
   ThemeData? theme,
+  bool control = false,
 }) async {
   final client = FactoryClient(transport: wire, now: t.binding.clock.now);
+  Widget phone(Widget app) => control
+      ? PhoneControl(allowed: true, signInAgain: () {}, child: app)
+      : app;
   await t.pumpWidget(
-    MaterialApp(
+    phone(MaterialApp(
       theme: theme,
       builder: (context, child) => MediaQuery(
         data: MediaQuery.of(
@@ -152,7 +169,7 @@ Future<void> _open(
           ),
         ),
       ),
-    ),
+    )),
   );
   await t.tap(find.text('Open roster'));
   await t.pump();
@@ -412,6 +429,14 @@ void main() {
     expect(find.text(stale), findsOneWidget);
     expect(find.text('Check-in: Healthy'), findsOneWidget);
     expect(wire.visits.map((u) => u.path), [_path, '$_path/1/summary', '$_path/1']);
+  });
+
+  testWidgets('a team page offers to launch a Supervisor for its team', (t) async {
+    final wire = _Wire()..replies.addAll([_roster, _summary(2, _observation())]);
+    await _open(t, wire, control: true);
+    await _detail(t, 2);
+    expect(t.widget<SupervisorLaunchButton>(find.byType(SupervisorLaunchButton)).teamId, 2);
+    expect(find.text('Launch Supervisor'), findsOneWidget);
   });
 
   testWidgets('one selected summary drives the campaign headline and Supervisor', (t) async {
@@ -1016,4 +1041,125 @@ void main() {
       },
     );
   }
+
+  Map<String, Object?> console([Map<String, Object?> changes = const {}]) => {
+    'id': 7,
+    'actor_id': 3,
+    'preset_id': 1,
+    'state': 'running',
+    'my_role': 'type',
+    ...changes,
+  };
+  FactoryResponse answer(Object? body, [int status = 200]) =>
+      FactoryResponse(status, utf8.encode(jsonEncode(body)));
+
+  Future<_Wire> openTeam(
+    WidgetTester t,
+    List<FactoryResponse> consoles, {
+    VoidCallback? onAuth,
+  }) async {
+    final wire = _Wire()
+      ..replies.addAll([_roster, _summary(1, _observation())])
+      ..consoles.addAll(consoles);
+    await _open(t, wire, onAuth: onAuth);
+    await _detail(t, 1);
+    return wire;
+  }
+
+  for (final (role, shown) in [('type', 'Owner'), ('watch', 'Watch only')]) {
+    testWidgets('shows the Supervisor session of a $role role', (t) async {
+      final waiting = {
+        'waiting_input': {'reason': 'question', 'since': '2026-12-23T10:00:00'},
+      };
+      await openTeam(t, [
+        answer([console({'my_role': role})]),
+        answer(console({'my_role': role, ...waiting})),
+      ]);
+
+      expect(find.text('State: Running'), findsOneWidget);
+      expect(find.text('Role: $shown'), findsOneWidget);
+      expect(find.text('Waiting for input · question'), findsOneWidget);
+      final since = compactLocalTime(
+        t.element(find.text('State: Running')),
+        DateTime.utc(2026, 12, 23, 10),
+      );
+      expect(find.text('Since $since'), findsOneWidget);
+    });
+  }
+
+  for (final (state, offered) in [('running', 1), ('stopped', 0)]) {
+    testWidgets('a $state session offers $offered terminal to watch', (t) async {
+      const privacy = MethodChannel('synth_mobile/privacy');
+      final messenger = t.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(privacy, (_) async => true);
+      addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
+      final wire = await openTeam(t, [
+        answer([console({'state': state})]),
+        answer(console({'state': state})),
+      ]);
+
+      expect(find.text('Watch terminal'), findsNWidgets(offered));
+      if (offered == 0) return;
+      await t.ensureVisible(find.text('Watch terminal'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Watch terminal'));
+      await t.pumpAndSettle();
+      expect(find.byType(TerminalScreen), findsOneWidget);
+      // The watch asks for the session that this page shows.
+      expect(
+        wire.consoleVisits,
+        contains('/api/v1/supervisor-sessions/7/terminal-ticket?purpose=watch'),
+      );
+    });
+  }
+
+  for (final (name, reply, title, message) in [
+    (
+      'sign-in is off',
+      answer({'detail': 'supervisor_sessions_require_signin'}, 409),
+      'Supervisor sessions need sign-in',
+      'Turn on sign-in on the controller. Then sign in on this phone.',
+    ),
+    (
+      'the read fails',
+      answer(null, 503),
+      'Supervisor session unavailable',
+      'Refresh to read it again.',
+    ),
+    (
+      'the read is refused',
+      answer({'detail': 'signin_required'}, 403),
+      'Supervisor session unavailable',
+      'Not allowed · signin_required',
+    ),
+    (
+      'there is none',
+      answer(<Object?>[]),
+      'No Supervisor session',
+      'This team has no session that you can see.',
+    ),
+  ]) {
+    testWidgets('keeps the team summary when $name', (t) async {
+      await openTeam(t, [reply]);
+
+      expect(find.text(title), findsOneWidget);
+      expect(find.text(message), findsOneWidget);
+      expect(find.text('Check-in: Healthy'), findsOneWidget);
+    });
+  }
+
+  testWidgets('a 401 from the session read asks for sign-in', (t) async {
+    var asked = 0;
+    await openTeam(t, [answer(null, 401)], onAuth: () => asked++);
+
+    expect(asked, 1);
+    expect(find.text('Check-in: Healthy'), findsNothing);
+  });
+
+  testWidgets('a rate limit on the session read pauses reads', (t) async {
+    await openTeam(t, [answer(null, 429)]);
+
+    expect(find.text('Reads paused'), findsOneWidget);
+    expect(find.text('Supervisor session unavailable'), findsNothing);
+  });
 }

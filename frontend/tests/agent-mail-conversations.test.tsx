@@ -30,6 +30,8 @@ vi.mock('@/features/agent-mail/api', async (importOriginal) => {
 })
 import { fetchAgentMailAuthenticationStatus, fetchAgentMailInstallStatus, fetchAgentMailMessages, fetchAgentMailTeam, fetchAgentMailThread } from '@/features/agent-mail/api'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 function member(id: number, name: string, overrides: Partial<MailMemberResponse> = {}): MailMemberResponse {
   return {
     id, display_name: name, participant_kind: 'team_slot', team_preset_name: 'alpha', status: 'connected',

@@ -8,6 +8,8 @@ import { fetchDeliveryPolicyHistory, updateTeamGithubDeliveryPolicy } from '../s
 import { ApiHttpError } from '../src/lib/api'
 import type { DeliveryPolicy, DeliveryPolicyEvent, TeamGithubScope } from '../src/types/agentTeams'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 // #1345 (part B1 of #1297): the editor for the required checks of the delivery policy.
 vi.mock('../src/features/agent-teams/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/features/agent-teams/api')>()),

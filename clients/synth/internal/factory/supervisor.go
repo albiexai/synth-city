@@ -101,6 +101,8 @@ type SupervisorSession struct {
 	Provider, Model string
 	WaitingReason   string // set only while the session waits for input
 	WaitingSince    time.Time
+	PermissionMode  string // empty from a controller before 4.7
+	CanRestart      bool   // the controller's hint: the owner may restart it
 }
 
 type sessionRow struct {
@@ -110,6 +112,8 @@ type sessionRow struct {
 	Role     string `json:"my_role"`
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
+	Mode     string `json:"permission_mode"`
+	Restart  bool   `json:"can_restart"`
 	Waiting  *struct {
 		Reason string `json:"reason"`
 		Since  string `json:"since"`
@@ -120,7 +124,8 @@ func (r sessionRow) session() (SupervisorSession, error) {
 	if r.ID <= 0 || r.PresetID <= 0 || r.State == "" || r.Role != "type" && r.Role != "watch" {
 		return SupervisorSession{}, ErrSupervisorSessions
 	}
-	s := SupervisorSession{ID: r.ID, PresetID: r.PresetID, State: Plain(r.State), Role: r.Role, Provider: Plain(r.Provider), Model: Plain(r.Model)}
+	s := SupervisorSession{ID: r.ID, PresetID: r.PresetID, State: Plain(r.State), Role: r.Role, Provider: Plain(r.Provider), Model: Plain(r.Model),
+		PermissionMode: Plain(r.Mode), CanRestart: r.Restart}
 	if r.Waiting != nil {
 		if s.WaitingSince = controllerUTC(r.Waiting.Since); s.WaitingSince.IsZero() {
 			return SupervisorSession{}, ErrSupervisorSessions
@@ -134,7 +139,7 @@ const supervisorSessionsPath = "/api/v1/supervisor-sessions"
 
 // SupervisorSessions reads the sessions the user may see, each with the user's role.
 // Consoles belong to signed-in users. With no stored session for this origin, or when
-// the controller answers 409 because sign-in is off, there are none and the screen
+// a v4.6 controller answers 409 because sign-in is off, there are none and the screen
 // stays as it is without sign-in.
 func (c *Client) SupervisorSessions(ctx context.Context) ([]SupervisorSession, error) {
 	if _, found, err := c.sessions.Load(c.origin); err != nil || !found {
@@ -216,6 +221,10 @@ var supervisorRefusals = map[string]string{
 	"supervisor_session_not_owner":       "Only the owner can do this · This Supervisor belongs to another user.",
 	"supervisor_sessions_require_signin": "Supervisor sessions need sign-in · This factory runs without sign-in.",
 	"signin_required":                    "Sign in needed · Your sign-in ended. Sign in again to use your Supervisor.",
+
+	"supervisor_permission_mode_not_allowed": "The factory does not allow that permission mode · Launch with another mode, or ask an admin.",
+	"supervisor_end_unproven":                "The old process may still run · Wait for the factory to check it, then try again.",
+	"supervisor_restart_unbound":             "The team is no longer tied to this Supervisor · Press L to launch again.",
 }
 
 func init() {
@@ -240,6 +249,7 @@ type SupervisorLaunch struct {
 	PresetID, ScopeID      int64
 	Provider, Model        string
 	Effort                 string
+	PermissionMode         string // empty leaves the factory default
 	ConfirmExternalStopped bool
 }
 
@@ -259,6 +269,7 @@ type SupervisorChoice struct{ Value, Label string }
 type SupervisorOptions struct {
 	Models, Efforts             []SupervisorChoice
 	DefaultModel, DefaultEffort string
+	Modes                       []string // the permission modes the factory allows, the default first
 }
 
 // Launch and restart answer with the new session, which only needs its ID here.
@@ -281,8 +292,9 @@ func (c *Client) LaunchSupervisor(ctx context.Context, req SupervisorLaunch) (in
 		Provider  string `json:"provider"`
 		Model     string `json:"model,omitempty"`
 		Effort    string `json:"effort,omitempty"`
+		Mode      string `json:"permission_mode,omitempty"`
 		Confirmed bool   `json:"confirm_external_stopped"`
-	}{req.PresetID, req.ScopeID, req.Provider, req.Model, req.Effort, req.ConfirmExternalStopped}
+	}{req.PresetID, req.ScopeID, req.Provider, req.Model, req.Effort, req.PermissionMode, req.ConfirmExternalStopped}
 	raw, _, err := c.postJSON(ctx, supervisorSessionsPath, body, true)
 	if err != nil {
 		return 0, err
@@ -290,13 +302,22 @@ func (c *Client) LaunchSupervisor(ctx context.Context, req SupervisorLaunch) (in
 	return supervisorSessionID(raw)
 }
 
-// StopSupervisor stops one of the user's Supervisors.
-func (c *Client) StopSupervisor(ctx context.Context, id int64) error {
+// StopSupervisor asks to stop one of the user's Supervisors and returns the state in the
+// answer. An accepted request can leave the Supervisor "stopping", so only the state says
+// that it stopped. It is empty when the answer has no readable state.
+func (c *Client) StopSupervisor(ctx context.Context, id int64) (string, error) {
 	if id <= 0 {
-		return errors.New("Supervisor session ID must be positive")
+		return "", errors.New("Supervisor session ID must be positive")
 	}
-	_, _, err := c.postJSON(ctx, fmt.Sprintf("%s/%d/stop", supervisorSessionsPath, id), struct{}{}, true)
-	return err
+	raw, _, err := c.postJSON(ctx, fmt.Sprintf("%s/%d/stop", supervisorSessionsPath, id), struct{}{}, true)
+	if err != nil {
+		return "", err
+	}
+	var view struct{ State string }
+	if json.Unmarshal(raw, &view) != nil {
+		return "", nil
+	}
+	return view.State, nil
 }
 
 // RestartSupervisor stops and launches again. Mode is plain or resume. It returns the new session ID.
@@ -382,8 +403,9 @@ func (c *Client) teamLaunchOptions(ctx context.Context, presetID int64, provider
 		return
 	}
 	var team struct {
-		DefaultModel  *string `json:"default_model"`
-		DefaultEffort *string `json:"default_effort"`
+		DefaultModel  *string  `json:"default_model"`
+		DefaultEffort *string  `json:"default_effort"`
+		Modes         []string `json:"permission_modes"`
 		TeamModels    *[]struct {
 			Model      string
 			SlotNames  []string `json:"slot_names"`
@@ -406,6 +428,11 @@ func (c *Client) teamLaunchOptions(ctx context.Context, presetID int64, provider
 		models = append(models, SupervisorChoice{Value: m.Model, Label: m.Model + " (" + strings.Join(names, ", ") + ")"})
 	}
 	o.Models = models
+	for _, mode := range team.Modes {
+		if mode = Plain(mode); mode != "" {
+			o.Modes = append(o.Modes, mode)
+		}
+	}
 	if team.DefaultModel != nil {
 		o.DefaultModel = Plain(*team.DefaultModel)
 	}

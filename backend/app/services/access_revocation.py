@@ -20,7 +20,7 @@ from app.services.bridge_terminal_tokens import (
     ActorTicketPrincipal, MailTicketPrincipal, TerminalGrant, TerminalPrincipal, TicketPrincipal,
 )
 from app.services.team_targets import team_for
-from app.services.user_sessions import _utc_now, session_is_idle
+from app.services.user_sessions import SESSION_END_COLUMNS, _utc_now, session_has_ended
 
 logger = logging.getLogger(__name__)
 AUTHORITY_ENDED = 4401
@@ -31,12 +31,14 @@ _PENDING = "terminal_authority_rechecks"
 async def _user_session(db: AsyncSession, principal: TicketPrincipal):
     now = _utc_now()
     row = (await db.execute(
-        select(UserSession, FactoryUser.role).join(FactoryUser, FactoryUser.id == UserSession.user_id).where(
+        select(FactoryUser.role, *SESSION_END_COLUMNS).join(UserSession, UserSession.user_id == FactoryUser.id).where(
             UserSession.id == principal.session_id, UserSession.user_id == principal.user_id,
-            UserSession.revoked_at.is_(None), UserSession.expires_at > now, FactoryUser.removed_at.is_(None),
+            FactoryUser.removed_at.is_(None),
         )
     )).one_or_none()
-    if row is None or session_is_idle(row[0].client, row[0].last_used_at, now):
+    if row is None:
+        return None
+    if session_has_ended(row, now):
         return None
     return row
 
@@ -165,7 +167,7 @@ async def _close(conn: LiveConnection) -> bool:
 async def _set_deadline(conn: LiveConnection, principal: TicketPrincipal) -> None:
     async with database.AsyncSessionLocal() as db:
         row = await _user_session(db, principal)
-        expires_at = row[0].expires_at if row is not None else None
+        expires_at = row.expires_at if row is not None else None
     if expires_at is None:
         await _close(conn)
     elif _connections.get(conn.connection_id) is conn:
@@ -183,15 +185,13 @@ async def connection_allowed(conn: LiveConnection) -> bool:
 
 async def terminal_grant_allowed(grant: TerminalGrant, pane_pid: int | None) -> bool:
     principal = grant.principal
+    if principal is None:
+        return False
     if grant.supervisor_session_id is not None:
-        if principal is None:
-            return False
         async with database.AsyncSessionLocal() as db:
             return await still_allowed(db, principal, target=grant.target, pane_pid=pane_pid, pane_proc_start=None,
                                        interactive=grant.purpose == "interactive",
                                        supervisor_session_id=grant.supervisor_session_id)
-    if principal is None:
-        return True
     if not isinstance(principal, TicketPrincipal):
         return False
     if principal.emergency_key:

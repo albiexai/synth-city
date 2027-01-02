@@ -2,10 +2,13 @@
 import os
 from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database import get_db
 from app.services.codex_plan_service import CodexPlanService
 from app.services.plan_service import PlanService
+from app.services.supervisor_sessions.private_folders import supervisor_checkouts, supervisor_project_folders
 from app.utils.path_utils import get_claude_plans_dir, get_user_home
 from app.api.v1.harness_scope import current_scope
 from app.models.schemas import (
@@ -37,6 +40,16 @@ def _claude_plans_dir(project_path: Optional[str]) -> Path:
     return plans_dir
 
 
+async def _codex(db: AsyncSession) -> CodexPlanService:
+    """The Codex plans without the threads of factory-launched Supervisors."""
+    return CodexPlanService(supervisor_checkouts=await supervisor_checkouts(db))
+
+
+async def _supervisor_slugs(db: AsyncSession) -> frozenset[str]:
+    """The Claude plans of factory-launched Supervisors. No answer shows them."""
+    return PlanService.supervisor_slugs(await supervisor_project_folders(db))
+
+
 def _validate_provider(provider: str) -> str:
     if provider not in PLAN_PROVIDERS:
         raise HTTPException(
@@ -56,17 +69,18 @@ def _validate_provider(provider: str) -> str:
 async def list_plans(
     project_path: Optional[str] = Query(None, description="Active project path for settings resolution"),
     provider: str = Query("claude-code", description="Agent provider id"),
+    db: AsyncSession = Depends(get_db),
 ):
     """List all plan files sorted by modification time (newest first)."""
     try:
         provider = _validate_provider(provider)
         if provider == "codex-cli":
-            codex = CodexPlanService()
+            codex = await _codex(db)
             plans = codex.list_plans(project_path)
             data_dir = codex.codex_home
         else:
             plans_dir = _claude_plans_dir(project_path)
-            plans = PlanService.list_plans(plans_dir)
+            plans = PlanService.list_plans(plans_dir, hidden=await _supervisor_slugs(db))
             # Judge readability by the home's own plans folder only, never by a configured one (see _claude_plans_dir).
             # The folder handed on is the home's own, not plans_dir: plans_dir can come from the request.
             home_plans = get_claude_plans_dir()
@@ -82,15 +96,16 @@ async def list_plans(
 async def get_plan_stats(
     project_path: Optional[str] = Query(None, description="Active project path"),
     provider: str = Query("claude-code", description="Agent provider id"),
+    db: AsyncSession = Depends(get_db),
 ):
     """Get plan statistics for dashboard."""
     try:
         provider = _validate_provider(provider)
         if provider == "codex-cli":
-            return CodexPlanService().get_plan_stats(project_path)
+            return (await _codex(db)).get_plan_stats(project_path)
 
         plans_dir = _claude_plans_dir(project_path)
-        return PlanService.get_plan_stats(plans_dir)
+        return PlanService.get_plan_stats(plans_dir, hidden=await _supervisor_slugs(db))
     except HTTPException:
         raise
     except Exception as e:
@@ -102,15 +117,16 @@ async def search_plans(
     q: str = Query(..., min_length=1, description="Search query"),
     project_path: Optional[str] = Query(None, description="Active project path"),
     provider: str = Query("claude-code", description="Agent provider id"),
+    db: AsyncSession = Depends(get_db),
 ):
     """Search plans by title and content."""
     try:
         provider = _validate_provider(provider)
         if provider == "codex-cli":
-            results = CodexPlanService().search_plans(q, project_path)
+            results = (await _codex(db)).search_plans(q, project_path)
         else:
             plans_dir = _claude_plans_dir(project_path)
-            results = PlanService.search_plans(plans_dir, q)
+            results = PlanService.search_plans(plans_dir, q, hidden=await _supervisor_slugs(db))
         return {"results": results, "query": q, "total": len(results)}
     except HTTPException:
         raise
@@ -123,15 +139,16 @@ async def get_plan_detail(
     filename: str,
     project_path: Optional[str] = Query(None, description="Active project path"),
     provider: str = Query("claude-code", description="Agent provider id"),
+    db: AsyncSession = Depends(get_db),
 ):
     """Get full plan detail with linked sessions."""
     try:
         provider = _validate_provider(provider)
         if provider == "codex-cli":
-            plan_data = CodexPlanService().get_plan(filename, project_path)
+            plan_data = (await _codex(db)).get_plan(filename, project_path)
         else:
             plans_dir = _claude_plans_dir(project_path)
-            plan_data = PlanService.get_plan(plans_dir, filename)
+            plan_data = PlanService.get_plan(plans_dir, filename, hidden=await _supervisor_slugs(db))
 
         if not plan_data:
             raise HTTPException(status_code=404, detail="Plan not found")

@@ -8,6 +8,10 @@ import 'navigation_controls.dart';
 import 'read_components.dart';
 import 'read_scaffold.dart';
 import 'relative_time.dart';
+import 'supervisor_actions.dart';
+import 'supervisor_card.dart';
+import 'supervisor_launch.dart';
+import 'supervisor_screen.dart';
 import 'terminal_screen.dart';
 import 'visible_refresh.dart';
 import 'work_screens.dart' show openWorkItem;
@@ -75,7 +79,7 @@ class TeamsScreen extends StatelessWidget {
     Navigator.of(context).push<void>(
       mobileRoute(
         context,
-        (context) => _TeamReadPage<TeamSummary>(
+        (context) => _TeamReadPage<({TeamSummary summary, SupervisorLook session})>(
           title: team.name,
           skeletonShape: ReadSkeletonShape.detail,
           resource: 'team summary',
@@ -85,8 +89,11 @@ class TeamsScreen extends StatelessWidget {
           onSignInRequired: onSignInRequired,
           client: client,
           origin: origin,
-          read: () => client.teamSummary(origin, team.id),
-          heading: (summary, blocked) => Column(
+          read: () async => (
+            summary: await client.teamSummary(origin, team.id),
+            session: await lookAtSupervisor(client, origin, team.id),
+          ),
+          heading: (value, blocked) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
@@ -94,11 +101,13 @@ class TeamsScreen extends StatelessWidget {
                 style: Theme.of(context).textTheme.labelMedium,
               ),
               const SizedBox(height: 8),
-              if (summary != null || blocked)
+              if (value != null || blocked)
                 _TeamAttention(
                   team: team,
-                  preview: summary?.attentionPreview ?? AttentionPreview.unknown,
-                  blocked: blocked && summary != null,
+                  preview:
+                      value?.summary.attentionPreview ??
+                      AttentionPreview.unknown,
+                  blocked: blocked && value != null,
                   clock: client.now,
                   onOpenItem: (id) => openWorkItem(
                     context,
@@ -117,17 +126,45 @@ class TeamsScreen extends StatelessWidget {
               ),
             ],
           ),
-          content: (value, _) => SliverToBoxAdapter(
+          content: (value, refresh) => SliverToBoxAdapter(
             child: value == null
                 ? null
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (value.activeCampaign case final progress?)
+                      if (value.summary.activeCampaign case final progress?)
                         CampaignHeadline(progress: progress),
                       _SupervisorDetails(
-                        observation: value.supervisor,
+                        observation: value.summary.supervisor,
                         clock: client.now,
+                      ),
+                      const SizedBox(height: 10),
+                      SupervisorCard(
+                        look: value.session,
+                        onWatch: (session) => openSupervisorWatch(
+                          context,
+                          client: client,
+                          origin: origin,
+                          session: session,
+                          onSignInRequired: onSignInRequired,
+                        ),
+                        actions: (session) => SupervisorActions(
+                          // A restart makes a new session of the same actor.
+                          key: ValueKey(session.actorId),
+                          session: session,
+                          client: client,
+                          origin: origin,
+                          onChanged: refresh,
+                          onSignInRequired: onSignInRequired,
+                        ),
+                      ),
+                      SupervisorLaunchButton(
+                        client: client,
+                        origin: origin,
+                        teamId: team.id,
+                        session: value.session.session,
+                        onChanged: refresh,
+                        onSignInRequired: onSignInRequired,
                       ),
                     ],
                   ),

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -73,6 +75,7 @@ type reader interface {
 	TeamMembers(context.Context, int64) ([]factory.TeamMember, error)
 	TeamSummary(context.Context, int64, func() time.Time) (factory.TeamSummary, error)
 	Campaigns(context.Context, int64) ([]factory.CampaignProgress, error)
+	CampaignChains(context.Context, int64) ([]factory.Chain, error)
 	SearchIssue(context.Context, factory.Query, int64) ([]factory.Work, error)
 	AgentPanes(context.Context, int64) ([]factory.AgentPane, error)
 	Inbox(context.Context, int64) (factory.Inbox, error)
@@ -140,6 +143,9 @@ type returnPoint struct {
 	details bool // the Details pane was open before the jump
 	full    bool // a pane filled the screen before the jump
 	focus   int  // the pane that had focus, or focusList
+	// A jump from the campaign page keeps the page, and all the panes of the board.
+	page  *campaignPanel
+	panes paneSet
 }
 
 type bookmark struct {
@@ -173,6 +179,7 @@ type model struct {
 	tokenNotice          tokenNoticer
 	tokenSaid            bool // the "token is ignored" notice was shown in this run
 	signIn               *signInPanel
+	redeeming            sync.RWMutex // held while a local code is redeemed
 	account              string
 	inbox                *inboxPanel
 	supervisor           *supervisorPanel
@@ -512,6 +519,9 @@ func (m *model) back(now time.Time) tea.Cmd {
 		rp := m.returns[n-1]
 		m.returns[n-1] = returnPoint{}
 		m.returns = m.returns[:n-1]
+		if rp.page != nil {
+			return m.backToCampaigns(rp, now)
+		}
 		m.selected = rp.sel
 		m.paneScroll = [paneKinds]int{}
 		if rp.overlay {
@@ -665,7 +675,7 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 		return m.overviewKey(key, now)
 	}
 	if m.campaigns != nil {
-		return m.campaignKey(key)
+		return m.campaignKey(key, now)
 	}
 	if m.inbox != nil && !m.overlayHidden {
 		return m.inboxKey(key, now)
@@ -736,7 +746,9 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 			return m.openOverview(now)
 		}
 	case "p":
-		m.campaigns = &campaignPanel{team: m.query.Team}
+		// A new page ends the way back to an old one. The way back to Needs you or find stays.
+		m.returns = slices.DeleteFunc(m.returns, func(rp returnPoint) bool { return rp.page != nil })
+		m.campaigns = &campaignPanel{team: m.query.Team, name: m.teamName}
 		return m.readCampaigns()
 	case "i", "o", "y":
 		if key == "i" && !m.follow {
@@ -798,6 +810,12 @@ func (m *model) keyPress(key string, now time.Time) tea.Cmd {
 		}
 		// d and Enter show or hide the Details pane.
 		if m.panes.open[paneDetails] {
+			if i := m.campaignReturn(); i >= 0 {
+				rp := m.returns[i]
+				clear(m.returns[i:])
+				m.returns = m.returns[:i]
+				return m.backToCampaigns(rp, now)
+			}
 			m.closeDetails()
 			return nil
 		}
@@ -894,6 +912,7 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 		}
 	} else if m.campaigns != nil {
 		earliest(m.campaigns.due)
+		earliest(age(m.campaigns.lastGood, now).next) // the page shows the age of its reading
 	} else if !m.help && m.issue == nil {
 		_, seen := m.displayRead()
 		earliest(age(seen, now).next)
@@ -936,7 +955,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.ColorProfileMsg:
 		setColourProfile(lipgloss.Complete(msg.Profile))
 	case tea.PasteMsg:
-		if m.search != nil && !m.overlayHidden {
+		switch p := m.signIn; {
+		case p != nil: // a pasted code must not reach the finder under the panel
+			if p.phase == "local" {
+				p.typed = append(p.typed, []rune(strings.TrimSpace(msg.Content))...)
+			}
+		case m.search != nil && !m.overlayHidden:
 			m.search.typeText(msg.Content)
 		}
 	case tea.KeyPressMsg:
@@ -948,8 +972,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.quitting || m.switchFactory {
 			return m, cmd
 		}
+	case campaignFound:
+		cmd = m.receiveFound(msg, now)
 	case issueLinkNotice:
-		if msg.reader == nil {
+		if msg.reader == nil && m.campaigns != nil {
+			m.campaigns.note = msg.text // the page shows its notices in its footer
+		} else if msg.reader == nil {
 			m.notice(msg.text, now)
 		} else if m.issue == msg.reader {
 			m.issue.linkNotice = msg.text
@@ -968,6 +996,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.receiveComments(msg)
 	case signInStarted:
 		cmd = m.receiveSignInStarted(msg, now)
+	case signInChoice:
+		m.receiveSignInChoice(msg)
 	case signInTick:
 		cmd = m.receiveSignInTick(msg, now)
 	case signInPolled:
@@ -996,7 +1026,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agentDetached:
 		if m.agents == msg.picker {
 			m.agents.err = nil
-			if msg.err != nil {
+			if errors.Is(msg.err, factory.ErrTerminalRefused) {
+				m.agents.err = factory.ErrTerminalRefused // also ends a session, so no "Attach failed"
+			} else if msg.err != nil {
 				m.agents.err = fmt.Errorf("Attach failed: %w", msg.err)
 			}
 		}

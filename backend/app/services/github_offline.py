@@ -99,6 +99,61 @@ class OfflineCampaignClient:
             raise LookupError("Offline campaign backlog unavailable")
         return row
 
+    async def get_repository(self, owner, repo, *, token=None):
+        self._repo(owner, repo)
+        return {"full_name": f"{owner}/{repo}", "default_branch": "main"}
+
+    # What a decision about "blocked by" links asks. The seed has no numbers of repositories and no commits.
+    async def resolve_repository(self, owner, repo, *, token=None, before_request=lambda: None):
+        return None
+
+    async def get_ref(self, owner, repo, head, *, token=None):
+        return {"ref": f"refs/heads/{head}", "object": {"type": "commit", "sha": "0" * 40}}
+
+    async def is_commit_ancestor(self, owner, repo, ancestor, descendant, *, token=None):
+        return True  # a seeded merge is in every branch
+
+    async def get_pull(self, owner, repo, number, *, token=None):
+        return {}  # no clear answer: the seed has no pull requests
+
+    async def label_exists(self, owner, repo, name):
+        # The seed lists no labels of its own: a label exists when a seeded issue carries it.
+        return bool(await self.list_label_issues(owner, repo, name))
+
+    async def list_label_issues(self, owner, repo, label):
+        wanted = label.casefold()  # GitHub ignores the case of a label's name
+        return self._backlog(issue for issue in self._repo(owner, repo)["issues"]
+                             if any(row["name"].casefold() == wanted for row in issue.get("labels", [])))
+
+    @staticmethod
+    def _backlog(selected):
+        issues = copy.deepcopy(list(selected))
+        for issue in issues:
+            # Legacy seeds described open backlog issues without an explicit state.
+            issue.setdefault("state", "open")
+            if "blocked_by" in issue:
+                issue["issue_dependencies_summary"] = {"total_blocked_by": len(issue["blocked_by"])}
+        return issues
+
+    async def read_blocked_by(self, owner, repo, numbers):
+        """GraphQL's answer. ``blocked_by`` of a seeded issue names issues of its repository; one without a row stays
+        unknown."""
+        issues = {issue.get("number"): issue for issue in self._backlog(self._repo(owner, repo)["issues"])}
+
+        def node(number):
+            issue = issues.get(number)
+            return issue and {"number": number, "title": issue.get("title"), "state": issue["state"],
+                              "stateReason": issue.get("state_reason"),
+                              "repository": {"databaseId": None, "nameWithOwner": f"{owner}/{repo}"}}
+
+        def answer(number):
+            blockers = issues[number].get("blocked_by", [])
+            return {"number": number, "issueDependenciesSummary": {"totalBlockedBy": len(blockers)},
+                    "blockedBy": {"totalCount": len(blockers), "pageInfo": {"hasNextPage": False},
+                                  "nodes": [node(blocker) for blocker in blockers]}}
+
+        return {number: answer(number) if number in issues else None for number in numbers}
+
     async def list_milestones(self, owner, repo):
         return copy.deepcopy(self._repo(owner, repo)["milestones"])
 
@@ -109,9 +164,5 @@ class OfflineCampaignClient:
         raise LookupError("Offline campaign issue unavailable")
 
     async def list_milestone_issues(self, owner, repo, milestone):
-        issues = copy.deepcopy([issue for issue in self._repo(owner, repo)["issues"]
-                                if issue.get("milestone", {}).get("number") == milestone])
-        for issue in issues:
-            # Legacy seeds described open backlog issues without an explicit state.
-            issue.setdefault("state", "open")
-        return issues
+        return self._backlog(issue for issue in self._repo(owner, repo)["issues"]
+                             if issue.get("milestone", {}).get("number") == milestone)

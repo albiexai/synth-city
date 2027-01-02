@@ -1,5 +1,6 @@
 import type { Page, Route } from '@playwright/test'
 import { expect, test } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 // #1800 (#1647 part 6): the three states of the Overview, one after the other, at desktop and phone width. The page answers three
 // questions: is anything waiting for me, is anything broken, what is each team doing. Each test serves the page the real answers of
@@ -13,7 +14,7 @@ type Json = Record<string, unknown>
 const VIEWPORTS = [{ name: 'desktop', width: 1440, height: 900 }, { name: 'phone', width: 390, height: 844 }] as const
 
 async function read(page: Page, path: string): Promise<Json> {
-  const response = await page.request.get(path)
+  const response = await page.request.get(path, AS_ADMIN)
   expect(response.ok(), `GET ${path}`).toBe(true)
   return await response.json() as Json
 }
@@ -51,7 +52,8 @@ async function serve(page: Page, state: { running: boolean; clear: boolean; find
   for (const { id } of presets) {
     const summary = await read(page, `/api/v1/agent-teams/presets/${id}/summary`)
     if (state.clear) {
-      Object.assign(summary, { human_actions: [], attention: [], waiting_input: [], reminder_attention: [], required_ci_unreadable: [] })
+      Object.assign(summary, { human_actions: [], attention: [], waiting_input: [], reminder_attention: [], required_ci_unreadable: [],
+        dependency_problems: [], dependency_problem_count: 0 })
       const supervisor = summary.supervisor_observation as Json | null
       if (supervisor) supervisor.attention = null
     }
@@ -142,4 +144,36 @@ test('@active problems: a stopped scheduler shows in the status line, an operati
     await expect(main.getByText('Scheduler stopped: normal intake is blocked.')).toBeVisible()
     await expect(page.locator('#automation-details > summary')).toBeFocused()
   })
+})
+
+// #2683: the longest count text, with names that cannot break, on the team row and on the team page's card.
+test('@active the exact count and its notes fit on the row and the card', async ({ page }) => {
+  const missing = `milestone '${'release-with-a-long-name-'.repeat(3)}v4.7'`
+  const unread = `example-org/${'a-repository-with-a-long-name-'.repeat(2)}end`
+  const presets = (await read(page, '/api/v1/agent-teams/presets')).presets as { id: number }[]
+  const id = presets[0].id
+  const summary = await read(page, `/api/v1/agent-teams/presets/${id}/summary`)
+  const observed = '2026-01-02T12:00:00Z'
+  summary.campaign = {
+    ...(summary.campaign as Json), campaign_status: 'active', backlog_state: 'backlog unavailable',
+    in_scope_count: null, not_started_count: null, backlog_note: 'not_found', backlog_observed_at: observed,
+    counts: { done: 12, under_way: 2, attention: 1, held_or_queued: 3, not_started: 22, total: 40 },
+    uncertain_closed_count: 3,
+    backlog_repositories: [
+      { scope_id: 1, repository: 'example-org/sample-app', state: 'not_found', missing, observed_at: observed },
+      { scope_id: 2, repository: unread, state: 'unread', observed_at: null },
+    ],
+  }
+  await page.route(new RegExp(`/api/v1/agent-teams/presets/${id}/summary(\\?|$)`), answer(summary))
+  const words = new RegExp(
+    `12 of 40 done, as of .*Jan.*, without ${unread} · ${missing} no longer exists · 3 closed issues could not be matched`)
+  await atEachWidth(page, 'Exact count row', async () => {
+    await expect(page.locator('main').getByText(words)).toBeVisible()
+  })
+  await page.goto(`/teams/${id}`)
+  await page.getByRole('tab', { name: 'Members' }).click()
+  const card = page.getByRole('article', { name: /^Progress:/ })
+  await expect(card.getByText(words)).toBeVisible()
+  await expect(card.getByRole('img')).toBeVisible()
+  await expectNoSidewaysScroll(page)
 })

@@ -2,10 +2,11 @@ import { randomBytes } from 'crypto'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { defineConfig, devices } from '@playwright/test'
+import type { Person } from './e2e/support/person'
 import { resolvePorts } from './e2e/support/ports'
 import { E2E_LOCALE, E2E_TIMEZONE } from './e2e/support/time'
 
-// One isolated Albiex Synth City instance serves the built UI and the API on one origin.
+// The run has one isolated Albiex Synth City instance, which serves the built UI and the API on one origin.
 // scripts/e2e-instance.sh owns its temporary HOME, database and tmux server.
 // Free ports and a run token, chosen once in the main process. Workers load
 // this config again and inherit the values through process.env.
@@ -13,8 +14,7 @@ const ports = await resolvePorts(process.env)
 process.env.E2E_PORT = String(ports.port)
 process.env.E2E_ISOLATION_PORT = String(ports.isolationPort)
 process.env.E2E_RUN_TOKEN ||= randomBytes(16).toString('hex')
-const port = ports.port
-const baseURL = `http://127.0.0.1:${port}`
+const origin = `http://127.0.0.1:${ports.port}`
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 // One seed clock per run, shared by the instance (seed) and the journeys.
@@ -25,7 +25,7 @@ if (!process.env.E2E_SEED_NOW) {
   process.env.E2E_SEED_NOW = now.toISOString()
 }
 
-export default defineConfig({
+export default defineConfig<{ person: Person }>({
   testDir: './e2e',
   fullyParallel: false,
   workers: 1,
@@ -37,27 +37,28 @@ export default defineConfig({
     ? [['list'], ['html', { open: 'never' }], ['json', { outputFile: 'test-results/results.json' }]]
     : [['list']],
   use: {
-    baseURL,
     locale: E2E_LOCALE,
     timezoneId: E2E_TIMEZONE,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     serviceWorkers: 'block',
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  // The page has the session of the seeded admin, unless a spec chooses another person.
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin, person: 'admin' } },
+  ],
   webServer: {
     command: `bash ${path.join(repoRoot, 'scripts', 'e2e-instance.sh')}`,
-    url: `${baseURL}/health`,
+    url: `${origin}/health`,
     reuseExistingServer: !!process.env.E2E_REUSE_INSTANCE,
     timeout: 240_000,
     stdout: 'pipe',
     stderr: 'pipe',
     gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
     env: {
-      E2E_PORT: String(port),
-      E2E_SEED_NOW: process.env.E2E_SEED_NOW,
-      E2E_RUN_TOKEN: process.env.E2E_RUN_TOKEN,
-      E2E_SIGNIN: process.env.E2E_SIGNIN ?? '0',
+      E2E_PORT: String(ports.port),
+      E2E_SEED_NOW: process.env.E2E_SEED_NOW!,
+      E2E_RUN_TOKEN: process.env.E2E_RUN_TOKEN!,
     },
   },
 })

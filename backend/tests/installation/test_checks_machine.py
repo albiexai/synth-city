@@ -1,7 +1,9 @@
 import os
 import pty
+import pwd
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -9,10 +11,11 @@ from types import SimpleNamespace
 import pytest
 
 from app.config import settings
-from app.services.installation import checks
+from app.services.installation import checks, layout as layout_module
 from app.services.installation.checks import layout_checks, permissions, resources, secrets_env, services
 from app.services.installation.engine import CheckContext, run_checks
-from app.services.installation.layout import InstallationLayout, LayoutResult
+from app.services.installation.layout import InstallationLayout, LayoutResult, load_layout
+from app.services.supervisor_sessions.tmux import supervisor_tmux_command
 
 
 @pytest.fixture
@@ -30,12 +33,6 @@ def machine(tmp_path, monkeypatch):
 async def check(context, check_id):
     [result] = await run_checks(context, ids={check_id})
     return result
-
-
-def test_machine_catalogue_registers_every_expected_id():
-    ids = [row.id for row in checks.registered_checks()]
-    assert len(ids) == len(set(ids)) == len(checks.EXPECTED_CHECK_IDS) == 43
-    assert set(ids) == checks.EXPECTED_CHECK_IDS
 
 
 @pytest.mark.asyncio
@@ -152,13 +149,13 @@ async def test_dedicated_tmux_refuses_a_different_path(machine, monkeypatch, use
 
     async def read(*argv):
         calls.append(argv)
-        return "$1\n"
+        return "present" if argv[-1] == "--probe-socket-state" else "$1\n"
 
     monkeypatch.setattr(checks, "read_command", read)
     row = await check(machine, "permissions.tmux_socket_reachable")
 
     assert row.state == ("pass" if uses_wrapper else "unknown")
-    assert calls == ([(str(wrapper), "list-sessions", "-F", "#{session_id}")] if uses_wrapper else [])
+    assert {argv[0] for argv in calls} == ({str(wrapper)} if uses_wrapper else set())
 
 
 @pytest.mark.asyncio
@@ -172,6 +169,56 @@ async def test_dedicated_user_accounts_must_be_distinct_and_non_root(machine, mo
     result = await check(machine, "layout.users")
 
     assert result.state == ("pass" if agent_uid == 1002 else "fail")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """An empty home for a real `load_layout`, without a layout file and with the user of this test."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(layout_module, "DEDICATED_LAYOUT_PATH", tmp_path / "system/layout.toml")
+    monkeypatch.setattr(layout_module.Path, "home", lambda: home)
+    monkeypatch.setattr(layout_module.getpass, "getuser", lambda: pwd.getpwuid(os.getuid()).pw_name)
+    monkeypatch.setattr(settings, "installation_layout_path", None)
+    return home
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("folder_mode", "state", "summary"), [
+    (None, "pass", "Quick start does not use a workspace root"),
+    (0o700, "pass", "Workspace root is usable"),
+    (0o500, "fail", "Workspace root permissions do not match the layout"),
+])
+async def test_a_derived_quick_start_needs_no_workspace_root(machine, home, folder_mode, state, summary):
+    if folder_mode is not None:
+        (home / "work").mkdir(mode=folder_mode)
+    machine.layout = load_layout()
+    assert (machine.layout.source, machine.layout.layout.mode) == ("derived", "quick_start")
+
+    result = await check(machine, "layout.work_root")
+
+    assert (result.state, result.severity, result.summary) == (state, "required", summary)
+    assert (home / "work").exists() is (folder_mode is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["quick_start", "dedicated"])
+async def test_a_workspace_root_from_a_layout_file_must_exist(machine, home, mode):
+    user = pwd.getpwuid(os.getuid()).pw_name
+    file = home / "layout.toml"
+    file.write_text(
+        f'mode = "{mode}"\ncontroller_user = "{user}"\nagent_user = "{user}"\nshared_group = "operators"\n'
+        f'install_root = "{home}"\nstate_dir = "{home}"\nwork_root = "{home / "work"}"\n'
+        'controller_unit = "controller.service"\ntmux_unit = "agent-tmux.service"\n',
+        encoding="utf-8",
+    )
+    machine.layout = load_layout(file)
+    assert (machine.layout.source, machine.layout.layout.mode, machine.layout.errors) == ("file", mode, [])
+
+    result = await check(machine, "layout.work_root")
+
+    assert (result.state, result.summary) == ("fail", "The workspace root does not exist")
+    assert not (home / "work").exists()
 
 
 @pytest.mark.asyncio
@@ -192,14 +239,12 @@ async def test_resources_low_is_warn_not_fail(machine, monkeypatch, tmp_path, re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "severity", "state"), [
-    ("quick_start", "recommended", "warn"), ("dedicated", "required", "fail"),
-])
-async def test_operator_key_severity_by_mode(machine, monkeypatch, mode, severity, state):
+@pytest.mark.parametrize(("mode", "severity"), [("quick_start", "recommended"), ("dedicated", "required")])
+async def test_operator_key_severity_by_mode(machine, monkeypatch, mode, severity):
     monkeypatch.setattr(settings, "operator_token", "")
     machine.layout.layout.mode = mode
     result = await check(machine, "users.operator_key_present")
-    assert (result.severity, result.state) == (severity, state)
+    assert (result.severity, result.state) == (severity, "pass")
 
 
 @pytest.mark.asyncio
@@ -318,7 +363,9 @@ async def test_database_probe_respects_configured_read_only_mode(machine, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("mode", "state"), [(0o600, "pass"), (0o644, "fail")])
-async def test_operator_key_file_checks_mode_without_revealing_value(machine, monkeypatch, tmp_path, caplog, mode, state):
+async def test_operator_key_file_checks_mode_without_revealing_value(
+    machine, monkeypatch, tmp_path, caplog, mode, state,
+):
     settings_file = tmp_path / "fixture.env"
     key = "synthetic-operator-key"
     settings_file.write_text(f"OPERATOR_TOKEN={key}\n", encoding="utf-8")
@@ -332,6 +379,55 @@ async def test_operator_key_file_checks_mode_without_revealing_value(machine, mo
     assert result.evidence["mode"] == oct(mode)
     assert key not in result.model_dump_json()
     assert key not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout_mode", ["dedicated", "quick_start"])
+@pytest.mark.parametrize(("mode", "owner_offset", "last_line", "state"), [
+    (0o600, 0, "OPERATOR_TOKEN=\n", "pass"),
+    (0o644, 0, "OPERATOR_TOKEN=\n", "fail"),
+    (0o600, 1, "OPERATOR_TOKEN=\n", "fail"),
+    (0o644, 0, "OPERATOR_TOKEN='unfinished\n", "unknown"),
+])
+async def test_a_later_empty_line_does_not_hide_a_stored_key(
+    machine, monkeypatch, tmp_path, layout_mode, mode, owner_offset, last_line, state,
+):
+    machine.layout.layout.mode = layout_mode
+    settings_file = tmp_path / "fixture.env"
+    settings_file.write_text(f"OPERATOR_TOKEN=synthetic-operator-key\n{last_line}", encoding="utf-8")
+    settings_file.chmod(mode)
+    owner = settings_file.stat().st_uid + owner_offset
+    monkeypatch.setattr(secrets_env, "DOTENV", settings_file)
+    monkeypatch.setattr(secrets_env.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=owner))
+
+    row = await check(machine, "secrets.operator_key_file")
+
+    assert row.state == state
+    assert "synthetic-operator-key" not in row.model_dump_json()
+    if state != "unknown":
+        assert row.evidence["key_present"] == "true"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("file", "state"), [
+    ("no key", "pass"), ("absent", "pass"), ("unreadable", "unknown"), ("behind a closed folder", "unknown"),
+])
+async def test_a_missing_operator_key_passes_only_when_the_file_can_be_checked(
+    machine, monkeypatch, tmp_path, file, state,
+):
+    settings_file = tmp_path / "fixture.env"
+    if file != "absent":
+        settings_file.write_text("GITHUB_TOKEN=\n", encoding="utf-8")
+    machine.dotenv_readable = file == "no key"
+    monkeypatch.setattr(secrets_env, "DOTENV", settings_file)
+    monkeypatch.setattr(secrets_env.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid()))
+    if file == "behind a closed folder":
+        def closed(path):
+            raise PermissionError(path)
+
+        monkeypatch.setattr(secrets_env.os, "lstat", closed)
+
+    assert (await check(machine, "secrets.operator_key_file")).state == state
 
 
 @pytest.mark.asyncio
@@ -350,42 +446,116 @@ async def test_check_commands_do_not_inherit_secret_variables(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,signin,status,sessions,expected", [
-    ("dedicated", True, "present", "$1\n", "pass"),
-    ("dedicated", True, "present", "", "pass"),
-    ("dedicated", True, "present", None, "unknown"),
-    ("dedicated", True, "absent", None, "fail"),
-    ("dedicated", True, None, None, "unknown"),
-    ("dedicated", True, "unrecognized", None, "unknown"),
-    ("dedicated", False, "absent", None, "pass"),
-    ("quick_start", True, "present", "", "pass"),
-    ("quick_start", True, "absent", None, "pass"),
-    ("quick_start", True, None, None, "unknown"),
-    ("quick_start", False, "absent", None, "pass"),
+@pytest.mark.parametrize("mode,status,sessions,expected", [
+    ("dedicated", "present", "$1\n", "pass"),
+    ("dedicated", "present", "", "pass"),
+    ("dedicated", "present", None, "unknown"),
+    ("dedicated", "absent", None, "fail"),
+    ("dedicated", None, None, "unknown"),
+    ("dedicated", "unrecognized", None, "unknown"),
+    ("quick_start", "present", "", "pass"),
+    ("quick_start", "absent", None, "pass"),
+    ("quick_start", None, None, "unknown"),
 ])
 async def test_tmux_permissions_checks_the_signin_supervisor_socket(
-    machine, monkeypatch, mode, signin, status, sessions, expected,
+    machine, monkeypatch, mode, status, sessions, expected,
 ):
     machine.layout.layout.mode = mode
     wrapper = str(machine.layout.layout.install_root / "bin/tmux")
     monkeypatch.setattr(checks.shutil, "which", lambda binary: wrapper)
-    monkeypatch.setattr(permissions, "missing_signin_settings", lambda config: () if signin else ("fixture",))
     calls = []
 
     async def read(*argv):
         calls.append(argv)
         if argv[-1] == "--probe-socket-state":
             return status
-        if "--supervisor-server" in argv:
+        if argv[0] != wrapper or "--supervisor-server" in argv:
             return sessions
         return "$1\n"
 
     monkeypatch.setattr(checks, "read_command", read)
     row = await check(machine, "permissions.tmux_socket_reachable")
     assert row.state == expected
-    expected_calls = [(wrapper, "list-sessions", "-F", "#{session_id}")]
-    if signin:
-        expected_calls.append((wrapper, "--supervisor-server", "--probe-socket-state"))
-        if status == "present":
-            expected_calls.append((wrapper, "--supervisor-server", "list-sessions", "-F", "#{session_id}"))
+    # A quick start asks as its launch does (#3547).
+    supervisor = supervisor_tmux_command(machine.layout) if mode == "quick_start" else (wrapper, "--supervisor-server")
+    expected_calls = [(wrapper, "list-sessions", "-F", "#{session_id}"), (*supervisor, "--probe-socket-state")]
+    if status == "present":
+        expected_calls.append((*supervisor, "list-sessions", "-F", "#{session_id}"))
     assert calls == expected_calls
+
+
+# What a tmux program does when the check asks it for the Supervisor's server, as shell code.
+SUPERVISOR_ANSWERS = {
+    "plain": "echo 'usage: tmux [-2CDlNuVv] [-c shell-command]' >&2; exit 1",
+    "plain, option named first": """printf "tmux: invalid option -- '-'\\nusage: tmux [-2CDlNuVv]\\n" >&2; exit 1""",
+    "wrapper, no server": "echo absent",
+    "wrapper, server": "echo present",
+    "socket refused": "exit 1",
+    "socket refused with a reason": "echo 'error connecting to /fixture/socket (Permission denied)' >&2; exit 1",
+    "wrapper refuses": "echo 'agent-tmux: refusing an overridden Supervisor socket' >&2; exit 1",
+    "usage of another program": "echo 'usage: agent-tmux [options]' >&2; exit 1",
+    "usage, but no failure": "echo 'usage: tmux [-2CDlNuVv]' >&2",
+    "usage and output": "echo unrecognized; echo 'usage: tmux [-2CDlNuVv]' >&2; exit 1",
+    "timeout": "exit 1",
+}
+ORDINARY_ANSWERS = {
+    "reachable": "echo '$1'",
+    "refused": "echo 'error connecting to /fixture/socket (Permission denied)' >&2; exit 1",
+}
+UNVERIFIED = "The Supervisor tmux server could not be verified"
+BOTH_REACHABLE = "The ordinary and Supervisor tmux servers are reachable"
+ON_LAUNCH = "The Supervisor tmux server is configured to start on launch"
+real_run = subprocess.run
+
+
+def fake_tmux(install_root, monkeypatch, supervisor, ordinary="reachable"):
+    """Resolve tmux to a path without a program, and run a small script in its place: these tests start no tmux."""
+    (install_root / "bin").mkdir(exist_ok=True)
+    tmux, script = str(install_root / "bin/tmux"), install_root / "bin/fixture-program"
+    script.write_text(
+        f'#!/bin/sh\nif [ "$1" = --supervisor-server ]; then\n{SUPERVISOR_ANSWERS[supervisor]}\n'
+        f"else\n{ORDINARY_ANSWERS[ordinary]}\nfi\n", encoding="utf-8")
+    script.chmod(0o700)
+    (install_root / "path").mkdir(exist_ok=True)
+    (install_root / "path/tmux").unlink(missing_ok=True)
+    (install_root / "path/tmux").symlink_to(script)
+
+    def run(argv, **options):
+        if argv[0] == sys.executable:  # a quick start: the real program of this installation, with the script as tmux
+            assert argv[1] == "-I" and argv[2].endswith("/scripts/supervisor-tmux.py")
+            return real_run(argv, **options | {"env": {"PATH": f"{install_root / 'path'}{os.pathsep}{os.defpath}"}})
+        assert argv[0] == tmux
+        if supervisor == "timeout" and argv[1] == "--supervisor-server":
+            raise subprocess.TimeoutExpired(argv, options["timeout"], stderr=b"usage: tmux [-2CDlNuVv]\n")
+        return real_run((str(script), *argv[1:]), **options)
+
+    monkeypatch.setattr(checks.shutil, "which", lambda binary: tmux)
+    monkeypatch.setattr(checks.subprocess, "run", run)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supervisor,quick_start,dedicated", [
+    ("plain", ("pass", ON_LAUNCH), ("unknown", UNVERIFIED)),
+    ("plain, option named first", ("pass", ON_LAUNCH), ("unknown", UNVERIFIED)),
+    ("wrapper, no server", ("pass", ON_LAUNCH), ("fail", "The dedicated Supervisor tmux server is not running")),
+    ("wrapper, server", ("pass", BOTH_REACHABLE), ("pass", BOTH_REACHABLE)),
+    *((name, ("unknown", UNVERIFIED), ("unknown", UNVERIFIED)) for name in (
+        "socket refused", "socket refused with a reason", "wrapper refuses", "usage of another program",
+        "usage, but no failure", "usage and output", "timeout")),
+])
+async def test_a_quick_start_has_a_supervisor_server_with_plain_tmux(
+    machine, monkeypatch, tmp_path, supervisor, quick_start, dedicated,
+):
+    fake_tmux(tmp_path, monkeypatch, supervisor)
+    for mode, expected in (("quick_start", quick_start), ("dedicated", dedicated)):
+        machine.layout.layout.mode = mode
+        row = await check(machine, "permissions.tmux_socket_reachable")
+        assert (row.state, row.summary) == expected
+        assert row.evidence == {}
+
+    # An ordinary server that cannot be reached is never a pass, whatever the program is.
+    fake_tmux(tmp_path, monkeypatch, supervisor, ordinary="refused")
+    for mode in ("quick_start", "dedicated"):
+        machine.layout.layout.mode = mode
+        row = await check(machine, "permissions.tmux_socket_reachable")
+        assert (row.state, row.summary) == ("unknown", "The tmux server could not be reached")

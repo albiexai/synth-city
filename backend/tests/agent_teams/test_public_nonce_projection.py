@@ -1,43 +1,41 @@
-"""#988: no unauthenticated projection emits the dispatch nonce as a field; a public generation stands in for it."""
+"""#988: no projection for a signed-in person emits the dispatch nonce as a field; a public generation stands in for it."""
+from contextlib import asynccontextmanager
 import re
 
-import httpx
 import pytest
-from fastapi import FastAPI
 from sqlalchemy import update
 
 from app.api.v1 import agent_teams, github_work_progress as progress_api
-from app.database import get_db
 from app.models.database import GithubAttemptScopeRevision, GithubWorkItem
 from app.services.github_work_progress_service import GithubWorkProgressService
 from mcp_shim.work_remaining_protocol import public_generation
 from tests.agent_teams.test_github_work_progress import (  # noqa: F401
-    Client, Observer, _progress_database, db, seed,
+    ITEMS, Client, Observer, _app_over, _progress_database, db, seed,
 )
+from tests.auth_clients import member
 
 NONCE = "public-dispatch-id"
+PRESETS = "/api/v1/agent-teams/presets"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _app(db, monkeypatch, *routers, service=None):
-    app = FastAPI()
-    for router in routers:
-        app.include_router(router, prefix="/agent-teams")
-    async def session(): yield db
-    app.dependency_overrides[get_db] = session
+@asynccontextmanager
+async def _reader(db, monkeypatch, service=None):
+    """A member: the least person who may read the teams."""
     if service is not None:
         monkeypatch.setattr(progress_api, "github_work_progress_service", service)
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    with _app_over(db) as app:
+        async with member(app, db) as caller:
+            yield caller
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_the_unauthenticated_progress_response_has_no_nonce_field_and_names_the_dispatch_by_generation(db, monkeypatch):
+async def test_the_progress_response_of_a_member_has_no_nonce_field_and_names_the_dispatch_by_generation(db, monkeypatch):
     item, scope, preset, workspace = await seed(db)
     item_id = item.id
-    http = _app(db, monkeypatch, progress_api.router, service=GithubWorkProgressService(Observer(), Client()))
-    async with http:
-        response = await http.get(f"/agent-teams/github-work-items/{item_id}/progress")
+    async with _reader(db, monkeypatch, GithubWorkProgressService(Observer(), Client())) as http:
+        response = await http.get(f"{ITEMS}/{item_id}/progress")
     body = response.json()
     assert response.status_code == 200
     assert body["dispatch_nonce"] is None
@@ -78,12 +76,11 @@ async def test_real_branch_lookup_keeps_the_nonce_out_of_public_refs_and_urls(sc
                         looked_up.append(ref)
                         return {"ref": f"refs/heads/{branch}", "object": {"sha": self.sha, "type": "commit"}}
 
-                http = _app(db, monkeypatch, progress_api.router, agent_teams.router,
-                            service=GithubWorkProgressService(BranchObserver(), BranchClient()))
-                async with http:
-                    response = await http.get(f"/agent-teams/github-work-items/{item_id}/progress")
-                    cached = await http.get(f"/agent-teams/github-work-items/{item_id}/progress")
-                    listing = await http.get(f"/agent-teams/presets/{preset_id}/github-work-items")
+                async with _reader(db, monkeypatch,
+                                   GithubWorkProgressService(BranchObserver(), BranchClient())) as http:
+                    response = await http.get(f"{ITEMS}/{item_id}/progress")
+                    cached = await http.get(f"{ITEMS}/{item_id}/progress")
+                    listing = await http.get(f"{PRESETS}/{preset_id}/github-work-items")
                 body = response.json()
                 row = next(i for i in listing.json()["items"] if i["id"] == item_id)
                 assert response.status_code == cached.status_code == listing.status_code == 200
@@ -129,8 +126,8 @@ async def test_observed_legacy_url_stays_private_if_the_attempt_changes_during_c
 
     monkeypatch.setattr(github_ci_watch_service, "view", change_attempt)
     service = GithubWorkProgressService(BranchObserver(), BranchClient())
-    async with _app(db, monkeypatch, progress_api.router, service=service) as http:
-        response = await http.get(f"/agent-teams/github-work-items/{item_id}/progress")
+    async with _reader(db, monkeypatch, service) as http:
+        response = await http.get(f"{ITEMS}/{item_id}/progress")
     assert response.status_code == 200
     body = response.json()
     assert body["dispatch_generation"] == public_generation(item_id, "replacement-binding")
@@ -143,9 +140,8 @@ async def test_observed_legacy_url_stays_private_if_the_attempt_changes_during_c
 async def test_the_public_work_item_list_has_no_nonce_field_and_carries_the_generation(db, monkeypatch):
     item, scope, preset, workspace = await seed(db)
     item_id, preset_id = item.id, preset.id
-    http = _app(db, monkeypatch, agent_teams.router)
-    async with http:
-        response = await http.get(f"/agent-teams/presets/{preset_id}/github-work-items")
+    async with _reader(db, monkeypatch) as http:
+        response = await http.get(f"{PRESETS}/{preset_id}/github-work-items")
     assert response.status_code == 200, response.text
     row = next(i for i in response.json()["items"] if i["id"] == item_id)
     assert row["dispatch_nonce"] is None
@@ -158,11 +154,10 @@ async def test_the_public_work_item_list_has_no_nonce_field_and_carries_the_gene
 async def test_the_other_public_team_reads_emit_neither_the_nonce_nor_a_lease_value(db, monkeypatch):
     item, scope, preset, workspace = await seed(db)
     preset_id = preset.id
-    http = _app(db, monkeypatch, agent_teams.router)
-    async with http:
-        for path in (f"/agent-teams/presets/{preset_id}", f"/agent-teams/presets/{preset_id}/summary",
-                     f"/agent-teams/presets/{preset_id}/activity", f"/agent-teams/presets/{preset_id}/github-scopes",
-                     "/agent-teams/presets"):
+    async with _reader(db, monkeypatch) as http:
+        for path in (f"{PRESETS}/{preset_id}", f"{PRESETS}/{preset_id}/summary",
+                     f"{PRESETS}/{preset_id}/activity", f"{PRESETS}/{preset_id}/github-scopes",
+                     PRESETS):
             response = await http.get(path)
             assert response.status_code in {200, 404}, (path, response.status_code)
             assert NONCE not in response.text and "private-lease-value" not in response.text, path

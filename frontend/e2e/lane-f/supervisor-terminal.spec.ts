@@ -5,7 +5,7 @@ import { expect, test } from '../support/guard'
 const supervisor = {
   id: 21, actor_id: 3, owner_user_id: 1, preset_id: 5, scope_id: 7, provider: 'claude-code', model: 'Sonnet',
   effort: null, created_at: '2026-12-16T07:40:00Z', started_at: '2026-12-16T07:42:00Z', ended_at: null,
-  end_reason: null, my_role: 'type',
+  end_reason: null, my_role: 'type', can_restart: true, can_resume: true,
 }
 const transcript = Buffer.from(
   '\x1b[37mClaude Code · Sonnet · Supervisor for Release team\x1b[0m\r\n\r\n' +
@@ -14,17 +14,96 @@ const transcript = Buffer.from(
   '\x1b[36m●\x1b[0m Verified the latest release merge.\r\n\r\n\x1b[31m›\x1b[0m ',
 )
 
+const inputRow = 21
+const paneRows = Array.from({ length: 24 }, (_, row) => (row === inputRow - 1 ? '> ' : `Pane row ${row + 1}`))
+const snapshot = Buffer.from(`\x1b[0m\x1b[H\x1b[2J${paneRows.join('\r\n')}\x1b[0m\x1b[${inputRow};3H`)
+
 for (const width of [1440, 390]) {
+  test(`@active Typed text stands on the input line of the Supervisor terminal at ${width}px (scripted socket)`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 960 })
+    // Without WebGL the terminal draws each row as an element, so the test can read the row of the echo.
+    await page.addInitScript(() => {
+      const real = HTMLCanvasElement.prototype.getContext
+      HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, ...rest: unknown[]) {
+        return kind.startsWith('webgl') ? null : Reflect.apply(real, this, [kind, ...rest])
+      } as typeof real
+    })
+    await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
+      user_id: 1, github_login: 'fixture-director', display_name: 'Fixture Director', role: 'member',
+      is_bootstrap: false, credential: 'session', directed_preset_ids: [5],
+    } }))
+    await page.route('**/api/v1/agent-teams/presets', (route) => route.fulfill({ json: { presets: [{ id: 5, name: 'Release team' }] } }))
+    await page.route('**/api/v1/supervisor-sessions', (route) => route.fulfill({ json: [{ ...supervisor, state: 'running' }] }))
+    await page.route('**/api/v1/supervisor-sessions/21', (route) =>
+      route.fulfill({ json: { ...supervisor, state: 'running', waiting_input: null } }))
+    await page.route('**/api/v1/supervisor-sessions/21/attachments', (route) => route.fulfill({ json: { attachments: [] } }))
+    await page.route('**/api/v1/supervisor-sessions/21/terminal-ticket?purpose=type', (route) =>
+      route.fulfill({ json: { token: 'synthetic-supervisor-terminal-ticket' } }))
+    const controls: string[] = []
+    let typed = 0
+    await page.routeWebSocket('**/api/v1/supervisor-sessions/21/terminal?purpose=type', (route) => {
+      route.send(JSON.stringify({ type: 'size', cols: 80, rows: 24 }))
+      route.send(snapshot)
+      route.onMessage((data) => {
+        const text = data.toString()
+        if (text.startsWith('{')) {
+          controls.push(JSON.parse(text).type)
+          if (controls.at(-1) === 'mode') route.send(JSON.stringify({ type: 'mode', readOnly: false }))
+          return
+        }
+        // As a harness does: put each key at its place on the pane's own screen.
+        route.send(Buffer.from(`\x1b[${inputRow};${3 + typed}H${text}`))
+        typed += text.length
+      })
+    })
+
+    await page.goto('/supervisor')
+    const terminal = page.getByRole('region', { name: 'Supervisor terminal' })
+    const rows = terminal.locator('.xterm-rows > div')
+    await terminal.getByRole('button', { name: 'Type', exact: true }).click()
+    await expect(terminal.getByText('You are typing in this tab.')).toBeVisible()
+    await terminal.locator('.xterm-helper-textarea').pressSequentially('hello')
+    const expected = paneRows.with(inputRow - 1, '> hello')
+    const shown = () => rows.evaluateAll((all) => all.map((row) => (row.textContent ?? '').trimEnd()))
+    await expect.poll(shown).toEqual(expected)
+
+    async function expectAllRowsInTheBox() {
+      const box = await terminal.locator('.xterm-screen').evaluate((screen) => {
+        let scroller = screen.parentElement
+        while (scroller && getComputedStyle(scroller).overflowX !== 'auto') scroller = scroller.parentElement
+        return scroller && {
+          rows: screen.getBoundingClientRect(), box: scroller.getBoundingClientRect(),
+          hidden: scroller.scrollHeight - scroller.clientHeight, sideways: scroller.scrollWidth > scroller.clientWidth,
+          page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        }
+      })
+      expect(box).not.toBeNull()
+      expect(box!.rows.top).toBeGreaterThanOrEqual(box!.box.top)
+      expect(box!.rows.bottom).toBeLessThanOrEqual(box!.box.bottom)
+      expect(box!.hidden).toBe(0)
+      expect(box!.page).toBeLessThanOrEqual(0)
+      return box!.sideways
+    }
+    expect(await expectAllRowsInTheBox()).toBe(width === 390)
+    await terminal.scrollIntoViewIfNeeded()
+    await page.screenshot({ path: testInfo.outputPath(`supervisor-terminal-echo-${width}.png`), fullPage: true, animations: 'disabled' })
+
+    // Another window size or a rotation changes the box, not the terminal.
+    await page.setViewportSize(width === 390 ? { width: 844, height: 390 } : { width: 1024, height: 600 })
+    await terminal.locator('.xterm-helper-textarea').pressSequentially(' again')
+    await expect.poll(shown).toEqual(paneRows.with(inputRow - 1, '> hello again'))
+    await expectAllRowsInTheBox()
+    expect(controls).toEqual(['mode'])
+  })
+
   for (const theme of ['light', 'dark'] as const) {
     test(`@active Supervisor terminal at ${width}px in ${theme}`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 960 })
       await useTheme(page, theme)
-      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-terminal-fixture-session'))
       let state = 'running'
       let waiting = false
       let busy = false
       let socket: WebSocketRoute | undefined
-      await page.route('**/api/v1/auth/status', (route) => route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
       await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
         user_id: 1, github_login: 'fixture-director', display_name: 'Fixture Director', role: 'member',
         is_bootstrap: false, credential: 'session', directed_preset_ids: [5],
@@ -100,7 +179,7 @@ for (const width of [1440, 390]) {
       await expect(terminal.getByText('The Supervisor’s pane is gone')).toBeVisible()
       state = 'lost'
       await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-      await expect(page.getByText('The pane was lost; launch again.')).toBeVisible()
+      await expect(page.getByText('The pane was lost. Restart it with the same settings.')).toBeVisible()
       await expect(terminal).toHaveCount(0)
       await capture('lost')
     })
@@ -108,7 +187,6 @@ for (const width of [1440, 390]) {
     test(`@active Supervisor screenshots and admin ownership at ${width}px in ${theme}`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 960 })
       await useTheme(page, theme)
-      await page.addInitScript(() => sessionStorage.setItem('synthCityUserSession', 'synthetic-s6d-browser-session'))
       const ownerSession = { ...supervisor, state: 'running' }
       const otherSession = { ...ownerSession, id: 22, owner_user_id: 2, preset_id: 6, my_role: 'watch' }
       const attachment = { id: 8, original_filename: 'release-board.png' }
@@ -118,8 +196,6 @@ for (const width of [1440, 390]) {
       let assigned = false
       const ticketPurposes: (string | null)[] = []
 
-      await page.route('**/api/v1/auth/status', (route) =>
-        route.fulfill({ json: { signin_enabled: true, device_flow_enabled: false } }))
       await page.route('**/api/v1/auth/me', (route) => route.fulfill({ json: {
         user_id: 1, github_login: 'fixture-director', display_name: 'Mina Patel', role: admin ? 'admin' : 'member',
         is_bootstrap: false, credential: 'session', directed_preset_ids: [5],

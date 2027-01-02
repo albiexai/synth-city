@@ -15,11 +15,12 @@ from app.models.schemas import (
     SplitWorkItemRequest,
     WaitingWorkItemDisplay,
     WorkItemDisplayState,
+    WorkItemDispositionCleared,
     WorkItemDispositionRequest,
     WorkItemDispositionResult,
 )
 from app.services import factory_audit_service as audit
-from app.services.work_item_states import DISPOSITION_STATUSES, DONE_STATUSES, disposition_kind
+from app.services.work_item_states import DISPOSITION_STATUSES, disposition_kind
 
 
 # The same owner and name rules as the factory reads, applied to a stored issue reference.
@@ -75,24 +76,14 @@ def disposition_condition(kind: str | None = None):
 
 
 def pending_dispatch_allowed():
-    """A pending hold becomes dispatch-eligible when its repository dependency is delivered."""
+    """No dependency holds the item. The links of one that has started stop nothing, but its mark does.
+
+    A mark whose issue could not be read has no result in the hold, so this looks for the mark itself."""
     item = GithubWorkItem
-    dependency = aliased(GithubWorkItem)
-    scope = aliased(TeamGithubScope)
-    dependency_scope = aliased(TeamGithubScope)
-    delivered = select(dependency.id).join(
-        dependency_scope, dependency_scope.id == dependency.scope_id,
-    ).join(scope, scope.id == item.scope_id).where(
-        dependency.issue_number == item.attention_disposition["dependency_issue_number"].as_integer(),
-        dependency.milestone_replaced_at.is_(None),
-        dependency.dispatch_status.in_(DONE_STATUSES),
-        func.lower(scope.repo_owner) == func.lower(dependency_scope.repo_owner),
-        func.lower(scope.repo_name) == func.lower(dependency_scope.repo_name),
-    ).correlate(item).exists()
-    return and_(
-        item.milestone_replaced_at.is_(None),
-        or_(~disposition_condition("waiting"), delivered),
-    )
+    judged = or_(item.dependency_checked_at.is_not(None), ~disposition_condition("waiting"))  # else the mark holds
+    return and_(item.milestone_replaced_at.is_(None), judged, or_(
+        item.dependency_hold.is_(None),
+        and_(item.first_brief_at.is_not(None), item.dependency_hold["mark_event_id"].as_integer().is_(None))))
 
 
 async def load_deferred_displays(db: AsyncSession, items) -> dict[int, DeferredWorkItemDisplay]:
@@ -156,9 +147,23 @@ async def load_display_states(db: AsyncSession, items) -> dict[int, WorkItemDisp
     return displays
 
 
+async def _lock_item(db: AsyncSession, scope_id: int, work_item_id: int) -> GithubWorkItem:
+    """Take the writer lock before inspecting the current lifecycle and lease."""
+    from app.services.github_coordination_service import CoordinationError
+
+    result = await db.execute(update(GithubWorkItem).where(
+        GithubWorkItem.id == work_item_id, GithubWorkItem.scope_id == scope_id,
+        GithubWorkItem.milestone_replaced_at.is_(None),
+    ).values(updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
+    if result.rowcount != 1:
+        raise CoordinationError("work_item_not_found", 404)
+    return await db.get(GithubWorkItem, work_item_id, populate_existing=True)
+
+
 async def record_disposition(
     db: AsyncSession, *, scope_id: int, work_item_id: int, request: WorkItemDispositionRequest, actor: dict,
 ) -> WorkItemDispositionResult:
+    """GitHub's links hold pending work, so a pending item takes no new "waiting" mark."""
     from app.services.github_coordination_service import CoordinationError
 
     reason = audit.sanitize_reason(request.reason.strip())
@@ -175,26 +180,27 @@ async def record_disposition(
         mark["dependency_issue_number"] = request.dependency_issue_number
         references = [request.dependency_issue_number]
 
-    # Take the writer lock before inspecting the current lifecycle and lease.
-    target = (GithubWorkItem.id == work_item_id, GithubWorkItem.scope_id == scope_id,
-              GithubWorkItem.milestone_replaced_at.is_(None))
-    result = await db.execute(update(GithubWorkItem).where(*target).values(
-        updated_at=GithubWorkItem.updated_at).execution_options(synchronize_session=False))
-    if result.rowcount != 1:
-        raise CoordinationError("work_item_not_found", 404)
-    item = await db.get(GithubWorkItem, work_item_id, populate_existing=True)
+    item = await _lock_item(db, scope_id, work_item_id)
     if item.issue_number in references:
         raise CoordinationError("self_referential_disposition", 422)
     if item.dispatch_status not in DISPOSITION_STATUSES[request.kind]:
         raise CoordinationError("disposition_invalid_work_item_state")
+    current = item.attention_disposition or {}
+    event_id = current.get("audit_event_id")
+    is_new = current != {**mark, "audit_event_id": event_id}
+    if is_new and item.dispatch_status == "pending":
+        if item.first_brief_at is not None:
+            raise CoordinationError("disposition_invalid_work_item_state")
+        [blocker] = references
+        raise CoordinationError("use_blocked_by_link", message=(
+            f"This item has not started. Open issue #{item.issue_number} on GitHub and add 'blocked by #{blocker}'. "
+            f"The factory holds it until #{blocker} is delivered."))
     if item.retry_requested_at is not None or await db.scalar(
         select(GithubWorkspace.id).where(GithubWorkspace.leased_item_id == work_item_id).limit(1)
     ) is not None:
         raise CoordinationError("disposition_work_item_reserved")
 
-    current = item.attention_disposition or {}
-    event_id = current.get("audit_event_id")
-    if current != {**mark, "audit_event_id": event_id}:
+    if is_new:
         now = datetime.utcnow()
         event = await audit.record_event(
             db, event_kind="work_item_disposition", source="github_coordination.work_item_disposition",
@@ -205,7 +211,39 @@ async def record_disposition(
         )
         event_id = event.id
         item.attention_disposition = {**mark, "audit_event_id": event_id}
+        if current.get("kind") == "waiting":  # what a poll found out about the old mark says nothing about the new one
+            item.dependency_hold = item.dependency_checked_at = None
         item.updated_at = now
     display_state = (await load_display_states(db, [item]))[work_item_id]
     await db.commit()
     return WorkItemDispositionResult(display_state=display_state, audit_event_id=event_id)
+
+
+async def clear_disposition(
+    db: AsyncSession, *, scope_id: int, work_item_id: int, reason: str, actor: dict,
+) -> WorkItemDispositionCleared:
+    """Take the mark away from a pending or stopped item. It starts nothing and releases nothing."""
+    from app.services.github_coordination_service import CoordinationError
+
+    reason = audit.sanitize_reason(reason.strip())
+    if not reason:
+        raise CoordinationError("disposition_reason_required", 422)
+    item = await _lock_item(db, scope_id, work_item_id)
+    if item.attention_disposition is None:
+        await db.commit()
+        return WorkItemDispositionCleared(cleared=False)
+    if item.dispatch_status not in DISPOSITION_STATUSES["waiting"]:
+        raise CoordinationError("disposition_invalid_work_item_state")  # a start still compares its mark
+    now = datetime.utcnow()
+    event = await audit.record_event(
+        db, event_kind="work_item_disposition", source="github_coordination.work_item_disposition",
+        occurred_at=now, actor=actor, scope_id=scope_id, item_id=work_item_id,
+        action_outcome="applied", sanitized_reason=reason,
+        before_values={"kind": item.attention_disposition.get("kind")}, after_values={"kind": None},
+    )
+    item.attention_disposition = None
+    if item.dispatch_status != "pending":  # the poll decides again only for a pending item
+        item.dependency_hold = item.dependency_checked_at = None
+    item.updated_at = now
+    await db.commit()
+    return WorkItemDispositionCleared(cleared=True, audit_event_id=event.id)

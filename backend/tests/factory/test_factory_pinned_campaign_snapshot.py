@@ -1,11 +1,14 @@
 """Historical reads of the immutable snapshot referenced by a campaign ask."""
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import factory as factory_api
+from app.database import get_db
 from app.models.database import CampaignSnapshot
 from app.services import campaign_ask_service as asks
 from app.services import campaign_finish_service as finish
@@ -15,6 +18,7 @@ from tests.agent_teams import test_campaign_asks, test_campaign_record
 from tests.agent_teams.test_campaign_asks import OPERATOR, T0, _ask
 from tests.agent_teams.test_campaign_record import FakeGithub, _issue
 from tests.agent_teams.test_campaign_snapshot import _deliver
+from tests.auth_clients import gated_app, member
 from tests.factory import test_factory_campaign_health
 from tests.factory.test_factory_campaign_health import PATH, _snapshot
 
@@ -22,8 +26,21 @@ pytestmark = pytest.mark.asyncio
 db = test_campaign_record.db
 world = test_campaign_record.world
 team = test_campaign_asks.team
-client = test_factory_campaign_health.client
 fresh_cache = test_factory_campaign_health.fresh_cache
+
+
+@pytest_asyncio.fixture
+async def client(db):
+    """A signed-in member. The routes and the test share one session; the sign-in gate has its own engine."""
+    async def use_fixture_db():
+        yield db
+
+    gate = create_async_engine(db.bind.url)
+    with gated_app(async_sessionmaker(gate, expire_on_commit=False)) as gated, \
+            patch.dict(gated.dependency_overrides, {get_db: use_fixture_db}):
+        async with member(gated, db) as caller:
+            yield caller
+    await gate.dispose()
 
 
 def _pin_url(campaign_id, version_id):

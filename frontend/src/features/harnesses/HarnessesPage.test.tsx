@@ -7,7 +7,7 @@ import { ProviderProvider } from '@/contexts/ProviderContext'
 import { resetProviderOperations } from '@/hooks/useProviders'
 import type { AgentProviderId, AgentProviderStatus, ProviderOperations } from '@/types/providers'
 import { providerOperationKeys } from '@/types/providers'
-import { answeringAuthStatus } from '../../../tests/helpers/authStatus'
+import { answeringAuthStatus, asMember } from '../../../tests/helpers/authStatus'
 import { HarnessesPage } from './HarnessesPage'
 
 const providerIds: AgentProviderId[] = ['claude-code', 'codex-cli', 'copilot-cli', 'pi-cli', 'muse-cli']
@@ -130,6 +130,7 @@ async function compareListAndPages(catalogs: Partial<Record<AgentProviderId, Pro
 
 describe('harness status on the list and on each page', () => {
   beforeEach(() => {
+    asMember()
     resetProviderOperations()
   })
 

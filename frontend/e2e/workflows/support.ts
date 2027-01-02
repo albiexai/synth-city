@@ -1,6 +1,6 @@
 import type { Locator, Page, Response } from '@playwright/test'
-import { DIRECTOR_KEY, enterDirectorKey } from '../support/director-key'
 import { expect } from '../support/guard'
+import { AS_ADMIN } from '../support/person'
 
 const viewports = [
   { name: 'desktop', width: 1440, height: 900 },
@@ -36,12 +36,6 @@ export async function submitLaunch(page: Page, dialog: Locator): Promise<Respons
     candidate.request().method() === 'POST' && spawnEndpoint.test(candidate.url()),
   )
   await dialog.getByRole('button', { name: 'Start session', exact: true }).click()
-  const prompt = page.getByRole('dialog', { name: /Director key/i })
-  const needsKey = await Promise.race([
-    response.then(() => false),
-    prompt.waitFor({ state: 'visible' }).then(() => true),
-  ])
-  if (needsKey) await enterDirectorKey(page)
   return response
 }
 
@@ -58,8 +52,7 @@ export async function inspectLaunchedSession(
     await inspect(sessionName)
   } finally {
     // Only terminate the standalone session returned by this isolated launch.
-    const headers = { 'X-Synth-City-Operator-Token': DIRECTOR_KEY }
-    const removed = await page.request.delete(`${sessionsPath}/${encodeURIComponent(sessionName)}`, { headers })
+    const removed = await page.request.delete(`${sessionsPath}/${encodeURIComponent(sessionName)}`, AS_ADMIN)
     expect(removed.ok()).toBe(true)
     expect((await removed.json()).killed).toBe(true)
   }

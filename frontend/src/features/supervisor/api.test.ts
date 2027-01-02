@@ -17,7 +17,7 @@ function serve() {
 
 it('sends each call to its route with the fields of the S4 schema', async () => {
   const calls = serve()
-  const request = { preset_id: 7, scope_id: 21, provider: 'codex-cli' as const, model: null, confirm_external_stopped: true }
+  const request = { preset_id: 7, scope_id: 21, provider: 'codex-cli' as const, model: null, permission_mode: 'ask', confirm_external_stopped: true }
 
   await listSupervisorSessions()
   await getSupervisorSession(5)

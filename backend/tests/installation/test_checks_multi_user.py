@@ -25,7 +25,6 @@ OFF = {
     "github_device_flow_enabled": False,
     "operator_token": "",
     "synth_city_public_url": "",
-    "mail_capability_tokens_required": False,
     "test_instance": True,
 }
 SIGNIN = {
@@ -34,7 +33,6 @@ SIGNIN = {
     "github_oauth_client_secret": "fake-oauth-secret",
     "operator_token": "fake-operator-key",
     "synth_city_public_url": "https://factory.example",
-    "mail_capability_tokens_required": True,
 }
 
 
@@ -140,57 +138,24 @@ async def test_pre_step1_database_is_unknown(check_database, missing_tables, unk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operator_token", ["", "fake-single-user-key"])
-async def test_signin_off_by_default_passes(check_database, operator_token):
-    _, ctx = check_database
-    ctx.settings = settings.model_copy(update={**OFF, "operator_token": operator_token})
-
-    results = await run_checks(ctx, ids={SIGNIN_CONFIGURED, SIGNIN_ALLOWLIST, OPERATOR_KEY})
-    rows = {row.id: row for row in results}
-
-    assert rows[SIGNIN_CONFIGURED].state == rows[SIGNIN_ALLOWLIST].state == "pass"
-    assert rows[SIGNIN_CONFIGURED].evidence == {"state": "off"}
-    assert rows[OPERATOR_KEY].severity == "recommended"
-    assert rows[OPERATOR_KEY].state == ("pass" if operator_token else "warn")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("field", "missing", "label"), [
-    ("github_oauth_client_id", "", "OAuth client ID"),
-    ("github_oauth_client_secret", "", "OAuth secret"),
-    ("operator_token", "", "operator key"),
-    ("synth_city_public_url", "", "public URL"),
-    ("mail_capability_tokens_required", False, "Mail capability tokens"),
+@pytest.mark.parametrize(("changes", "severity"), [
+    ({}, "recommended"),
+    ({"github_oauth_client_id": "fake-oauth-client"}, "required"),
+    ({"github_oauth_client_secret": "fake-oauth-secret"}, "required"),
+    ({"github_oauth_base_url": "https://oauth.example"}, "required"),
+    ({"github_device_flow_enabled": True}, "required"),
 ])
-async def test_partial_oauth_config_fails_naming_missing_part(check_database, field, missing, label):
+@pytest.mark.parametrize("operator_token", ["", "fake-operator-key"])
+async def test_any_oauth_setting_makes_the_operator_key_row_required(check_database, changes, severity, operator_token):
     _, ctx = check_database
-    ctx.settings = settings.model_copy(update={**SIGNIN, "github_device_flow_enabled": True, field: missing})
+    ctx.settings = settings.model_copy(update={**OFF, **changes, "operator_token": operator_token})
 
-    rows = {row.id: row for row in await run_checks(ctx, ids={SIGNIN_CONFIGURED, OPERATOR_KEY})}
-    result = rows[SIGNIN_CONFIGURED]
+    [row] = await run_checks(ctx, ids={OPERATOR_KEY})
 
-    assert result.state == "fail"
-    assert label in result.summary
-    assert rows[OPERATOR_KEY].severity == "required"
-    assert rows[OPERATOR_KEY].state == ("fail" if field == "operator_token" else "pass")
-    assert "fake-oauth-secret" not in result.model_dump_json()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("field", "value"), [
-    ("github_oauth_client_id", "fake-oauth-client"),
-    ("github_oauth_client_secret", "fake-oauth-secret"),
-    ("github_oauth_base_url", "https://oauth.example"),
-    ("github_device_flow_enabled", True),
-])
-async def test_any_oauth_setting_requires_operator_key(check_database, field, value):
-    _, ctx = check_database
-    ctx.settings = settings.model_copy(update={**OFF, field: value})
-
-    rows = {row.id: row for row in await run_checks(ctx, ids={SIGNIN_CONFIGURED, OPERATOR_KEY})}
-
-    assert rows[SIGNIN_CONFIGURED].state == "fail"
-    assert (rows[OPERATOR_KEY].state, rows[OPERATOR_KEY].severity) == ("fail", "required")
+    assert (row.state, row.severity) == ("pass", severity)
+    assert row.summary == ("An operator key is configured" if operator_token
+                           else "No emergency key. Local sign-in is the way back in.")
+    assert "fake-o" not in row.model_dump_json()
 
 
 @pytest.mark.asyncio
@@ -219,9 +184,41 @@ async def test_signin_on_empty_allowlist_fails(check_database, user, state):
     assert rows[SIGNIN_CONFIGURED].state == "pass"
     assert rows[SIGNIN_CONFIGURED].evidence == {"state": "on"}
     assert rows[SIGNIN_ALLOWLIST].state == state
+    if state == "fail":
+        assert rows[SIGNIN_ALLOWLIST].fix.text.startswith("Use local sign-in on this computer")
     result = rows[SIGNIN_ALLOWLIST].model_dump_json()
     assert "Private fixture user" not in result
     assert "fixture-login" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("changes", "state", "named"), [
+    pytest.param(OFF, "pass", "not set up", id="nothing-set"),
+    pytest.param({**OFF, "synth_city_public_url": "https://factory.example"}, "pass", "not set up", id="address-only"),
+    pytest.param({**OFF, "github_oauth_client_id": "a"}, "warn", "usable: OAuth secret, public URL", id="client"),
+    pytest.param({**SIGNIN, "github_oauth_client_secret": "  "}, "warn", "usable: OAuth secret", id="blank-secret"),
+    pytest.param({**SIGNIN, "synth_city_public_url": "http://a.example"}, "warn", "usable: public URL", id="address"),
+    pytest.param(SIGNIN, "pass", "GitHub sign-in is available", id="available"),
+    pytest.param({**SIGNIN, "github_device_flow_enabled": True}, "unknown", "device flow", id="device-flow-offline"),
+])
+async def test_required_signin_needs_neither_github_nor_an_emergency_key(check_database, changes, state, named):
+    database, ctx = check_database
+    ctx.settings = settings.model_copy(update={**changes, "operator_token": ""})
+    async with database.begin() as connection:
+        await connection.run_sync(FactoryUser.__table__.create)
+
+    rows = {row.id: row for row in await run_checks(ctx, ids={SIGNIN_CONFIGURED, SIGNIN_ALLOWLIST, OPERATOR_KEY})}
+
+    assert rows[SIGNIN_CONFIGURED].state == state
+    summary = rows[SIGNIN_CONFIGURED].summary
+    assert summary.endswith(named) if state == "warn" else named in summary
+    assert rows[OPERATOR_KEY].state == "pass"
+    assert rows[OPERATOR_KEY].summary == "No emergency key. Local sign-in is the way back in."
+    github_available = rows[SIGNIN_CONFIGURED].evidence["state"] == "on"
+    assert (SIGNIN_ALLOWLIST in rows) is github_available
+    if github_available:  # The database has no GitHub account.
+        assert rows[SIGNIN_ALLOWLIST].state == "fail"
+        assert "local sign-in" in rows[SIGNIN_ALLOWLIST].fix.text
 
 
 @pytest.mark.asyncio

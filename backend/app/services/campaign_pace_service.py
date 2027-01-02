@@ -10,10 +10,10 @@ from app.models.database import (
 )
 from app.models.schemas import MailMessageCreate
 from app.services import factory_audit_service as audit
-from app.services.agent_mail_service import agent_mail_service
+from app.services.agent_mail_service import ActorCredentialChanged, agent_mail_service
 from app.services.campaign_pace_catalog import ANCHORS, Submission, figure_failures, quotable_figures
 from app.services.operations_health_service import record_uncovered_notice
-from app.services.supervisor_ownership import lock_owned_actor, teams_acting
+from app.services.supervisor_ownership import teams_acting
 
 logger = logging.getLogger(__name__)
 MAIL_KIND = "campaign_pace_summary"
@@ -125,7 +125,7 @@ async def _deliver(db, row, campaign, version, author, now):
     row.status, row.sent_at, row.mail_root_id = "open", now, root.id
     row.author_role, row.author_label = role, label
     row.author_member_id, row.author_slot_id, row.author_actor_id = member, slot, actor
-    return member
+    return member, root.id
 
 
 async def _close(db, row, mail_status="superseded"):
@@ -134,10 +134,10 @@ async def _close(db, row, mail_status="superseded"):
         await db.execute(update(MailMessage).where(MailMessage.id == row.mail_root_id).values(request_status=mail_status))
 
 
-async def _nudge(db, member):
+async def _nudge(db, member, message_id):
     if member is not None:
         try:
-            await agent_mail_service.auto_nudge_members(db, {member})
+            await agent_mail_service.auto_nudge_members(db, {member}, message_ids=[message_id])
         except Exception as error:
             logger.warning("Pace summary wake failed (%s)", type(error).__name__)
 
@@ -153,7 +153,7 @@ async def poll_once(sessions, *, now=None):
     for row_id, campaign_id in ids:
         try:
             async with sessions() as db:
-                member = None
+                wake = None, None
                 async with db.begin():
                     await _reserve(db, campaign_id)
                     row = await db.get(CampaignPaceRequest, row_id)
@@ -164,12 +164,12 @@ async def poll_once(sessions, *, now=None):
                         if campaign and version and campaign.status == "finished":
                             author = await _author(db, campaign, record_gap=True)
                         if author:
-                            member = await _deliver(db, row, campaign, version, author, now)
+                            wake = await _deliver(db, row, campaign, version, author, now)
                         else:
                             row.status = "no_author"
                     elif row is not None and row.status == "open" and row.sent_at <= now - REQUEST_TIME:
                         await _close(db, row)
-                await _nudge(db, member)
+                await _nudge(db, *wake)
         except Exception as error:
             failures += 1
             logger.warning("Pace summary poll failed for campaign %s (%s)", campaign_id, type(error).__name__)
@@ -199,8 +199,8 @@ async def ask_again(db, campaign_id, *, now=None):
                                   status="due")
         db.add(row)
         await db.flush()
-        member = await _deliver(db, row, campaign, version, author, now)
-    await _nudge(db, member)
+        wake = await _deliver(db, row, campaign, version, author, now)
+    await _nudge(db, *wake)
     return await read(db, campaign_id, now=now)
 
 
@@ -222,7 +222,7 @@ def _raw_findings(findings):
                                   for figure in finding["figures"]]} for finding in findings]
 
 
-async def submit(db, request_id, request: Submission, *, session=None, actor_id=None, now=None):
+async def submit(db, request_id, request: Submission, *, session=None, actor_id=None, credential=None, now=None):
     now = now or _now()
     # The authentication dependencies may already have read the caller in this session.
     campaign_id = select(CampaignPaceRequest.campaign_id).where(
@@ -247,7 +247,11 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
     else:
         allowed = row.author_role == "supervisor" and actor_id is not None and actor_id == row.author_actor_id
         if allowed:
-            await lock_owned_actor(db, actor_id)
+            # The campaign row comes before the user, the session and the actor. No write takes it after one of them.
+            try:
+                await agent_mail_service.lock_actor_credential(db, actor_id, credential)
+            except ActorCredentialChanged:
+                raise PaceError("campaign_summary_wrong_author", 403) from None
             owned_teams = await teams_acting(db, actor_id)
             if owned_teams is not None:
                 preset = await _team(db, campaign)
@@ -286,6 +290,12 @@ async def submit(db, request_id, request: Submission, *, session=None, actor_id=
     row.status, row.answered_at = "answered", now
     await db.execute(update(MailMessage).where(MailMessage.id == request_id).values(request_status="answered"))
     result = _summary(row, latest, _labels(figures))
+    if row.author_role == "supervisor":  # The session can expire while the writes above wait for a lock.
+        await db.flush()
+        try:
+            await agent_mail_service.require_live_session(db, credential)
+        except ActorCredentialChanged:
+            raise PaceError("campaign_summary_wrong_author", 403) from None
     await db.commit()
     return result
 

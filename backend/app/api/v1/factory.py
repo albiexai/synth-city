@@ -17,10 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.database import get_db
 from app.api.v1.deps import factory_read_visibility, operator_audit_actor, operator_write_context, require_operator
-from app.api.v1.read_authority import read_team_scope, require_user_or_legacy_operator
+from app.api.v1.read_authority import read_identity, read_team_scope, require_user_or_legacy_operator
 from app.config import settings
 from app.models import factory_schemas as wire
-from app.models.database import Campaign
+from app.models.database import Campaign, MailAgentSession
 from app.models.repository_test_suites import RepositoryTestSuite, TestDetector
 from app.models.schemas import (
     FactoryReviewAcceptanceDeclaration, SetupPreflightRequest, SetupPreflightResponse,
@@ -29,12 +29,14 @@ from app.models.schemas import (
 from app.services.github_client import github_client, GithubClientResponseError
 from app.services.github_app_auth_service import GithubAppAuthError, github_app_auth_service
 from app.services import campaign_ask_service as campaign_asks
+from app.services import campaign_chain_service
 from app.services import campaign_health_service
 from app.services import campaign_page_service
 from app.services import campaign_snapshot_service as campaign_snapshots
 from app.services import factory_campaign_list_service as campaign_list_service
 from app.services import factory_projection_service as projections
 from app.services import milestone_state_service
+from app.services.dependency_projection import Reader, reader_for
 from app.services.principal import Principal
 from app.services.retro_bottleneck_service import CampaignBottleneckResponse
 from app.services.shared_read_cache import shared_read_cache
@@ -260,6 +262,32 @@ async def setup_preflight(
             for label in (request.dispatch_label, request.design_label)
         )
 
+    def observed_branch() -> str | None:
+        branch = (repository_info.get("default_branch") if request.base_ref == "origin/HEAD"
+                  else request.base_ref.removeprefix("origin/"))
+        return branch if isinstance(branch, str) and branch else None
+
+    async def checks_read_check() -> SetupPreflightCheck:
+        # #3499: a fine-grained token cannot read the check runs of a private repository, and then nothing can merge.
+        # The merge gate reads them with the polling credential, also with App authentication.
+        if repository_status.status != "ready" or checks["base_branch"].status != "ready":
+            return SetupPreflightCheck(status="unknown", code="checks_not_observed")
+        try:
+            await asyncio.wait_for(github_client.probe_check_runs(
+                request.repo_owner, request.repo_name, observed_branch(), token=settings.github_token,
+            ), timeout=5.0)
+        except asyncio.TimeoutError:
+            return SetupPreflightCheck(status="unknown", code="checks_read_timeout")
+        except httpx.HTTPStatusError as exc:
+            if _github_rate_limited(exc):
+                return SetupPreflightCheck(status="unknown", code="github_rate_limited")
+            if exc.response.status_code in (403, 404):
+                return SetupPreflightCheck(status="blocked", code="checks_not_readable")
+            return SetupPreflightCheck(status="unknown", code="checks_read_failed")
+        except Exception:
+            return SetupPreflightCheck(status="unknown", code="checks_read_failed")
+        return SetupPreflightCheck(status="ready", code="checks_readable")
+
     if request.dispatch_auth_mode == "token":
         dispatch_auth = SetupPreflightCheck(
             status="ready" if settings.github_token else "blocked",
@@ -299,8 +327,8 @@ async def setup_preflight(
             code="polling_credential_configured" if settings.github_token else "polling_credential_missing",
         ),
         "operator_credential": SetupPreflightCheck(
-            status="ready" if settings.operator_token else "blocked",
-            code="operator_token_configured" if settings.operator_token else "operator_token_missing",
+            status="ready",
+            code="operator_token_configured" if settings.operator_token else "operator_token_not_required",
         ),
         "repository_read": repository_status,
         "labels": labels_status,
@@ -309,6 +337,7 @@ async def setup_preflight(
         "base_branch": await base_branch_check(),
         "dispatch_auth": dispatch_auth,
     }
+    checks["checks_read"] = await checks_read_check()
     if all(check.status == "ready" for check in checks.values()):
         status = "ready"
     elif any(check.status == "blocked" for check in checks.values()):
@@ -327,7 +356,11 @@ async def setup_preflight(
         "github_app_configuration_missing": "Configure the GitHub App and its bot login before using App authentication.",
         "github_app_installation_missing": "Install the configured GitHub App on this repository.",
         "dispatch_token_missing": "Configure the dispatch GitHub token or select a configured GitHub App.",
-        "operator_token_missing": "Configure operator_token in the backend environment file (see the Installation guide, Configuration section), then apply the documented backend restart.",
+        "checks_not_readable": (
+            "The GitHub token cannot read the checks of this private repository. Fine-grained tokens cannot do this. "
+            "Use a classic token with the `repo` scope, if possible from an account that can reach only the factory's "
+            "repositories."),
+        "checks_not_observed": "Resolve the repository and base branch checks, then run this check again.",
     }
     for name, check in list(checks.items()):
         if check.status == "ready":
@@ -346,18 +379,24 @@ async def setup_preflight(
         "github_app_private_key_path": bool(settings.github_app_private_key_path),
         "github_app_bot_login": bool(settings.github_app_bot_login),
     }
-    host_guidance = [
-        "Configure github_token and operator_token in the backend environment file (see the Installation guide, Configuration section).",
-        "Configure the existing GitHub App settings only when App authentication is selected.",
-        "Install the required harness and Agent Mail integration for team activation.",
-        "Apply the documented backend restart when settings change, then repeat this check.",
-        "Create missing labels on GitHub, then repeat this check.",
-    ]
+    in_file = "in the backend environment file (see the Installation guide, Configuration section)."
+    app_step = "Configure the existing GitHub App settings only when App authentication is selected."
+    harness_step = "Install the required harness and Agent Mail integration for team activation."
+    restart_step = "Apply the documented backend restart when settings change, then repeat this check."
+    labels_step = "Create missing labels on GitHub, then repeat this check."
+    if checks["operator_credential"].code != "operator_token_not_required":
+        host_guidance = [f"Configure github_token and operator_token {in_file}", app_step, harness_step, restart_step,
+                         labels_step]
+    else:
+        # #3195: sign-in is required and there is no key. List only what is still to do, and never the key.
+        settings_steps = [step for name, step in (("polling_credential", f"Configure github_token {in_file}"),
+                                                  ("dispatch_auth", app_step)) if checks[name].status != "ready"]
+        host_guidance = [*settings_steps, harness_step, *([restart_step] if settings_steps else []),
+                         *([labels_step] if checks["labels"].status != "ready" else [])]
     suggestions: list[RepositoryTestSuite] = []
     if request.include_suite_suggestions and repository_info and checks["base_branch"].status == "ready":
-        branch = (repository_info.get("default_branch") if request.base_ref == "origin/HEAD"
-                  else request.base_ref.removeprefix("origin/"))
-        if isinstance(branch, str) and branch:
+        branch = observed_branch()
+        if branch:
             try:
                 jobs = await asyncio.wait_for(
                     github_client.sample_workflow_jobs(request.repo_owner, request.repo_name, branch),
@@ -408,9 +447,10 @@ def work_filters(
     owner_slot_id: int | None = Query(None, ge=1, le=2**63 - 1),
     issue_number: int | None = Query(None, ge=1, le=2**63 - 1),
     sort: str = Query("updated", pattern="^(updated|status|priority)$"),
+    dependency: bool = Query(False),
 ):
     return wire.WorkFilters(**selected.model_dump(), campaign_id=campaign_id, category=category, owner_slot_id=owner_slot_id,
-                            issue_number=issue_number, sort=sort)
+                            issue_number=issue_number, sort=sort, dependency=dependency)
 
 
 async def _shared_projection(request, db, visibility, query, model, load, *, retain=None):
@@ -426,6 +466,22 @@ async def _shared_projection(request, db, visibility, query, model, load, *, ret
         condition=",".join(request.headers.getlist("if-none-match")), model=model, load=load_snapshot, retain=retain,
         remote_address=request.client.host if request.client else "",
     )
+
+
+async def _dependency_reader(request: Request, db: AsyncSession, visibility: tuple) -> Reader:
+    """Whose issues the caller may see now. The cache key and the answer both use this one object.
+
+    So a caller who lost a repository gets another key at once, and never the answer from before. Its session ends
+    here: a cache hit and a waiting request hold no transaction.
+    """
+    principal = read_identity(request)
+    if principal is None:  # sign-in is off: only a credential that the visibility check has verified counts
+        if visibility[0] == "operator":
+            principal = "emergency_key"
+        elif visibility[0] == "member":
+            principal = MailAgentSession(team_preset_id=visibility[3])
+    async with async_sessionmaker(db.bind)() as session:
+        return await reader_for(session, principal)
 
 
 @router.get("/overview", response_model=wire.OverviewResponse)
@@ -444,10 +500,12 @@ async def work_items(
 ):
     # Key by field name: model_dump() omits unset optional filters, so positional values alone would
     # give owner_slot_id=N and issue_number=N the same shared-read key.
-    query = ("work-list", tuple(selected.model_dump().items()), limit, cursor)
+    reader = await _dependency_reader(request, db, visibility)
+    query = ("work-list", tuple(selected.model_dump().items()), limit, cursor, reader.key)
     team_ids = read_team_scope(request)
-    return await _shared_projection(request, db, visibility, query, wire.WorkListResponse,
-                                    lambda snapshot: projections.work_list(snapshot, selected, limit, cursor, team_ids))
+    return await _shared_projection(
+        request, db, visibility, query, wire.WorkListResponse,
+        lambda snapshot: projections.work_list(snapshot, selected, limit, cursor, team_ids, reader))
 
 
 @router.get("/work-items/{item_id}", response_model=wire.WorkDetailResponse)
@@ -455,8 +513,9 @@ async def work_item(item_id: int, request: Request, db=Depends(get_db),
                     visibility: tuple = Depends(factory_read_visibility)):
     if not 0 < item_id < 2**63:
         raise projections.FactoryReadError("invalid_filter", 422)
-    return await _shared_projection(request, db, visibility, ("work-detail", item_id), wire.WorkDetailResponse,
-                                    lambda snapshot: projections.work_detail(snapshot, item_id))
+    reader = await _dependency_reader(request, db, visibility)
+    return await _shared_projection(request, db, visibility, ("work-detail", item_id, reader.key), wire.WorkDetailResponse,
+                                    lambda snapshot: projections.work_detail(snapshot, item_id, reader))
 
 
 @router.get("/milestone-states", response_model=wire.MilestoneStatesResponse)
@@ -555,6 +614,33 @@ async def campaign_snapshot(
         return await campaign_page_service.campaign_page(db, campaign, github_client, repository)
     except campaign_snapshots.RepositoryNotInCampaign:
         raise HTTPException(status_code=404, detail="repository_not_in_campaign") from None
+
+
+@router.get("/campaigns/{campaign_id}/chain", response_model=wire.CampaignChainResponse)
+async def campaign_chain(
+    campaign_id: int, request: Request, scope_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    db=Depends(get_db), visibility: tuple = Depends(factory_read_visibility),
+):
+    """#3123: what waits for what in a campaign. It reads the database only, once for all readers."""
+    if not 0 < campaign_id < 2**63:
+        raise projections.FactoryReadError("invalid_filter", 422)
+    reader = await _dependency_reader(request, db, visibility)
+    sessions = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+    # Before the cache: a cached reading must not answer for a retired team or a scope that has moved away.
+    async with sessions() as snapshot, _read_snapshot(snapshot):
+        _, scopes = await campaign_chain_service.chain_scopes(snapshot, campaign_id, scope_id)
+        query = ("campaign-chain", campaign_id, scope_id, tuple(scope.id for scope in scopes))
+
+    async def load():
+        async with sessions() as snapshot, _read_snapshot(snapshot):
+            reading = await campaign_chain_service.read_chain(snapshot, campaign_id, scope_id)
+            return reading, datetime.now(timezone.utc)
+
+    reading, generated_at = await shared_read_cache.value(
+        database=db.get_bind(), visibility=visibility, query=query, load=load,
+        remote_address=request.client.host if request.client else "")
+    # The cached reading is for nobody: only this reader's view of it leaves the route.
+    return campaign_chain_service.chain_response(reading, generated_at, reader)
 
 
 @router.get("/campaigns/{campaign_id}/snapshot/versions/{version_id}", response_model=campaign_asks.PinnedCampaignSnapshot)
@@ -683,6 +769,7 @@ async def list_factory_audit_events(
             event_kind=row.event_kind, source=row.source, record_kind=row.record_kind,
             fact_source=row.fact_source, fact_time=row.fact_time,
             actor_kind=row.actor_kind, actor_reference=row.actor_reference,
+            actor_credential=row.actor_credential,
             team_preset_id=row.team_preset_id, team_slot_id=row.team_slot_id,
             scope_id=row.scope_id, item_id=row.item_id, revision_id=row.revision_id,
             request_id=row.request_id,

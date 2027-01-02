@@ -4,6 +4,9 @@ import hashlib
 import json
 import logging
 import os
+import re
+import secrets
+import stat
 import sys
 import threading
 import time
@@ -19,10 +22,11 @@ DECK_URL = os.environ.get("SYNTH_CITY_URL", "http://127.0.0.1:8000").rstrip("/")
 _MANAGED_RUN = os.environ.get("SYNTH_CITY_SUPERVISOR_RUN_ID")
 _SUPERVISOR_SESSION = os.environ.get("SYNTH_CITY_SUPERVISOR_SESSION_ID")
 _SUPERVISOR_HEADER = "X-Synth-City-Supervisor-Session"
-_SUPERVISOR_PREFIXES = {"agent-mail", "agent-teams", "external/agent-mail"}
+_SUPERVISOR_PREFIXES = {"agent-mail", "agent-teams", "conversation", "external/agent-mail"}
 _CREDENTIAL_HEADERS = {
     "authorization", "cookie", "x-synth-city-operator-token", "x-synth-city-user-session",
     "x-synth-city-session-token", "x-synth-city-terminal-token", _SUPERVISOR_HEADER.lower(),
+    "x-synth-city-proposed-session-token",
 }
 PROVIDER = os.environ.get("SYNTH_CITY_PROVIDER", "unknown")
 _EXTENSION_PROVIDERS = {"pi-cli", "omp-cli"}
@@ -30,6 +34,11 @@ DECK_API = f"{DECK_URL}/api/v1"
 API = f"{DECK_API}/agent-mail"
 DECK_HTTP_TIMEOUT = httpx.Timeout(connect=0.5, read=15.0, write=5.0, pool=0.5)
 OFFLINE_BACKOFF_SECONDS = 2.0
+IMAGES_PER_REPLY = 5
+REPLY_IMAGES_MAX_BYTES = 20 * 1024 * 1024  # all files of one reply together; the factory limits each one
+# For the whole call, also for writing: the factory waits up to 60 seconds for the turn of a reply before it reads
+# the files.
+IMAGE_REPLY_SECONDS = 90.0
 HEARTBEAT_INTERVAL_SECONDS = 60.0
 HEARTBEAT_REQUEST_BUDGET_SECONDS = 15.0
 HEARTBEAT_UNAVAILABLE_INTERVAL_SECONDS = 300.0
@@ -114,6 +123,8 @@ def _http_error_result(exc: httpx.HTTPStatusError) -> dict:
             message = str(detail)
     except ValueError:
         pass
+    if detail_code == "bind_unverifiable":
+        message = "Agent Mail is for agents in a team. Synth City could not verify that this agent runs in one."
     error = {
         "code": detail_code or "synth_city_http_error",
         "status_code": response.status_code,
@@ -195,6 +206,7 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
         if actor_token:
             headers.setdefault("Authorization", f"Bearer {actor_token}")
         kwargs["headers"] = headers
+    error_result = kwargs.pop("error_result", _http_error_result)
     budget = kwargs.pop("total_timeout", None)
     deadline = getattr(_request_budget, "deadline", None)
     if deadline is not None:
@@ -220,7 +232,7 @@ def _synth_city_request(method: str, api_prefix: str, path: str, **kwargs) -> di
     except httpx.HTTPStatusError as exc:
         _state["offline_until"] = 0.0
         _state["last_error"] = None
-        result = _http_error_result(exc)
+        result = error_result(exc)
         return _redact_actor_credential(result, actor_token) if actor_token else result
     except (httpx.HTTPError, TimeoutError) as exc:
         message = str(exc)
@@ -303,6 +315,218 @@ def synth_city_supervisor_checkin(preset_id: int, next_check_at: str, note: Opti
         return {"ok": False, "error": {"code": "supervisor_response_invalid"}, "outcome": "unknown"}
 
 
+_SAME_IMAGES = "Repeat this call with the same idempotency_key, text and files. It never sends twice."
+_OTHER_CALL = (
+    "data is the state of an earlier call with this key, which had another text or other files. This call sent "
+    "nothing. For a new message, make a new key.")
+_IMAGE_ENDINGS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_FILE_TYPES = {".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv",
+               ".json": "application/json", ".log": "text/plain"}
+# From app/utils/safe_paths.py, because this server runs alone. A test compares them. The endings and folders of that
+# list need no copy: no such ending is allowed here, and every such folder starts with a dot.
+_SECRET_NAMES = frozenset({
+    ".credentials.json", "credentials.json", "auth.json", ".env", ".netrc", ".git-credentials", ".pgpass",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+})
+_SECRET_PREFIXES = (".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
+_FACTORY_CODE = re.compile(r"(?:conversation|supervisor)_[a-z0-9_]{1,60}|signin_required")
+
+
+class _ImageRefused(Exception):
+    """Its text is a fixed code, never a path."""
+
+
+def _ending(path: str) -> str:
+    return os.path.splitext(path)[1].lower()
+
+
+def _check_path(path: str) -> None:
+    """Refuse a path that must not be sent, without opening it. This prevents mistakes with the usual places.
+
+    It cannot know what is inside an ordinary file.
+    """
+    ending = _ending(path)
+    if ending in _IMAGE_ENDINGS:
+        return
+    if ending not in _FILE_TYPES:
+        raise _ImageRefused("conversation_file_wrong_type")
+    try:
+        parts = os.path.realpath(path).lower().split(os.sep)
+    except (OSError, ValueError):  # ValueError: a character that no path can have
+        raise _ImageRefused("conversation_file_not_allowed") from None
+    if (any(part.startswith(".") for part in parts) or parts[-1] in _SECRET_NAMES
+            or parts[-1].startswith(_SECRET_PREFIXES)):
+        raise _ImageRefused("conversation_file_not_allowed")
+
+
+def _read_images(paths: list[str]) -> list[bytes]:
+    """Read the files as the user of this process, so an agent can send only what it can read itself.
+
+    The last part of a path must not be a link, so nobody can swap the file for one. A pipe does not hold up the call.
+    """
+    contents, left = [], REPLY_IMAGES_MAX_BYTES
+    for path in paths:
+        content = bytearray()
+        try:
+            if not os.path.isabs(path):
+                raise _ImageRefused("conversation_file_unreadable")
+            opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+            try:
+                if not stat.S_ISREG(os.fstat(opened).st_mode):
+                    raise _ImageRefused("conversation_file_unreadable")
+                # The file can grow meanwhile, so only what was read counts.
+                while len(content) <= left and (piece := os.read(opened, min(left + 1 - len(content), 1 << 20))):
+                    content += piece
+            finally:
+                os.close(opened)
+        except (OSError, ValueError):  # ValueError: a character that no path can have
+            raise _ImageRefused("conversation_file_unreadable") from None
+        left -= len(content)
+        if left < 0:
+            raise _ImageRefused("conversation_files_too_large")
+        contents.append(bytes(content))
+    return contents
+
+
+def _image_content_type(content: bytes) -> str:
+    """The type by the first bytes, because a name can be wrong. The factory refuses a file that is no image."""
+    for start, content_type in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
+                                (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif")):
+        if content.startswith(start):
+            return content_type
+    return "image/webp" if content[:4] == b"RIFF" and content[8:12] == b"WEBP" else "application/octet-stream"
+
+
+def _image_error(exc: httpx.HTTPStatusError) -> dict:
+    """Only a fixed code of the factory, and no text of the answer."""
+    status, detail = exc.response.status_code, None
+    try:
+        detail = exc.response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        pass  # not an answer of the factory
+    given = detail if isinstance(detail, dict) else {"code": detail}
+    code, wait = given.get("code"), given.get("retry_after_seconds")
+    known = isinstance(code, str) and _FACTORY_CODE.fullmatch(code) is not None
+    error = {"code": code if known else "synth_city_http_error", "status_code": status}
+    if type(wait) is int:
+        error["retry_after_seconds"] = wait
+    result = {"ok": False, "error": error}
+    if status >= 500:
+        result |= {"suggestion": _SAME_IMAGES} if known else {"outcome": "unknown", "suggestion": _SAME_IMAGES}
+    return result
+
+
+def _image_request(deadline: float, **body) -> dict:
+    """Send files, or ask for the state of a key. An error has only fixed codes, and no text from anywhere."""
+    seconds = max(0.01, deadline - time.monotonic())
+    try:
+        result = _synth_city_request(
+            "POST", "conversation", "/replies", total_timeout=seconds, error_result=_image_error,
+            timeout=httpx.Timeout(seconds, connect=0.5, pool=0.5), **body)
+    except Exception:  # an answer that cannot be read
+        result = _unreachable_result("")
+    if not result["ok"] and result["error"]["code"] == "synth_city_unreachable":
+        # Also when nothing was asked now: an earlier call can have arrived.
+        return {"ok": False, "error": {"code": "synth_city_unreachable"}, "outcome": "unknown",
+                "suggestion": _SAME_IMAGES}
+    return result
+
+
+def _reply_with_images(reply: dict, paths: list[str]) -> dict:
+    if reply["kind"] == "confirmation_request":
+        return {"ok": False, "error": {"code": "conversation_files_not_allowed"}}
+    if len(paths) > IMAGES_PER_REPLY:
+        return {"ok": False, "error": {"code": "conversation_request_invalid"}}
+    try:
+        for path in paths:
+            _check_path(path)
+    except _ImageRefused as refusal:
+        return {"ok": False, "error": {"code": str(refusal)}}
+    deadline, only_key = time.monotonic() + IMAGE_REPLY_SECONDS, {"idempotency_key": reply["idempotency_key"]}
+    try:
+        contents = _read_images(paths)
+    except _ImageRefused as refusal:
+        # An earlier call with this key can have been sent, when the files were still there.
+        answer = _image_request(deadline, json=only_key)
+        if not answer["ok"] and answer["error"]["code"] == "conversation_file_unreadable":
+            return {"ok": False, "error": {"code": str(refusal)}}  # The factory does not know the key.
+        return answer
+    answer = _image_request(
+        deadline, data={"reply": json.dumps({**reply, "files": len(contents)})},
+        files=[("file", (f"file-{number}", content, _FILE_TYPES.get(_ending(path)) or _image_content_type(content)))
+               for number, (path, content) in enumerate(zip(paths, contents), 1)])
+    if not answer["ok"] and answer["error"]["code"] == "conversation_key_reused":
+        # A file can have changed since a call without an answer. It stays an error: this call was not sent.
+        state = _image_request(deadline, json=only_key)
+        if state["ok"]:
+            answer |= {"data": state["data"], "suggestion": _OTHER_CALL}
+    return answer
+
+
+@mcp.tool()
+def synth_city_reply_to_owner(
+    body: str,
+    kind: Literal["progress", "final", "confirmation_request", "unprompted"],
+    idempotency_key: str,
+    reference: Optional[str] = None,
+    action: Optional[str] = None,
+    target: Optional[str] = None,
+    files: Optional[list[str]] = None,
+) -> dict:
+    """Send a message to your owner's chat. Only a managed Supervisor can call this, from its own terminal.
+
+    progress and final answer a message of the owner: give its reference. final also marks it as answered.
+    unprompted starts a message yourself, without a reference. It goes to the chat your owner chose, at most 6 in
+    an hour and 30 in a day. confirmation_request asks the owner to confirm one action on one target; only this
+    kind has action and target. After it, send nothing else until the owner writes: any other message, also a final,
+    cancels the request.
+    idempotency_key is 8 to 64 characters of A-Z a-z 0-9 _ -. Make a new key for each new message. If the outcome is
+    unknown, repeat the call with the same key and the same arguments: it never sends twice. The same call later
+    reads the state again: queued, sent or failed.
+    files are absolute paths of up to 5 files, not links, 10 MB each and 20 MB together: images (.png .jpg .jpeg .gif
+    .webp), .pdf, and text in UTF-8 (.txt .md .csv .json .log). A PDF or text from a hidden folder, or with the name
+    of a credential file, is refused. So copy a file that you received into your checkout first. Look through a log
+    before you send it. The files arrive after the body, which is still required. Not with confirmation_request.
+    Such a call can take 90 seconds. If it ends without an answer, repeat it with the same key, body and files. The
+    files must not change until then, so copy a log that still grows and send the copy.
+    The body is plain text of at most 20,000 characters and 20 parts. Very long code fence marks can need more
+    parts, and are refused.
+    """
+    if not _actor_mode():
+        return {"ok": False, "error": {"code": "supervisor_session_required"}}
+    reply = {"body": body, "kind": kind, "idempotency_key": idempotency_key, "reference": reference, "action": action,
+             "target": target}
+    if files:
+        return _reply_with_images(reply, files)
+    result = _synth_city_request("POST", "conversation", "/replies", json=reply)
+    if result.get("outcome") == "unknown":
+        result["suggestion"] = "Repeat this call with the same idempotency_key and arguments. It never sends twice."
+    elif kind == "confirmation_request" and result["ok"] and result["data"].get("state") in ("queued", "sent"):
+        # Not after "failed": the factory has cancelled that request, and the owner may never write.
+        result["suggestion"] = (
+            "Send nothing else to the chat until your owner writes, also no final. "
+            "Any other message cancels this request.")
+    return result
+
+
+@mcp.tool()
+def synth_city_claim_confirmation(request_reference: str) -> dict:
+    """Claim the owner's yes once, right before you act. A refusal means: do not act.
+
+    Only a managed Supervisor can call this, from its own terminal. request_reference is the reference of your
+    confirmation_request. The answer has the exact action and target: do only that, once. A yes can be claimed for 30
+    minutes. If the outcome is unknown, do not act; call again.
+    """
+    if not _actor_mode():
+        return {"ok": False, "error": {"code": "supervisor_session_required"}}
+    result = _synth_city_request("POST", "conversation", f"/confirmations/{quote(request_reference, safe='')}/claim")
+    if result.get("outcome") == "unknown":
+        result["suggestion"] = (
+            "Do not act. Call again: act only if that claim succeeds. If it answers "
+            "conversation_confirmation_claimed, look whether the action happened, then ask your owner again.")
+    return result
+
+
 def _bridge_request(method: str, path: str, **kwargs) -> dict:
     return _synth_city_request(method, "agent-bridge", path, **kwargs)
 
@@ -382,11 +606,14 @@ def _ensure_registered() -> dict:
         if outer_deadline is not None:
             deadline = min(deadline, outer_deadline)
         delay = 0.25
+        # #2777: a repeat after a lost reply sends the same value, so the controller can answer it.
+        headers = {} if _state.get("capability_token") else {
+            "X-Synth-City-Proposed-Session-Token": _state.setdefault("proposed_token", secrets.token_urlsafe(32))}
         while True:
             remaining = deadline - time.monotonic()
             if PROVIDER in _EXTENSION_PROVIDERS and (remaining <= 0 or _heartbeat_stop.is_set()):
                 return {"ok": False, "error": {"code": "mail_startup_expired"}}
-            result = _request("POST", "/agent/register", json=payload, **(
+            result = _request("POST", "/agent/register", json=payload, headers=headers, **(
                 {"total_timeout": remaining} if PROVIDER in _EXTENSION_PROVIDERS else {}
             ))
             if (
@@ -923,6 +1150,8 @@ def synth_city_extend_effort_limit(
 
     The limit and its ledger are advisory elapsed working time from the system, not the owner's reported active
     effort. The extension changes no expiry, nonce, lease or status. The owner asks for it by Mail.
+    Reaching the limit stops nothing. minutes means that many more working minutes from now: time already past
+    the limit is added to the step, within the same ceiling.
 
     expected_extension_minutes is the extension total you saw in the item's effort (0 before any extension). A call
     whose total is no longer the recorded one is refused with effort_extension_total_changed and grants nothing, so a
@@ -1611,11 +1840,10 @@ def synth_city_get_work_item_context(work_item_id: int, leader_release: bool = F
 
 @mcp.tool()
 def synth_city_list_work_items(status: str = "escalated", limit: int = 100) -> dict:
-    """Leader-only: list this team's GitHub dispatch work items with their
-    work_item_id and issue_number. Defaults to escalated items (pass status=""
-    for all). Use at team start to resolve which escalated dependents are now
-    unblocked (per your dependency map) so you can call synth_city_retry_work_item
-    with the correct work_item_id.
+    """Leader-only: list this team's work items, their state and what they wait for.
+
+    Defaults to escalated items (pass status="" for all). ``dependencies`` says
+    what holds an item, or that a stopped item can be retried.
     """
     registered = _ensure_registered()
     if not registered["ok"]:
@@ -1676,6 +1904,7 @@ def synth_city_list_work_items(status: str = "escalated", limit: int = 100) -> d
                 "retry_block_code": item.get("retry_block_code"),
                 "continuation_nudged_at": item.get("continuation_nudged_at"),
                 "continuation_activated_at": item.get("continuation_activated_at"),
+                **({"dependencies": item["dependencies"]} if item.get("dependencies") else {}),
             }
             for item in items
         ],
@@ -1684,10 +1913,11 @@ def synth_city_list_work_items(status: str = "escalated", limit: int = 100) -> d
 
 @mcp.tool()
 def synth_city_retry_work_item(work_item_id: int, reason: str = "") -> dict:
-    """Leader-only: request re-dispatch of an ESCALATED GitHub work item whose
-    blockers are now resolved. Pass the work_item_id (from the blocker-merged
-    notification's escalated_items) and a short reason, e.g.
-    'prerequisite #816 merged'. Rejected (409) if the item is not escalated.
+    """Leader-only: request a new attempt of a stopped item after its cause is fixed.
+
+    Not for dependencies, unless the item's reason says that it can be retried.
+    Pass the work_item_id and a short reason. Rejected (409) if the item is not
+    escalated.
     """
     _ensure_registered()
     return _dispatch_request(
@@ -1701,7 +1931,7 @@ def synth_city_retry_work_item(work_item_id: int, reason: str = "") -> dict:
 def synth_city_get_backlog_coordination(scope_id: int) -> dict:
     """Current Leader: read the assigned backlog, observations and request version.
 
-    Reconcile reviewed dependency/milestone gates and already-landed fixes even for
+    Reconcile reviewed milestone gates and already-landed fixes even for
     issues without a dispatch-ready label. While ON, this read returns a short-lived
     snapshot_token for publishing a current assessment without another notification.
     Read again immediately before reporting; keep the token private. OFF/HOLD reads
@@ -1917,8 +2147,10 @@ def synth_city_record_revision_review(work_item_id: int, revision: int, dispatch
     cause: str | None = None, corrections: list[dict[str, Any]] | None = None) -> dict:
     """Assigned independent reviewer records CHANGES REQUIRED (default) or ACCEPTED for this exact submitted head.
 
-    This fact grants no source, readiness or merge authority. Link the source review;
-    a separate current-Leader settlement must act on it. For changes required,
+    First publish a comment-only review on the pull request at the exact head. Then record the verdict with
+    that review's link as evidence_url: https://github.com/<owner>/<repo>/pull/<number>#pullrequestreview-<id>.
+    This fact grants no source, readiness or merge authority.
+    A separate current-Leader settlement must act on it. For changes required,
     choose a cause from the review binding. On acceptance, corrections can name
     earlier findings with review_kind, review_id and an optional regression_test.
     """
@@ -1936,7 +2168,9 @@ def synth_city_record_head_review(work_item_id: int, dispatch_nonce: str, head_s
     """Assigned verifier records an explicit ACCEPTED or CHANGES_REQUIRED verdict for the PR's exact current head.
 
     The verdict is required and is never inferred from the summary. Auto-merge needs an accepted fact for the
-    current head. The fact grants no source or readiness authority; link the source review on this PR.
+    current head. The fact grants no source or readiness authority.
+    First publish a comment-only review on the pull request at the exact head. Then record the verdict with
+    that review's link as evidence_url: https://github.com/<owner>/<repo>/pull/<number>#pullrequestreview-<id>.
     For changes required, use a cause from the review binding. An acceptance can
     link earlier findings via corrections with review_kind, review_id and an
     optional repository-relative regression_test.
@@ -2020,6 +2254,7 @@ def synth_city_get_review_binding(work_item_id: int) -> dict:
     Allowed for the team's current verifier, or the reviewer named on the item's required-check watch for the
     PR's exact current head. Returns work_item_id, pr_number, dispatch_nonce, active_scope_revision, and
     the optional current first-plan path comparison for the observed PR head and base.
+    review_link_prefix is the start of the link that a verdict accepts. The id of your review follows it.
     Also returns the scope's review causes and recent findings with outstanding correction evidence.
     The nonce is private: use it only in synth_city_record_head_review or synth_city_record_revision_review,
     and never publish it.

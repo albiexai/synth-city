@@ -70,7 +70,7 @@ const hold = summary({
 
 const cases = [
   {
-    name: 'a team covered by the factory Supervisor',
+    name: 'a team covered by a default Supervisor',
     data: summary({
       supervisor_source: 'factory',
       supervisor_observation: {
@@ -78,7 +78,7 @@ const cases = [
         grace_seconds: 1800, note: null, attention: null,
       },
     }),
-    expects: [/^Factory Supervisor$/, 'Healthy'],
+    expects: [/^Default Supervisor$/, 'Healthy'],
   },
   {
     name: 'a team with a native restart and a transient observation gap',
@@ -107,6 +107,12 @@ const cases = [
     data: summary({ attention: [{ code: 'team_idle', work_item_id: 9, scope_id: 1, issue_number: 839,
       last_actor: 'Reviewer Ada', last_progress_at: stamp }], next_actors: ['leader'] }),
     expects: ['Team idle on', 'Last recorded actor: Reviewer Ada', '#839'],
+  },
+  {
+    name: 'a team whose approved plan is not acknowledged',
+    data: summary({ attention: [{ code: 'owner_stalled', reason: 'plan_unacknowledged', recipient: 'Builder Ada',
+      work_item_id: 9, scope_id: 1, issue_number: 47 }] }),
+    expects: ['Owner stalled on', '#47', 'Builder Ada has not acknowledged the approved plan'],
   },
   {
     name: 'a team with an unanswered request',

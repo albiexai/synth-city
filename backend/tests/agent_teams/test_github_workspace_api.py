@@ -8,7 +8,6 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import event, func, select, update
 
-from app.api.v1.deps import mail_session
 from app.config import settings
 from app.database import get_db
 from app.main import app
@@ -52,35 +51,22 @@ from app.services.github_workspace_service import (
     github_workspace_service,
 )
 from app.utils.peer_process import PeerPane, PeerPaneResolution
+from tests.agent_teams.conftest import agent_headers, app_on, direct, make_admin
 from tests.agent_teams.test_github_workspace_service import _row_overrides, _workspace_database
-
-
-OPERATOR_TOKEN = "test-operator-token-for-workspace-api"
-
-
-@pytest.fixture(autouse=True)
-def operator_token(monkeypatch):
-    """Every guarded call in this file authenticates as the operator."""
-    monkeypatch.setattr(settings, "operator_token", OPERATOR_TOKEN)
-
-
-OPERATOR_HEADERS = {"X-Synth-City-Operator-Token": OPERATOR_TOKEN}
+from tests.auth_clients import admin, anonymous, emergency_key, member
 
 
 @asynccontextmanager
-async def _workspace_client(db):
-    async def _override():
-        yield db
-
-    previous = app.dependency_overrides.copy()
-    try:
-        app.dependency_overrides[get_db] = _override
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+async def _workspace_client(db, caller=member):
+    """A signed-in person, or ``caller``. ``_scope`` makes a signed-in person a Director of its team."""
+    with app_on(db) as app:
+        async with caller(app, db) as http:
             yield http
-    finally:
-        app.dependency_overrides.clear()
-        app.dependency_overrides.update(previous)
+
+
+def _agent(app, _db):
+    """No person: the request brings an agent's Mail token or workspace token."""
+    return anonymous(app)
 
 
 @pytest_asyncio.fixture
@@ -90,10 +76,10 @@ async def client(db):
 
 
 @asynccontextmanager
-async def _workspace_case(tmp_path_factory):
+async def _workspace_case(tmp_path_factory, caller=member):
     path = tmp_path_factory.mktemp("workspace-api")
     with _row_overrides() as monkeypatch:
-        async with _workspace_database() as db, _workspace_client(db) as client:
+        async with _workspace_database() as db, _workspace_client(db, caller) as client:
             yield client, db, path, monkeypatch
 
 
@@ -110,13 +96,13 @@ async def _scope(db, repo_path: Path):
         repo_path=str(repo_path),
     )
     db.add(scope)
-    await db.commit()
+    await direct(db, preset.id)
     return preset, scope
 
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_workspace_readiness_is_operator_only_and_scope_local(client, db, tmp_path):
+async def test_workspace_readiness_is_operator_only_and_scope_local(client, nobody, db, tmp_path):
     preset, scope = await _scope(db, tmp_path / "repo")
     _, other_scope = await _scope(db, tmp_path / "other")
     items = [
@@ -156,22 +142,8 @@ async def test_workspace_readiness_is_operator_only_and_scope_local(client, db, 
 
     root = "/api/v1/agent-teams"
     route = f"{root}/github-scopes/{scope.id}/workspaces/readiness"
-    assert (await client.get(route)).status_code == 401
-    assert (await client.get(
-        f"{root}/github-scopes/{other_scope.id + 1}/workspaces/readiness", headers=OPERATOR_HEADERS,
-    )).status_code == 404
-
-    def refuse_write(_conn, _cursor, sql, _parameters, _context, _many):
-        assert sql.lstrip().upper().startswith("SELECT")
-
-    event.listen(db.bind.sync_engine, "before_cursor_execute", refuse_write)
-    try:
-        result = await client.get(route, headers=OPERATOR_HEADERS)
-    finally:
-        event.remove(db.bind.sync_engine, "before_cursor_execute", refuse_write)
-    assert result.status_code == 200
-    assert "private diagnostic" not in result.text
-    assert result.json() == {
+    assert (await nobody.get(route)).status_code == 401
+    expected = {
         "scope_id": scope.id,
         "workspaces": [
             {
@@ -185,8 +157,25 @@ async def test_workspace_readiness_is_operator_only_and_scope_local(client, db, 
             for index, reason in [(0, "workspace_missing"), (1, "no_free_workspace"), (4, "no_free_workspace")]
         ],
     }
+    preset_id, missing_id = preset.id, other_scope.id + 1
 
-    listing = await client.get(f"{root}/presets/{preset.id}/github-work-items")
+    def refuse_write(_conn, _cursor, sql, _parameters, _context, _many):
+        assert sql.lstrip().upper().startswith("SELECT")
+
+    async with admin(app, db) as factory_admin:
+        assert (await factory_admin.get(f"{root}/github-scopes/{missing_id}/workspaces/readiness")).status_code == 404
+        event.listen(db.bind.sync_engine, "before_cursor_execute", refuse_write)
+        try:
+            results = [await caller.get(route) for caller in (factory_admin, client)]
+        finally:
+            event.remove(db.bind.sync_engine, "before_cursor_execute", refuse_write)
+    assert [result.status_code for result in results] == [200, 200]
+    assert not any("private diagnostic" in result.text for result in results)
+    assert results[0].json() == expected
+    # The team's Director gets the same rows without the paths.
+    assert results[1].json() == expected | {"workspaces": [row | {"path": None} for row in expected["workspaces"]]}
+
+    listing = await client.get(f"{root}/presets/{preset_id}/github-work-items")
     assert listing.status_code == 200
     assert {row["issue_number"]: row["workspace_wait_reason"] for row in listing.json()["items"]} == {
         1: "workspace_missing", 2: "no_free_workspace", 3: None, 4: None,
@@ -197,7 +186,7 @@ async def test_workspace_readiness_is_operator_only_and_scope_local(client, db, 
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_policy_is_operator_only_and_updates_all_fields(
-    client, db, tmp_path
+    client, nobody, db, tmp_path
 ):
     _, scope = await _scope(db, tmp_path / "policy-repo")
     payload = {
@@ -209,18 +198,17 @@ async def test_continuation_policy_is_operator_only_and_updates_all_fields(
         "max_scope_commands": 12,
     }
 
-    refused = await client.patch(
+    refused = await nobody.patch(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/continuation-policy",
         json=payload,
     )
     updated = await client.patch(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/continuation-policy",
-        headers=OPERATOR_HEADERS,
         json=payload,
     )
 
     assert refused.status_code == 401
-    assert refused.json()["detail"] == "operator_token_required"
+    assert refused.json()["detail"] == "signin_required"
     assert updated.status_code == 200
     assert {
         key: updated.json()[key]
@@ -237,7 +225,6 @@ async def test_generic_scope_patch_cannot_enable_continuation(client, db, tmp_pa
 
     response = await client.patch(
         f"/api/v1/agent-teams/github-scopes/{scope.id}",
-        headers=OPERATOR_HEADERS,
         json={"continuation_enabled": True},
     )
 
@@ -248,7 +235,7 @@ async def test_generic_scope_patch_cannot_enable_continuation(client, db, tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp_path):
+async def test_scope_settings_read_definitions_and_audit_history(client, nobody, db, tmp_path):
     from app.services import factory_audit_service as audit
 
     _, scope = await _scope(db, tmp_path / "settings-repo")
@@ -256,8 +243,8 @@ async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp
     scope_id, other_scope_id = scope.id, other.id
     path = f"/api/v1/agent-teams/github-scopes/{scope_id}"
     other_path = f"/api/v1/agent-teams/github-scopes/{other_scope_id}"
-    assert (await client.get(f"{path}/settings")).status_code == 401
-    response = await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)
+    assert (await nobody.get(f"{path}/settings")).status_code == 401
+    response = await client.get(f"{path}/settings")
     assert response.status_code == 200
     definitions = response.json()["definitions"]
     assert set(response.json()["required"]) == {"repo_owner", "repo_name", "repo_path"}
@@ -269,19 +256,19 @@ async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp
     assert definitions["initial_paths_required"]["default"] is False
     assert response.json()["history"] == []
 
-    invalid = await client.patch(path, headers=OPERATOR_HEADERS, json={"max_item_effort_minutes": 14})
+    invalid = await client.patch(path, json={"max_item_effort_minutes": 14})
     assert invalid.status_code == 422
-    update_response = await client.patch(path, headers=OPERATOR_HEADERS, json={
+    update_response = await client.patch(path, json={
         "max_item_effort_minutes": 45, "review_hold_label": "needs-review", "reason": "Use the project review gate",
         "initial_paths_required": True,
     })
     assert update_response.status_code == 200
     assert update_response.json()["initial_paths_required"] is True
-    clear_response = await client.patch(path, headers=OPERATOR_HEADERS, json={"review_hold_label": None})
+    clear_response = await client.patch(path, json={"review_hold_label": None})
     assert clear_response.status_code == 200
-    assert (await client.patch(path, headers=OPERATOR_HEADERS, json={"review_hold_label": None})).status_code == 200
+    assert (await client.patch(path, json={"review_hold_label": None})).status_code == 200
 
-    page = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS, params={"limit": 1})).json()
+    page = (await client.get(f"{path}/settings", params={"limit": 1})).json()
     latest, = page["history"]
     assert latest["changes"] == {"review_hold_label": {"before": "needs-review", "after": None}}
     assert latest["reason"] == "scope configuration update"
@@ -290,7 +277,7 @@ async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp
     assert latest["occurred_at"]
     assert page["next_before_id"] == latest["event_id"]
 
-    older = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS, params={
+    older = (await client.get(f"{path}/settings", params={
         "limit": 1, "before_id": page["next_before_id"],
     })).json()
     first, = older["history"]
@@ -307,7 +294,7 @@ async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp
     assert event.after_values["max_item_effort_minutes"] == 45
 
     other_update = await client.patch(
-        other_path, headers=OPERATOR_HEADERS, json={"max_item_effort_minutes": 60},
+        other_path, json={"max_item_effort_minutes": 60},
     )
     assert other_update.status_code == 200
 
@@ -331,12 +318,12 @@ async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp
         assert (ignored.before_values, ignored.after_values) == (before, after)
     await db.commit()
 
-    scope_history = await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)
+    scope_history = await client.get(f"{path}/settings")
     assert scope_history.status_code == 200
     assert [entry["event_id"] for entry in scope_history.json()["history"]] == [
         latest["event_id"], first["event_id"],
     ]
-    other_history = await client.get(f"{other_path}/settings", headers=OPERATOR_HEADERS)
+    other_history = await client.get(f"{other_path}/settings")
     assert other_history.status_code == 200
     other_entry, = other_history.json()["history"]
     assert other_entry["changes"] == {
@@ -348,28 +335,28 @@ async def test_scope_settings_read_definitions_and_audit_history(client, db, tmp
 async def test_plan_estimate_setting_validates_the_ceiling_and_records_history(client, db, tmp_path):
     preset, scope = await _scope(db, tmp_path / "plan-settings-repo")
     path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
-    definitions = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["definitions"]
+    definitions = (await client.get(f"{path}/settings")).json()["definitions"]
     plan = definitions["max_plan_estimate_minutes"]
     assert (plan["type"], plan["minimum"], plan["maximum"], plan["default"]) == ("integer", 15, 120, 60)
     for invalid in (14, 121):
-        response = await client.patch(path, headers=OPERATOR_HEADERS, json={"max_plan_estimate_minutes": invalid})
+        response = await client.patch(path, json={"max_plan_estimate_minutes": invalid})
         assert response.status_code == 422
 
     update = {"max_item_effort_minutes": 80, "max_plan_estimate_minutes": 75}
-    response = await client.patch(path, headers=OPERATOR_HEADERS, json=update)
+    response = await client.patch(path, json=update)
     assert response.status_code == 200
     assert {name: response.json()[name] for name in update} == update
-    refused = await client.patch(path, headers=OPERATOR_HEADERS, json={"max_item_effort_minutes": 74})
+    refused = await client.patch(path, json={"max_item_effort_minutes": 74})
     assert (refused.status_code, refused.json()["detail"]) == (422, "plan_estimate_limit_exceeds_effort_ceiling")
     await db.refresh(scope)
     assert (scope.max_item_effort_minutes, scope.max_plan_estimate_minutes) == (80, 75)
 
-    response = await client.patch(path, headers=OPERATOR_HEADERS, json={
+    response = await client.patch(path, json={
         "max_item_effort_minutes": 45, "max_plan_estimate_minutes": None,
     })
     assert response.status_code == 200
     assert response.json()["max_plan_estimate_minutes"] == 45
-    readback = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()
+    readback = (await client.get(f"{path}/settings")).json()
     plan = readback["definitions"]["max_plan_estimate_minutes"]
     assert (plan["maximum"], plan["default"]) == (45, 45)
     assert [row["changes"]["max_plan_estimate_minutes"] for row in readback["history"]] == [
@@ -379,9 +366,9 @@ async def test_plan_estimate_setting_validates_the_ceiling_and_records_history(c
     create_url = f"/api/v1/agent-teams/presets/{preset.id}/github-scopes"
     payload = {"repo_owner": "owner", "repo_name": "plan-create", "repo_path": scope.repo_path,
                "max_item_effort_minutes": 45}
-    refused = await client.post(create_url, headers=OPERATOR_HEADERS, json=payload | {"max_plan_estimate_minutes": 46})
+    refused = await client.post(create_url, json=payload | {"max_plan_estimate_minutes": 46})
     assert (refused.status_code, refused.json()["detail"]) == (422, "plan_estimate_limit_exceeds_effort_ceiling")
-    created = await client.post(create_url, headers=OPERATOR_HEADERS, json=payload)
+    created = await client.post(create_url, json=payload)
     assert created.status_code == 200
     assert created.json()["max_plan_estimate_minutes"] == 45
 
@@ -393,9 +380,9 @@ async def test_scope_settings_history_records_private_fields_without_values(clie
     path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
     payload = {"build_command_hint": "private-local-operation {parallelism}"}
     for _ in range(2):
-        assert (await client.patch(path, headers=OPERATOR_HEADERS, json=payload)).status_code == 200
+        assert (await client.patch(path, json=payload)).status_code == 200
 
-    response = await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)
+    response = await client.get(f"{path}/settings")
     assert response.status_code == 200
     entry, = response.json()["history"]
     assert entry["changes"] == {}
@@ -423,7 +410,7 @@ async def test_scope_patch_rolls_back_settings_and_history_on_audit_error(client
 
     monkeypatch.setattr(audit, "record_event", fail_after_insert)
     with pytest.raises(RuntimeError, match="synthetic settings audit failure"):
-        await client.patch(f"/api/v1/agent-teams/github-scopes/{scope_id}", headers=OPERATOR_HEADERS,
+        await client.patch(f"/api/v1/agent-teams/github-scopes/{scope_id}",
                            json={"max_item_effort_minutes": 45, "reason": "Change budget",
                                  "merge_check_wait_minutes": 12, "effort_extension_cap_minutes": 7,
                                  "effort_extension_cap_percent": 10, "max_scope_amendments": 2})
@@ -455,22 +442,22 @@ async def _assert_scope_timing_settings_validate_and_record_history(
     path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
     create_url = f"/api/v1/agent-teams/presets/{preset.id}/github-scopes"
     payload = {"repo_owner": "owner", "repo_name": "new-timing", "repo_path": scope.repo_path, "enabled": False}
-    initial = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()
+    initial = (await client.get(f"{path}/settings")).json()
     definition = initial["definitions"][field]
     assert (definition["type"], definition["default"], definition["minimum"], definition["maximum"]) == (
         "integer", default, minimum, maximum,
     )
     assert getattr(scope, field) == default
     for invalid in (minimum - 1, maximum + 1, True):
-        assert (await client.post(create_url, headers=OPERATOR_HEADERS, json={**payload, field: invalid})).status_code == 422
-        assert (await client.patch(path, headers=OPERATOR_HEADERS, json={field: invalid})).status_code == 422
-    assert (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["history"] == []
+        assert (await client.post(create_url, json={**payload, field: invalid})).status_code == 422
+        assert (await client.patch(path, json={field: invalid})).status_code == 422
+    assert (await client.get(f"{path}/settings")).json()["history"] == []
 
-    created = await client.post(create_url, headers=OPERATOR_HEADERS, json={**payload, field: custom})
+    created = await client.post(create_url, json={**payload, field: custom})
     assert created.status_code == 200 and created.json()[field] == custom
-    changed = await client.patch(path, headers=OPERATOR_HEADERS, json={field: custom, "reason": "Tune scope limits"})
+    changed = await client.patch(path, json={field: custom, "reason": "Tune scope limits"})
     assert changed.status_code == 200 and changed.json()[field] == custom
-    record, = (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["history"]
+    record, = (await client.get(f"{path}/settings")).json()["history"]
     assert record["changes"] == {field: {"before": default, "after": custom}}
     assert (record["actor_kind"], record["via"], record["reason"]) == ("operator", "api", "Tune scope limits")
     assert record["occurred_at"]
@@ -497,27 +484,27 @@ async def _assert_scope_safety_bound_only_requires_confirmation_for_increase(cli
     _, scope = await _scope(db, tmp_path / "safety-bounds")
     path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
     settings_path = f"{path}/settings"
-    settings = (await client.get(settings_path, headers=OPERATOR_HEADERS)).json()
+    settings = (await client.get(settings_path)).json()
     definition = settings["definitions"][field]
     assert (definition["type"], definition["minimum"], definition["maximum"], definition["default"]) == (
         "integer", 0, maximum, default,
     )
     for invalid in (-1, maximum + 1, True, "2"):
-        assert (await client.patch(path, headers=OPERATOR_HEADERS, json={field: invalid})).status_code == 422
+        assert (await client.patch(path, json={field: invalid})).status_code == 422
     for confirm in ({}, {"confirm": "Safety_Bounds"}):
-        refused = await client.patch(path, headers=OPERATOR_HEADERS, json={field: default + 1, **confirm})
+        refused = await client.patch(path, json={field: default + 1, **confirm})
         assert refused.status_code == 400
         assert refused.json()["detail"] == {
             "code": "director_confirmation_required", "confirm": "safety_bounds",
             "increases": {field: {"before": default, "after": default + 1}},
         }
-    assert (await client.get(settings_path, headers=OPERATOR_HEADERS)).json()["history"] == []
+    assert (await client.get(settings_path)).json()["history"] == []
 
-    tight = await client.patch(path, headers=OPERATOR_HEADERS, json={field: 0})
+    tight = await client.patch(path, json={field: 0})
     assert tight.status_code == 200 and tight.json()[field] == 0
-    loose = await client.patch(path, headers=OPERATOR_HEADERS, json={field: default, "confirm": "safety_bounds"})
+    loose = await client.patch(path, json={field: default, "confirm": "safety_bounds"})
     assert loose.status_code == 200 and loose.json()[field] == default
-    history = (await client.get(settings_path, headers=OPERATOR_HEADERS)).json()["history"]
+    history = (await client.get(settings_path)).json()["history"]
     assert [event["changes"] for event in history] == [
         {field: {"before": 0, "after": default}}, {field: {"before": default, "after": 0}},
     ]
@@ -530,17 +517,17 @@ async def test_scope_safety_bound_refuses_mail_even_with_operator_token(client, 
     from app.utils import peer_process
     from tests.agent_mail.test_api import _dispatch_approval_fixture
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda *_args: True)
     _, _, tokens = await _dispatch_approval_fixture(db)
     _, scope = await _scope(db, tmp_path / "director-only")
     path = f"/api/v1/agent-teams/github-scopes/{scope.id}"
-    refused = await client.patch(path, headers={**OPERATOR_HEADERS, "X-Synth-City-Session-Token": tokens[1]},
-                                 json={"max_scope_amendments": 2})
+    async with emergency_key(app) as key:
+        refused = await key.patch(path, headers={"X-Synth-City-Session-Token": tokens[1]},
+                                  json={"max_scope_amendments": 2})
     assert refused.status_code == 403 and refused.json()["detail"]["code"] == "director_action_not_via_mail"
     await db.refresh(scope)
     assert scope.max_scope_amendments == 3
-    assert (await client.get(f"{path}/settings", headers=OPERATOR_HEADERS)).json()["history"] == []
+    assert (await client.get(f"{path}/settings")).json()["history"] == []
 
 
 class ApiGitRunner:
@@ -1088,7 +1075,7 @@ async def test_continuation_proposal_guard_rejects_database_current_non_escalate
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_operator_lists_and_cancels_continuation_without_secret_projection(
-    client, db, tmp_path, monkeypatch
+    client, nobody, db, tmp_path, monkeypatch
 ):
     scope, item, _workspace, owner_slot, owner = await _continuation_proposal_context(
         db, tmp_path
@@ -1120,21 +1107,23 @@ async def test_operator_lists_and_cancels_continuation_without_secret_projection
     approval.request_message_id = root.id
     await db.commit()
 
-    unauthenticated = await client.get(
+    unauthenticated = await nobody.get(
         f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions"
     )
-    listed = await client.get(
-        f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions",
-        headers=OPERATOR_HEADERS,
-    )
+    shorter = await client.get(f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions")
+    async with admin(app, db) as person:
+        listed = await person.get(f"/api/v1/agent-teams/github-work-items/{item.id}/scope-revisions")
     cancelled = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/continuation-requests/"
         f"{approval.id}/cancel",
-        headers=OPERATOR_HEADERS,
     )
 
     assert unauthenticated.status_code == 401
-    assert unauthenticated.json()["detail"] == "operator_token_required"
+    assert unauthenticated.json()["detail"] == "signin_required"
+    # A signed-in member gets a shorter list, without the commands, even as the team's Director.
+    assert shorter.status_code == 200 and len(shorter.json()) == 1
+    assert "allowed_commands" not in shorter.json()[0]
+    assert "expected_lease_token_hash" not in shorter.text and "lease-secret" not in shorter.text
     assert listed.status_code == 200
     assert len(listed.json()) == 1
     assert listed.json()[0]["allowed_commands"] == revision.allowed_commands
@@ -1182,16 +1171,27 @@ async def test_work_item_feed_bulk_projects_normalized_continuation_authority(
         if statement.lstrip().upper().startswith("SELECT"):
             statements.append(statement)
 
-    event.listen(db.bind.sync_engine, "before_cursor_execute", count_statement)
-    try:
-        response = await client.get(
-            f"/api/v1/agent-teams/presets/{scope.preset_id}/github-work-items"
-        )
-    finally:
-        event.remove(db.bind.sync_engine, "before_cursor_execute", count_statement)
+    counts, answers = [], []
+    for number in (None, 75):  # one more row needs no more reads
+        if number is not None:
+            db.add(GithubWorkItem(scope_id=scope.id, issue_number=number, issue_title="One more", issue_url="u3",
+                                  github_updated_at=datetime(2026, 1, 1)))
+            await db.commit()
+        statements.clear()
+        event.listen(db.bind.sync_engine, "before_cursor_execute", count_statement)
+        try:
+            answer = await client.get(
+                f"/api/v1/agent-teams/presets/{scope.preset_id}/github-work-items"
+            )
+        finally:
+            event.remove(db.bind.sync_engine, "before_cursor_execute", count_statement)
+        counts.append(len(statements))
+        answers.append(answer)
 
-    assert response.status_code == 200
-    assert len(statements) <= 4
+    response, longer = answers
+    assert response.status_code == longer.status_code == 200
+    assert len(longer.json()["items"]) == 3
+    assert counts[0] == counts[1] <= 12  # 2 for the caller, 4 for the rows, 6 for what they wait for
     body = response.json()
     assert len(body["items"]) == 2
     projected = next(row for row in body["items"] if row["id"] == item.id)
@@ -1237,7 +1237,6 @@ async def test_work_item_feed_bulk_projects_normalized_continuation_authority(
     abandoned = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/abandon",
         json={"reason": "operator stopped the continuation"},
-        headers=OPERATOR_HEADERS,
     )
 
     assert abandoned.status_code == 200
@@ -1268,7 +1267,6 @@ async def test_retry_blocks_pending_approval_and_active_revision(
 
     pending = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/retry",
-        headers=OPERATOR_HEADERS,
     )
 
     assert pending.status_code == 409
@@ -1280,7 +1278,6 @@ async def test_retry_blocks_pending_approval_and_active_revision(
     await db.commit()
     active = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/retry",
-        headers=OPERATOR_HEADERS,
     )
 
     assert active.status_code == 409
@@ -1338,7 +1335,7 @@ def _credential_resolution(start="proc-start"):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_mints_only_for_kernel_derived_owner(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     _, scope, _, _, workspace = await _credential_context(db, tmp_path)
     monkeypatch.setattr(
@@ -1363,7 +1360,7 @@ async def test_git_credential_mints_only_for_kernel_derived_owner(
         lambda *_args, **_kwargs: datetime.now(timezone.utc) + timedelta(hours=1),
     )
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "workspace_token": "workspace-secret",
@@ -1404,14 +1401,14 @@ async def test_git_credential_refuses_invalid_target_before_mint(tmp_path_factor
         ({'host': 'example.com'}, 403, 'credential_target_refused'),
         ({'workspace_token': 'stale'}, 403, 'workspace_lease_not_current'),
     ):
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, _agent) as (client, db, tmp_path, monkeypatch):
             await _assert_git_credential_refuses_invalid_target_before_mint(
                 client, db, tmp_path, monkeypatch, updates, status, detail,
             )
 
 
 async def _assert_git_credential_refuses_invalid_target_before_mint(
-    client, db, tmp_path, monkeypatch, updates, status, detail
+    nobody, db, tmp_path, monkeypatch, updates, status, detail
 ):
     _, scope, _, _, _ = await _credential_context(db, tmp_path)
     monkeypatch.setattr(
@@ -1438,7 +1435,7 @@ async def _assert_git_credential_refuses_invalid_target_before_mint(
     }
     payload.update(updates)
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential", json=payload
     )
 
@@ -1448,7 +1445,7 @@ async def _assert_git_credential_refuses_invalid_target_before_mint(
 
 @pytest.mark.asyncio
 async def test_git_credential_repo_mismatch_names_both_repositories(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     _, scope, _, _, _ = await _credential_context(db, tmp_path)
     monkeypatch.setattr(
@@ -1458,7 +1455,7 @@ async def test_git_credential_repo_mismatch_names_both_repositories(
         ),
     )
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "workspace_token": "workspace-secret",
@@ -1478,7 +1475,7 @@ async def test_git_credential_repo_mismatch_names_both_repositories(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_missing_token_refuses_before_pane_walk(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     _, scope, _, _, _ = await _credential_context(db, tmp_path)
     called = False
@@ -1492,7 +1489,7 @@ async def test_git_credential_missing_token_refuses_before_pane_walk(
         "app.api.v1.agent_teams.resolve_request_pane_detailed", resolve
     )
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "protocol": "https",
@@ -1548,7 +1545,7 @@ async def test_git_credential_non_loopback_refuses_before_database_or_mint(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_requires_full_pane_identity(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     _, scope, _, _, _ = await _credential_context(db, tmp_path)
     monkeypatch.setattr(
@@ -1561,7 +1558,7 @@ async def test_git_credential_requires_full_pane_identity(
         lambda **_kwargs: None,
     )
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "workspace_token": "workspace-secret",
@@ -1578,7 +1575,7 @@ async def test_git_credential_requires_full_pane_identity(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_rechecks_owner_after_mint(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     preset, scope, _, item, _ = await _credential_context(db, tmp_path)
     replacement = await _slot(db, preset, 1)
@@ -1600,7 +1597,7 @@ async def test_git_credential_rechecks_owner_after_mint(
 
     monkeypatch.setattr(github_app_auth_service, "mint_repository_token", mint)
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "workspace_token": "workspace-secret",
@@ -1618,7 +1615,7 @@ async def test_git_credential_rechecks_owner_after_mint(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_git_credential_distinguishes_stale_app_and_missing_config(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     _, scope, _, item, workspace = await _credential_context(db, tmp_path)
     monkeypatch.setattr(
@@ -1637,7 +1634,7 @@ async def test_git_credential_distinguishes_stale_app_and_missing_config(
         "path": f"owner/{scope.repo_name}.git",
     }
 
-    unconfigured = await client.post(
+    unconfigured = await nobody.post(
         "/api/v1/agent-teams/git-credential", json=payload
     )
     assert unconfigured.status_code == 503
@@ -1653,7 +1650,7 @@ async def test_git_credential_distinguishes_stale_app_and_missing_config(
         raise GithubAppNotInstalled("owner", scope.repo_name, 55)
 
     monkeypatch.setattr(github_app_auth_service, "mint_repository_token", gone)
-    not_installed = await client.post(
+    not_installed = await nobody.post(
         "/api/v1/agent-teams/git-credential", json=payload
     )
     assert not_installed.status_code == 409
@@ -1674,7 +1671,7 @@ async def test_git_credential_distinguishes_stale_app_and_missing_config(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_failed_credential_refresh_preserves_an_existing_token_quarantine(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     _, scope, _, item, workspace = await _credential_context(db, tmp_path)
     previous_expiry = datetime.utcnow() + timedelta(minutes=20)
@@ -1700,7 +1697,7 @@ async def test_failed_credential_refresh_preserves_an_existing_token_quarantine(
 
     monkeypatch.setattr(github_app_auth_service, "mint_repository_token", gone)
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "workspace_token": "workspace-secret",
@@ -1732,7 +1729,7 @@ async def test_failed_credential_refresh_preserves_an_existing_token_quarantine(
 
 @pytest.mark.asyncio
 async def test_definitive_mint_rejection_does_not_quarantine_a_first_request(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
     _, scope, _, item, workspace = await _credential_context(db, tmp_path)
     monkeypatch.setattr(
@@ -1750,7 +1747,7 @@ async def test_definitive_mint_rejection_does_not_quarantine_a_first_request(
 
     monkeypatch.setattr(github_app_auth_service, "mint_repository_token", rejected)
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "workspace_token": "workspace-secret",
@@ -1775,14 +1772,14 @@ async def test_definitive_mint_rejection_does_not_quarantine_a_first_request(
 @pytest.mark.asyncio
 async def test_ambiguous_mint_failure_keeps_the_workspace_quarantined(tmp_path_factory):
     for with_previous_token in [False, True]:
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, _agent) as (client, db, tmp_path, monkeypatch):
             await _assert_ambiguous_mint_failure_keeps_the_workspace_quarantined(
                 client, db, tmp_path, monkeypatch, with_previous_token,
             )
 
 
 async def _assert_ambiguous_mint_failure_keeps_the_workspace_quarantined(
-    client, db, tmp_path, monkeypatch, with_previous_token
+    nobody, db, tmp_path, monkeypatch, with_previous_token
 ):
     _, scope, _, item, workspace = await _credential_context(db, tmp_path)
     if with_previous_token:
@@ -1803,7 +1800,7 @@ async def _assert_ambiguous_mint_failure_keeps_the_workspace_quarantined(
 
     monkeypatch.setattr(github_app_auth_service, "mint_repository_token", ambiguous)
 
-    response = await client.post(
+    response = await nobody.post(
         "/api/v1/agent-teams/git-credential",
         json={
             "workspace_token": "workspace-secret",
@@ -1837,7 +1834,7 @@ async def _assert_ambiguous_mint_failure_keeps_the_workspace_quarantined(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_resume_prepared_attempt_requires_operator_and_preserves_identity(
-    client, db, tmp_path
+    client, nobody, db, tmp_path
 ):
     preset, scope = await _scope(db, tmp_path / "resume-repo")
     owner = await _slot(db, preset, 0)
@@ -1872,12 +1869,11 @@ async def test_resume_prepared_attempt_requires_operator_and_preserves_identity(
         f"{item.id}/resume-attempt"
     )
 
-    unauthorized = await client.post(url, json={"resume": True})
+    unauthorized = await nobody.post(url, json={"resume": True})
     assert unauthorized.status_code == 401
     response = await client.post(
         url,
         json={"resume": True},
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -1933,7 +1929,6 @@ async def test_resume_reassignment_refuses_unknown_previous_owner_liveness(
         f"/api/v1/agent-teams/presets/{preset.id}/work-items/"
         f"{item.id}/resume-attempt",
         json={"resume": True, "reassign_to_slot_id": target.id},
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 409
@@ -1947,9 +1942,8 @@ async def test_resume_reassignment_refuses_unknown_previous_owner_liveness(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_owner_claims_persisted_continuation_with_no_store(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     preset, scope = await _scope(db, tmp_path / "continuation-repo")
     leader = await _slot(db, preset, 0)
     owner = await _slot(db, preset, 1)
@@ -2015,11 +2009,8 @@ async def test_owner_claims_persisted_continuation_with_no_store(
     db.add(workspace)
     await db.commit()
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    response = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    response = await nobody.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/claim-continuation"
     )
 
@@ -2044,9 +2035,8 @@ async def test_owner_claims_persisted_continuation_with_no_store(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_stale_same_slot_member_cannot_claim_continuation_lease(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, owner_slot, owner = await _continuation_proposal_context(
         db, tmp_path
     )
@@ -2080,11 +2070,8 @@ async def test_stale_same_slot_member_cannot_claim_continuation_lease(
     db.add(stale_session)
     await db.commit()
 
-    async def authenticated_session():
-        return stale_session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    response = await client.post(
+    nobody.headers.update(await agent_headers(db, stale_session, monkeypatch))
+    response = await nobody.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/claim-continuation"
     )
 
@@ -2099,9 +2086,8 @@ async def test_stale_same_slot_member_cannot_claim_continuation_lease(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_claim_continuation_does_not_overwrite_handoff_owner_binding(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, owner_slot, owner = await _continuation_proposal_context(
         db, tmp_path
     )
@@ -2152,11 +2138,8 @@ async def test_claim_continuation_does_not_overwrite_handoff_owner_binding(
         handoff_after_lookup,
     )
 
-    async def authenticated_session():
-        return owner_session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    response = await client.post(
+    nobody.headers.update(await agent_headers(db, owner_session, monkeypatch))
+    response = await nobody.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/claim-continuation"
     )
 
@@ -2171,9 +2154,8 @@ async def test_claim_continuation_does_not_overwrite_handoff_owner_binding(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_restarted_owner_reads_the_same_active_continuation_scope(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, owner_slot, owner = await _continuation_proposal_context(
         db, tmp_path
     )
@@ -2228,20 +2210,9 @@ async def test_restarted_owner_reads_the_same_active_continuation_scope(
         sessions.append(session)
     await db.commit()
 
-    async def first_session():
-        return sessions[0]
-
-    async def second_session():
-        return sessions[1]
-
-    app.dependency_overrides[mail_session] = first_session
-    first = await client.post(
-        f"/api/v1/agent-teams/github-work-items/{item.id}/claim-continuation"
-    )
-    app.dependency_overrides[mail_session] = second_session
-    second = await client.post(
-        f"/api/v1/agent-teams/github-work-items/{item.id}/claim-continuation"
-    )
+    url = f"/api/v1/agent-teams/github-work-items/{item.id}/claim-continuation"
+    first = await nobody.post(url, headers=await agent_headers(db, sessions[0], monkeypatch))
+    second = await nobody.post(url, headers=await agent_headers(db, sessions[1], monkeypatch))
 
     assert first.status_code == 200
     assert second.status_code == 200
@@ -2387,23 +2358,19 @@ def _completion_report(item):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_continuation_completion_submits_exact_tree_diff_for_verification(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
     _stub_completion_github(monkeypatch)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    submitted = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    submitted = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_completion_report(item),
     )
-    replay = await client.post(
+    replay = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_completion_report(item),
     )
@@ -2432,16 +2399,15 @@ async def test_continuation_completion_requires_explicit_directory_authority(tmp
         (['src/'], 'src-other/example.py', 409),
         (['src/example.py'], 'src/example.py/child', 409),
     ):
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, _agent) as (client, db, tmp_path, monkeypatch):
             await _assert_continuation_completion_requires_explicit_directory_authority(
                 client, db, tmp_path, monkeypatch, allowed_paths, extra_path, expected,
             )
 
 
 async def _assert_continuation_completion_requires_explicit_directory_authority(
-    client, db, tmp_path, monkeypatch, allowed_paths, extra_path, expected
+    nobody, db, tmp_path, monkeypatch, allowed_paths, extra_path, expected
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(db, tmp_path)
     revision.allowed_paths = allowed_paths
     await db.commit()
@@ -2449,11 +2415,8 @@ async def _assert_continuation_completion_requires_explicit_directory_authority(
         GithubTreeEntry(extra_path, "100755", "blob", "f" * 40)
     ])
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    response = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    response = await nobody.post(
         "/api/v1/agent-teams/dispatch-status", json=_completion_report(item)
     )
     assert response.status_code == expected, response.text
@@ -2529,26 +2492,22 @@ async def test_continuation_completion_does_not_count_a_base_merge_as_scope(tmp_
         ('missing_base', 'continuation_diff_inconclusive'),
         ('foreign_base', 'continuation_diff_inconclusive'),
     ):
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, _agent) as (client, db, tmp_path, monkeypatch):
             await _assert_continuation_completion_does_not_count_a_base_merge_as_scope(
                 client, db, tmp_path, monkeypatch, case, expected,
             )
 
 
 async def _assert_continuation_completion_does_not_count_a_base_merge_as_scope(
-    client, db, tmp_path, monkeypatch, case, expected
+    nobody, db, tmp_path, monkeypatch, case, expected
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(db, tmp_path)
     revision.allowed_paths = ["src/example.py"]
     await db.commit()
     calls = _stub_base_merge_github(monkeypatch, case)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    response = await client.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    response = await nobody.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
     await db.refresh(item)
     await db.refresh(revision)
     await db.refresh(workspace)
@@ -2570,16 +2529,15 @@ async def test_continuation_completion_fails_closed_before_mutation(tmp_path_fac
         ('out_of_scope_mode', 'continuation_paths_out_of_scope'),
         ('inconclusive', 'continuation_diff_inconclusive'),
     ):
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, _agent) as (client, db, tmp_path, monkeypatch):
             await _assert_continuation_completion_fails_closed_before_mutation(
                 client, db, tmp_path, monkeypatch, failure, detail,
             )
 
 
 async def _assert_continuation_completion_fails_closed_before_mutation(
-    client, db, tmp_path, monkeypatch, failure, detail
+    nobody, db, tmp_path, monkeypatch, failure, detail
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     actions = ["edit_production"] if failure == "missing_actions" else None
     _scope, item, _workspace, revision, session = await _active_completion_context(
         db,
@@ -2601,11 +2559,8 @@ async def _assert_continuation_completion_fails_closed_before_mutation(
 
         monkeypatch.setattr(github_client, "get_recursive_tree", inconclusive)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    refused = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    refused = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_completion_report(item),
     )
@@ -2634,9 +2589,8 @@ def _diagnostic_completion_report(item):
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_requires_exact_restored_tree_and_preserves_history(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2664,15 +2618,12 @@ async def test_diagnostic_completion_requires_exact_restored_tree_and_preserves_
     monkeypatch.setattr(github_client, "get_pull", get_pull)
     monkeypatch.setattr(github_client, "get_commit_snapshot", get_commit_snapshot)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    completed = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    completed = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
-    replay = await client.post(
+    replay = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
@@ -2706,9 +2657,8 @@ async def test_diagnostic_completion_requires_exact_restored_tree_and_preserves_
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_exhausted_diagnostic_can_complete_mandatory_exact_restoration(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2749,15 +2699,12 @@ async def test_exhausted_diagnostic_can_complete_mandatory_exact_restoration(
     monkeypatch.setattr(github_client, "get_pull", get_pull)
     monkeypatch.setattr(github_client, "get_commit_snapshot", get_commit_snapshot)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    completed = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    completed = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
-    replay = await client.post(
+    replay = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
@@ -2805,16 +2752,15 @@ async def test_exhausted_diagnostic_can_complete_mandatory_exact_restoration(
 @pytest.mark.asyncio
 async def test_exhausted_diagnostic_completion_rejects_non_budget_contexts(tmp_path_factory):
     for invalid_state in ['wrong_reason', 'not_current', 'wrong_item_status']:
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, _agent) as (client, db, tmp_path, monkeypatch):
             await _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
                 client, db, tmp_path, monkeypatch, invalid_state,
             )
 
 
 async def _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
-    client, db, tmp_path, monkeypatch, invalid_state
+    nobody, db, tmp_path, monkeypatch, invalid_state
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2840,11 +2786,8 @@ async def _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
     monkeypatch.setattr(github_client, "get_pull", get_pull)
     monkeypatch.setattr(github_client, "get_commit_snapshot", get_commit_snapshot)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    refused = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    refused = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
@@ -2863,9 +2806,8 @@ async def _assert_exhausted_diagnostic_completion_rejects_non_budget_contexts(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_rejects_tree_mismatch_and_missing_evidence(
-    client, db, tmp_path, monkeypatch
+    nobody, db, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, _workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2882,17 +2824,14 @@ async def test_diagnostic_completion_rejects_tree_mismatch_and_missing_evidence(
     monkeypatch.setattr(github_client, "get_pull", get_pull)
     monkeypatch.setattr(github_client, "get_commit_snapshot", get_commit_snapshot)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
     missing_evidence = _diagnostic_completion_report(item)
     missing_evidence["evidence"] = {}
-    refused_missing = await client.post(
+    refused_missing = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=missing_evidence,
     )
-    refused_tree = await client.post(
+    refused_tree = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
@@ -2913,12 +2852,11 @@ async def test_diagnostic_completion_rejects_tree_mismatch_and_missing_evidence(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_rechecks_pr_head_after_tree_snapshot(
-    client,
+    nobody,
     db,
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     _scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -2939,11 +2877,8 @@ async def test_diagnostic_completion_rechecks_pr_head_after_tree_snapshot(
     monkeypatch.setattr(github_client, "get_pull", moving_pull)
     monkeypatch.setattr(github_client, "get_commit_snapshot", restored_snapshot)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    refused = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    refused = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
@@ -2965,12 +2900,11 @@ async def test_diagnostic_completion_rechecks_pr_head_after_tree_snapshot(
 @pytest.mark.invariant
 @pytest.mark.asyncio
 async def test_diagnostic_completion_does_not_overwrite_owner_handoff(
-    client,
+    nobody,
     db,
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, workspace, revision, session = await _active_completion_context(
         db, tmp_path
     )
@@ -3017,11 +2951,8 @@ async def test_diagnostic_completion_does_not_overwrite_owner_handoff(
     monkeypatch.setattr(github_client, "get_pull", get_pull)
     monkeypatch.setattr(github_client, "get_commit_snapshot", snapshot_then_handoff)
 
-    async def authenticated_session():
-        return session
-
-    app.dependency_overrides[mail_session] = authenticated_session
-    refused = await client.post(
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    refused = await nobody.post(
         "/api/v1/agent-teams/dispatch-status",
         json=_diagnostic_completion_report(item),
     )
@@ -3084,9 +3015,9 @@ async def test_list_workspaces_derives_all_lease_states(client, db, tmp_path):
     )
     await db.commit()
 
+    await make_admin(db)
     response = await client.get(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -3106,7 +3037,6 @@ async def test_list_workspaces_derives_all_lease_states(client, db, tmp_path):
     assert 89 <= rows[1]["lease_age_seconds"] < 120
     missing = await client.get(
         "/api/v1/agent-teams/github-scopes/999999/workspaces",
-        headers=OPERATOR_HEADERS,
     )
     assert missing.status_code == 404
 
@@ -3128,7 +3058,6 @@ async def test_force_release_with_matching_acquisition(client, db, tmp_path, mon
             "reason": "owner is unavailable",
             "requested_by": "operator",
         },
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -3164,7 +3093,6 @@ async def test_force_release_reports_config_failure_without_clearing_lease(
             "expected_leased_at": leased_at.isoformat(),
             "reason": "owner unavailable",
         },
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 409
@@ -3190,7 +3118,6 @@ async def test_force_release_missing_worktree_clears_lease(client, db, tmp_path)
             "expected_leased_at": leased_at.isoformat(),
             "reason": "worktree directory was removed",
         },
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -3218,7 +3145,6 @@ async def test_force_release_refusal_names_no_lease_token(
             "expected_leased_at": "2020-01-01T00:00:00",
             "reason": "owner is unavailable",
         },
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 409
@@ -3248,7 +3174,6 @@ async def test_force_release_reports_dirty_paths_and_proceeds(
             "expected_leased_at": leased_at.isoformat(),
             "reason": "discard abandoned changes",
         },
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -3273,7 +3198,6 @@ async def test_force_release_rejects_unleased_workspace(client, db, tmp_path):
             "expected_leased_at": "2026-08-08T12:00:00",
             "reason": "nothing owns it",
         },
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 409
@@ -3300,7 +3224,6 @@ async def test_force_release_reports_clean_unpushed_commits(
             "expected_leased_at": leased_at.isoformat(),
             "reason": "discard abandoned commits",
         },
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -3331,7 +3254,6 @@ async def _assert_force_release_requires_reason_and_acquisition(client, db, tmp_
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces/"
         f"{workspace.id}/force-release",
         json=body,
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 422
@@ -3349,7 +3271,6 @@ async def test_create_workspace_provisions_and_honors_explicit_flags(
 
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
         json={
             "path": str(workspace_path),
             "kind": "worktree",
@@ -3380,7 +3301,6 @@ async def test_create_primary_defaults_non_dispatchable_and_never_mutates_git(
 
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
         json={"path": str(repo_path), "kind": "primary"},
     )
 
@@ -3403,7 +3323,6 @@ async def test_create_workspace_rejects_duplicate_before_git_mutation(
 
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
         json={"path": str(missing_path), "kind": "worktree"},
     )
 
@@ -3417,7 +3336,6 @@ async def test_create_workspace_rejects_invalid_kind(client, db, tmp_path):
     _, scope = await _scope(db, tmp_path / "repo")
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
         json={"path": str(tmp_path / "ws"), "kind": "Primary"},
     )
     assert response.status_code == 400
@@ -3436,7 +3354,6 @@ async def test_create_workspace_rejects_path_outside_scope_checkout_parent(
 
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
         json={"path": str(tmp_path / "outside"), "kind": "worktree"},
     )
 
@@ -3457,7 +3374,6 @@ async def test_create_workspace_failure_persists_no_row(
 
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
         json={"path": str(tmp_path / "ws"), "kind": "worktree"},
     )
 
@@ -3511,7 +3427,6 @@ async def _assert_create_workspace_conflicts_include_machine_code(
 
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces",
-        headers=OPERATOR_HEADERS,
         json={
             "path": str(candidate),
             "kind": "worktree",
@@ -3543,7 +3458,6 @@ async def test_reprobe_reenables_only_after_success(client, db, tmp_path, monkey
     monkeypatch.setattr(github_workspace_service, "reset_workspace", succeeds)
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces/{workspace.id}/reprobe",
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -3572,7 +3486,6 @@ async def test_reprobe_failure_stays_disabled_with_block_code(
     monkeypatch.setattr(github_workspace_service, "reset_workspace", fails)
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces/{workspace.id}/reprobe",
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 409
@@ -3618,7 +3531,6 @@ async def _assert_reprobe_guard_runs_before_reset(client, db, tmp_path, monkeypa
     monkeypatch.setattr(github_workspace_service, "reset_workspace", should_not_run)
     response = await client.post(
         f"/api/v1/agent-teams/github-scopes/{scope.id}/workspaces/{workspace.id}/reprobe",
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 409
@@ -3656,7 +3568,6 @@ async def test_abandon_changes_status_but_retains_workspace(client, db, tmp_path
     response = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/abandon",
         json={"reason": "PR will not proceed"},
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 200
@@ -3685,7 +3596,6 @@ async def test_abandon_terminal_item_returns_machine_code(client, db, tmp_path):
 
     response = await client.post(
         f"/api/v1/agent-teams/github-work-items/{item.id}/abandon",
-        headers=OPERATOR_HEADERS,
     )
 
     assert response.status_code == 409
@@ -3790,16 +3700,18 @@ async def _accepted_import_context(db, tmp_path, monkeypatch):
 
 @pytest.mark.invariant
 @pytest.mark.asyncio
-async def test_operator_import_preserves_authority_and_allows_normal_completion(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+async def test_operator_import_preserves_authority_and_allows_normal_completion(
+    client, nobody, db, tmp_path, monkeypatch
+):
     scope, item, workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     original = (revision.baseline_head_sha, revision.baseline_tree_sha, list(revision.allowed_paths),
                 list(revision.allowed_commands), revision.approval_request_id, revision.acknowledged_at,
                 item.retry_count, revision.failed_head_count, item.delivery_policy_revision,
                 workspace.lease_token, workspace.leased_item_id)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
-    recorded = await client.post(url, json=request, headers=OPERATOR_HEADERS)
-    replay = await client.post(url, json=request, headers=OPERATOR_HEADERS)
+    await make_admin(db)
+    recorded = await client.post(url, json=request)
+    replay = await client.post(url, json=request)
     assert recorded.status_code == 200, recorded.text
     assert replay.status_code == 200 and replay.json()["status"] == "already_recorded"
     await db.refresh(revision); await db.refresh(item); await db.refresh(workspace)
@@ -3808,14 +3720,13 @@ async def test_operator_import_preserves_authority_and_allows_normal_completion(
             item.retry_count, revision.failed_head_count, item.delivery_policy_revision,
             workspace.lease_token, workspace.leased_item_id) == original
     assert item.dispatch_status == "dispatched" and revision.status == "active"
-    history = await client.get(url, headers=OPERATOR_HEADERS)
+    history = await client.get(url)
     assert history.status_code == 200 and history.headers["cache-control"] == "no-store"
     assert history.json()["imports"][0]["paths"] == ["scripts/run.sh"]
     assert "context_sha256" not in history.text and "lease-secret" not in history.text
 
-    async def authenticated_session(): return session
-    app.dependency_overrides[mail_session] = authenticated_session
-    submitted = await client.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
+    nobody.headers.update(await agent_headers(db, session, monkeypatch))
+    submitted = await nobody.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
     assert submitted.status_code == 200, submitted.text
     await db.refresh(item); await db.refresh(revision)
     assert item.dispatch_status == "verifying" and revision.status == "submitted"
@@ -3827,18 +3738,17 @@ async def test_operator_import_preserves_authority_and_allows_normal_completion(
 @pytest.mark.asyncio
 async def test_import_never_allows_changed_or_unregistered_outside_file(tmp_path_factory):
     for change in ['blob', 'mode', 'deleted', 'foreign_merge', 'unregistered']:
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, admin) as (client, db, tmp_path, monkeypatch):
             await _assert_import_never_allows_changed_or_unregistered_outside_file(
                 client, db, tmp_path, monkeypatch, change,
             )
 
 
 async def _assert_import_never_allows_changed_or_unregistered_outside_file(client, db, tmp_path, monkeypatch, change):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, _workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
     if change != "unregistered":
-        response = await client.post(url, json=request, headers=OPERATOR_HEADERS)
+        response = await client.post(url, json=request)
         assert response.status_code == 200, response.text
     if change == "foreign_merge":
         async def not_ancestor(*_args, **_kwargs): return False
@@ -3854,9 +3764,9 @@ async def _assert_import_never_allows_changed_or_unregistered_outside_file(clien
                     "6" * 40 if change == "blob" else "9" * 40)
             return values
         monkeypatch.setattr(github_client, "get_recursive_tree", changed_tree)
-    async def authenticated_session(): return session
-    app.dependency_overrides[mail_session] = authenticated_session
-    refused = await client.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
+    async with anonymous(app) as agent:
+        agent.headers.update(await agent_headers(db, session, monkeypatch))
+        refused = await agent.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
     assert refused.status_code == 409 and refused.json()["detail"] == "continuation_paths_out_of_scope"
     await db.refresh(item); await db.refresh(revision)
     assert item.dispatch_status == "dispatched" and revision.status == "active"
@@ -3875,7 +3785,7 @@ async def test_source_import_registration_refuses_without_proof_or_current_autho
         'ancestry',
         'replay',
     ):
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, admin) as (client, db, tmp_path, monkeypatch):
             await _assert_source_import_registration_refuses_without_proof_or_current_authority(
                 client, db, tmp_path, monkeypatch, problem,
             )
@@ -3894,10 +3804,11 @@ async def _assert_source_import_registration_refuses_without_proof_or_current_au
         async def not_ancestor(*_args, **_kwargs): return False
         monkeypatch.setattr(github_client, "is_commit_ancestor", not_ancestor)
     elif problem == "replay":
-        first = await client.post(url, json=request, headers=OPERATOR_HEADERS)
+        first = await client.post(url, json=request)
         assert first.status_code == 200, first.text
         request["accepted_source_sha"] = "6" * 40
-    refused = await client.post(url, json=request, headers={} if problem == "unauthenticated" else OPERATOR_HEADERS)
+    async with anonymous(app) as nobody:
+        refused = await (nobody if problem == "unauthenticated" else client).post(url, json=request)
     assert refused.status_code == (401 if problem == "unauthenticated" else 409), refused.text
     await db.refresh(item); await db.refresh(revision)
     assert item.dispatch_status == "dispatched" and revision.status == "active"
@@ -3921,7 +3832,7 @@ async def test_source_import_refuses_foreign_malformed_or_incomplete_evidence(tm
         'confirmed_head',
         'CI_pending',
     ):
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, admin) as (client, db, tmp_path, monkeypatch):
             await _assert_source_import_refuses_foreign_malformed_or_incomplete_evidence(
                 client, db, tmp_path, monkeypatch, problem,
             )
@@ -3958,7 +3869,7 @@ async def _assert_source_import_refuses_foreign_malformed_or_incomplete_evidence
                      "status": "in_progress", "conclusion": None}]
         monkeypatch.setattr(github_client, "list_check_runs_for_ref", pending)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
-    refused = await client.post(url, json=request, headers=OPERATOR_HEADERS)
+    refused = await client.post(url, json=request)
     assert refused.status_code == 409, refused.text
     await db.refresh(item); await db.refresh(revision)
     assert item.dispatch_status == "dispatched" and item.retry_count == 3
@@ -3979,7 +3890,7 @@ async def test_source_import_registration_refuses_late_authority_change(tmp_path
         'ACK',
         'capacity',
     ):
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, admin) as (client, db, tmp_path, monkeypatch):
             await _assert_source_import_registration_refuses_late_authority_change(
                 client, db, tmp_path, monkeypatch, change,
             )
@@ -4016,7 +3927,7 @@ async def _assert_source_import_registration_refuses_late_authority_change(clien
         return value
     monkeypatch.setattr(github_client, "get_pull", changed_pull)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
-    refused = await client.post(url, json=request, headers=OPERATOR_HEADERS)
+    refused = await client.post(url, json=request)
     assert refused.status_code == 409 and refused.json()["detail"] == "source_import_context_changed"
     await db.refresh(item); await db.refresh(revision)
     assert item.dispatch_status == "dispatched" and item.retry_count == 3
@@ -4028,17 +3939,16 @@ async def _assert_source_import_registration_refuses_late_authority_change(clien
 @pytest.mark.asyncio
 async def test_source_import_completion_keeps_context_and_ancestry_guards(tmp_path_factory):
     for problem in ['stale_context', 'late_scope', 'inconclusive']:
-        async with _workspace_case(tmp_path_factory) as (client, db, tmp_path, monkeypatch):
+        async with _workspace_case(tmp_path_factory, admin) as (client, db, tmp_path, monkeypatch):
             await _assert_source_import_completion_keeps_context_and_ancestry_guards(
                 client, db, tmp_path, monkeypatch, problem,
             )
 
 
 async def _assert_source_import_completion_keeps_context_and_ancestry_guards(client, db, tmp_path, monkeypatch, problem):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     scope, item, _workspace, revision, session, request = await _accepted_import_context(db, tmp_path, monkeypatch)
     url = f"/api/v1/agent-teams/presets/{scope.preset_id}/work-items/{item.id}/accepted-source-imports"
-    response = await client.post(url, json=request, headers=OPERATOR_HEADERS)
+    response = await client.post(url, json=request)
     assert response.status_code == 200, response.text
     if problem == "stale_context":
         item.delivery_policy_revision += 1
@@ -4050,9 +3960,9 @@ async def _assert_source_import_completion_keeps_context_and_ancestry_guards(cli
                 .values(base_ref="origin/other").execution_options(synchronize_session=False))
             return True
         monkeypatch.setattr(github_client, "is_commit_ancestor", changed_ancestry)
-    async def authenticated_session(): return session
-    app.dependency_overrides[mail_session] = authenticated_session
-    refused = await client.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
+    async with anonymous(app) as agent:
+        agent.headers.update(await agent_headers(db, session, monkeypatch))
+        refused = await agent.post("/api/v1/agent-teams/dispatch-status", json=_completion_report(item))
     expected = {"stale_context": "continuation_paths_out_of_scope", "late_scope": "stale_continuation_context",
                 "inconclusive": "continuation_import_inconclusive"}[problem]
     assert refused.status_code == 409 and refused.json()["detail"] == expected, refused.text

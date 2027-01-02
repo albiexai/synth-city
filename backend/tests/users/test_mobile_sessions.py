@@ -1,12 +1,15 @@
 """Exercise the mobile credential at the HTTP boundary with synthetic sessions and panes."""
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from importlib import import_module
 from unittest.mock import Mock
+from urllib.parse import unquote
 
 import pytest
+import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -21,12 +24,13 @@ from app.models.base import configure_sqlite_connection
 from app.models.database import FactoryUser, UserSession
 from app.services import user_sessions
 from app.services.agent_bridge import discovery, terminal_access
+from tests.auth_clients import gated_app
 from tests.users.test_user_sessions import AUTH, USER_SESSION, issue_session
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import OPERATOR, refusal
 from tests.users.test_users_api import user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 
 
 @pytest.fixture
@@ -36,45 +40,151 @@ def mobile_config(signin_config, monkeypatch):
     return signin_config
 
 
-async def test_mobile_write_exemptions_are_exact():
-    from app.api.v1.mobile_session_authority import MOBILE_WRITE_EXEMPTIONS
+API = "/api/v1"
+SESSIONS = f"{API}/supervisor-sessions"
+CONTROL_WRITES = [("POST", SESSIONS), ("POST", f"{SESSIONS}/7/stop"), ("POST", f"{SESSIONS}/7/restart")]
+CONTROL_REQUESTS = [*CONTROL_WRITES, ("GET", f"{SESSIONS}/7/terminal-ticket?purpose=type")]
 
-    assert MOBILE_WRITE_EXEMPTIONS == {("POST", "/auth/sign-out")}
 
-
-async def test_mobile_session_denies_all_writes_before_routing(user_store, mobile_config, monkeypatch):
-    _, _, headers = await issue_session(user_store, "mobile-admin", role="admin", client="mobile")
-    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
+@pytest_asyncio.fixture
+async def inert(user_store, mobile_config, monkeypatch):
+    """The real middleware, in front of a router that only notes what reaches it."""
     reached = []
 
-    async def inert_dispatch(scope, receive, send):
+    async def note(scope, receive, send):
         reached.append((scope["method"], scope["path"]))
         await Response(status_code=204)(scope, receive, send)
 
-    monkeypatch.setattr(app, "router", inert_dispatch)
+    monkeypatch.setattr(database, "AsyncSessionLocal", user_store)
+    monkeypatch.setattr(app, "router", note)
     monkeypatch.setattr(app, "middleware_stack", None)
-    exemption = ("POST", f"{AUTH}/sign-out")
-    writes = {(method, path) for method, path in ROUTE_AUTHORITY if method not in {"GET", "HEAD", "WEBSOCKET"}}
-    assert exemption in writes
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        for method, path in sorted(writes):
-            path = re.sub(r"\{[^}]+\}", "fixture", path)
-            response = await client.request(method, path, headers=headers)
-            if (method, path) == exemption:
-                assert response.status_code == 204
-            else:
-                assert refusal(response) == (403, "read_only_session"), (method, path)
+        yield client, reached
 
-        for method, path in (("OPTIONS", exemption[1]), ("TRACE", "/fixture"), ("POST", exemption[1] + "/")):
-            assert refusal(await client.request(method, path, headers=headers)) == (403, "read_only_session")
-        # A supplied operator credential does not change the mobile request's boundary.
-        assert refusal(await client.post("/api/v1/users", headers={**headers, **OPERATOR}, content=b"{")) == (
-            403, "read_only_session",
-        )
-        for method in ("GET", "HEAD"):
-            assert (await client.request(method, "/fixture", headers=headers)).status_code == 204
 
-    assert reached == [exemption, ("GET", "/fixture"), ("HEAD", "/fixture")]
+async def raw_request(path, headers, method="POST"):
+    """Send the path as it is. An HTTP client would tidy it first. Return the status and the detail."""
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    await app({
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
+        "path": unquote(path), "raw_path": path.encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"test"), *((name.lower().encode(), value.encode()) for name, value in headers.items())],
+        "client": ("127.0.0.1", 50000), "server": ("test", 80),
+    }, receive, send)
+    body = b"".join(message.get("body", b"") for message in sent)
+    return sent[0]["status"], json.loads(body)["detail"] if body else None
+
+
+async def test_mobile_write_exemptions_are_exact():
+    from app.api.v1.mobile_session_authority import MOBILE_WRITE_EXEMPTIONS, SUPERVISOR_CONTROL_WRITES
+
+    assert MOBILE_WRITE_EXEMPTIONS == {("POST", "/auth/sign-out")}
+    assert [(method, path.pattern) for method, path in SUPERVISOR_CONTROL_WRITES] == [
+        ("POST", "/supervisor-sessions"), ("POST", "/supervisor-sessions/[0-9]+/(?:stop|restart)"),
+    ]
+
+
+async def check_write_table(inert, headers, control_answer):
+    """Every write of the app: sign-out passes, the control writes get their own answer, the others are refused."""
+    client, reached = inert
+    signout = ("POST", f"{AUTH}/sign-out")
+    writes = {(method, re.sub(r"\{[^}]+\}", "7", path)) for method, path in ROUTE_AUTHORITY
+              if method not in {"GET", "HEAD", "WEBSOCKET"}}
+    assert {signout, *CONTROL_WRITES} < writes
+    for method, path in sorted(writes):
+        response = await client.request(method, path, headers=headers)
+        if (method, path) == signout:
+            assert response.status_code == 204
+        elif (method, path) in CONTROL_WRITES:
+            assert (response.status_code, response.json()["detail"] if response.content else None) == control_answer
+        else:
+            assert refusal(response) == (403, "read_only_session"), (method, path)
+
+    for method, path in (("OPTIONS", signout[1]), ("TRACE", "/fixture"), ("POST", signout[1] + "/"),
+                         ("PUT", SESSIONS), ("DELETE", f"{SESSIONS}/7/stop")):
+        assert refusal(await client.request(method, path, headers=headers)) == (403, "read_only_session")
+    # A supplied operator credential does not change the mobile request's boundary.
+    assert refusal(await client.post("/api/v1/users", headers={**headers, **OPERATOR}, content=b"{")) == (
+        403, "read_only_session",
+    )
+    for method in ("GET", "HEAD"):
+        assert (await client.request(method, "/fixture", headers=headers)).status_code == 204
+    return [entry for entry in reached if entry not in (signout, ("GET", "/fixture"), ("HEAD", "/fixture"))]
+
+
+async def test_old_phone_session_stays_read_only(user_store, inert):
+    _, _, headers = await issue_session(user_store, "old-phone", role="admin", client="mobile")
+    assert await check_write_table(inert, headers, (403, "supervisor_control_required")) == []
+
+
+async def test_other_writes_stay_refused_with_control(user_store, inert):
+    _, _, headers = await issue_session(user_store, "phone", role="admin", client="mobile", supervisor_control=True)
+    assert sorted(await check_write_table(inert, headers, (204, None))) == sorted(CONTROL_WRITES)
+
+
+async def test_bridge_ticket_stays_refused_with_control(user_store, inert):
+    client, reached = inert
+    _, _, headers = await issue_session(user_store, "phone", role="admin", client="mobile", supervisor_control=True)
+    for path, purpose in ((f"{API}/agent-bridge/token", "interactive"), (f"{API}/agent-bridge/token", "attachment"),
+                          (f"{API}/cc-bridge/token", "interactive"), (f"{SESSIONS}/7/terminal-ticket", "attachment")):
+        response = await client.get(path, headers=headers, params={"target": "fixture:0.0", "purpose": purpose})
+        assert refusal(response) == (403, "read_only_session"), (path, purpose)
+    assert reached == []
+
+
+@pytest.mark.parametrize("path", [
+    "/supervisor-sessions/", "/supervisor-sessions/7/stop/", "//supervisor-sessions", "/supervisor-sessions/./7/stop",
+    "/supervisor-sessions/8/../7/stop", "/supervisor-sessions/7a/stop", "/supervisor-sessions/+7/stop",
+    "/supervisor-sessions/%D9%A7/stop", "/supervisor-sessions/7/stop%0A", "/supervisor-sessions/7/stop/more",
+    "/supervisor-sessions/8%2F..%2F7/stop",
+])
+async def test_path_tricks_are_refused(user_store, inert, path):
+    _, _, headers = await issue_session(user_store, "phone", client="mobile", supervisor_control=True)
+    assert await raw_request(API + path, headers) == (403, "read_only_session")
+    assert inert[1] == []
+
+
+async def test_encoded_path_gets_the_decision_of_the_route_it_reaches(user_store, mobile_config):
+    _, _, old = await issue_session(user_store, "old-phone", client="mobile")
+    _, _, phone = await issue_session(user_store, "phone", client="mobile", supervisor_control=True)
+    with gated_app(user_store):
+        for path in ("/supervisor-sessions/7/%73top", "/supervisor-sessions%2F7%2Fstop"):
+            assert await raw_request(API + path, old) == (403, "supervisor_control_required")
+            # The answer of the stop route itself: there is no session 7.
+            assert await raw_request(API + path, phone) == (404, "supervisor_session_missing")
+
+
+@pytest.mark.parametrize("control", [False, True], ids=["old", "consenting"])
+@pytest.mark.parametrize("header", [
+    "Authorization", "X-Synth-City-Session-Token", "X-Synth-City-Proposed-Session-Token",
+    "X-Synth-City-Supervisor-Session",
+])
+async def test_control_with_a_mail_token_or_supervisor_header_is_refused(user_store, inert, header, control):
+    client, reached = inert
+    _, _, headers = await issue_session(user_store, "phone", client="mobile", supervisor_control=control)
+    for method, path in CONTROL_REQUESTS:
+        response = await client.request(method, path, headers={**headers, header: "synthetic"})
+        assert refusal(response) == (403, "mixed_credentials"), (method, path)
+    assert reached == []
+
+
+async def test_control_with_a_second_session_header_is_refused(user_store, inert):
+    client, reached = inert
+    _, _, phone = await issue_session(user_store, "phone", client="mobile", supervisor_control=True)
+    _, _, browser = await issue_session(user_store, "browser")
+    for method, path in CONTROL_REQUESTS:
+        response = await client.request(method, path, headers=[*phone.items(), *browser.items()])
+        assert refusal(response) == (403, "mixed_credentials"), (method, path)
+    assert reached == []
+    # The rule is for phones. A browser session may still come with the operator key.
+    assert (await client.post(SESSIONS, headers={**browser, **OPERATOR})).status_code == 204
 
 
 async def test_mobile_guard_uses_the_mounted_database_dependency(user_store, mobile_config, monkeypatch):
@@ -195,8 +305,14 @@ async def test_sqlite_session_client_upgrade_preserves_existing_sessions(tmp_pat
             db.add(user)
             await db.flush()
             user_id = user.id
-            legacy = {kind: await user_sessions.create_session(db, user_id, kind, None)
-                      for kind in ("browser", "device")}
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            legacy = {kind: f"synthetic-legacy-{kind}" for kind in ("browser", "device")}
+            for kind, token in legacy.items():  # this table predates the columns that create_session writes
+                await db.execute(text(
+                    "INSERT INTO user_sessions (user_id, token_sha256, client, created_at, last_used_at, expires_at) "
+                    "VALUES (:user_id, :digest, :kind, :now, :now, :ends)"
+                ), {"user_id": user_id, "digest": sha256(token.encode()).hexdigest(), "kind": kind, "now": now,
+                    "ends": now + timedelta(hours=24)})
         async with engine.connect() as conn:
             await _run_sqlite_compat_migrations(conn)
             await _run_sqlite_compat_migrations(conn)

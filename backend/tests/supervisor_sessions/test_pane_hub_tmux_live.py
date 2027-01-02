@@ -81,8 +81,10 @@ async def expect_text(watcher, marker):
     async with asyncio.timeout(3):
         while marker not in captured:
             frame = await watcher.receive()
-            assert isinstance(frame, bytes)
-            captured.extend(frame)
+            if isinstance(frame, bytes):
+                captured.extend(frame)
+            else:
+                assert frame["type"] == "size"
 
 
 async def test_private_pipe_stays_on_the_bound_pane_and_keeps_its_size(server, layout, tmp_path):
@@ -91,7 +93,7 @@ async def test_private_pipe_stays_on_the_bound_pane_and_keeps_its_size(server, l
     layout = layout.model_copy(update={"state_dir": directory})
     bound, other = await server.start("bound"), await server.start("other")
     size_before = server.run("display-message", "-p", "-t", bound.pane_id, "#{pane_width} #{pane_height}")
-    reservation = SimpleNamespace(id=1, supervisor_session_id=bound.id, holder_ref="fixture")
+    reservation = SimpleNamespace(id=1, supervisor_session_id=bound.id, holder_ref="fixture", holder_kind="paste")
     hub = pane_hub.PaneHub(bound, layout, session_factory=no_database)
     try:
         first = await hub.subscribe("first")
@@ -104,6 +106,31 @@ async def test_private_pipe_stays_on_the_bound_pane_and_keeps_its_size(server, l
         await expect_text(second, literal.encode())
         assert literal.encode() not in server.run("capture-pane", "-p", "-t", other.pane_id)
         assert server.run("display-message", "-p", "-t", bound.pane_id, "#{pane_width} #{pane_height}") == size_before
+    finally:
+        await hub.close(1001, "fixture_done", release_writer=False)
+
+
+async def test_viewers_get_the_size_of_a_real_pane_and_its_change(server, layout):
+    record = await server.start("bound")
+    reservation = SimpleNamespace(id=1, supervisor_session_id=record.id, holder_ref="fixture", holder_kind="paste")
+
+    def real_size():
+        answer = server.run("display-message", "-p", "-t", record.pane_id, "#{pane_width} #{pane_height}")
+        cols, rows = map(int, answer.split())
+        return {"type": "size", "cols": cols, "rows": rows}
+
+    hub = pane_hub.PaneHub(record, layout, session_factory=no_database)
+    try:
+        viewer = await hub.subscribe("viewer")
+        assert await viewer.receive() == (before := real_size())
+        await expect_text(viewer, b"fixture ready")
+        server.run("resize-window", "-t", record.pane_id, "-x", "100", "-y", "30")
+        await hub.paste_text(reservation, "typed after the change", submit=False)
+        async with asyncio.timeout(3):
+            while isinstance(frame := await viewer.receive(), bytes):
+                pass
+            assert frame == real_size() != before
+            assert b"typed after the change" in await viewer.receive()
     finally:
         await hub.close(1001, "fixture_done", release_writer=False)
 
@@ -121,7 +148,7 @@ async def test_recreated_fixture_pane_refuses_the_old_binding(server, layout):
 
 async def test_restarted_hub_replaces_the_stale_pipe_and_receives_output(server, layout):
     record = await server.start("bound")
-    reservation = SimpleNamespace(id=1, supervisor_session_id=record.id, holder_ref="fixture")
+    reservation = SimpleNamespace(id=1, supervisor_session_id=record.id, holder_ref="fixture", holder_kind="paste")
     old_hub = pane_hub.PaneHub(record, layout, session_factory=no_database)
     await expect_text(await old_hub.subscribe("old"), b"fixture ready")
     # Simulate controller exit: discard local tasks and descriptors, leaving tmux and the FIFO path.

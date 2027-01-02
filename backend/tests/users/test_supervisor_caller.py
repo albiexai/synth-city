@@ -29,7 +29,7 @@ from tests.factory.test_factory_context_keys import add_team
 from tests.users.test_user_sessions import signin_config as signin_config
 from tests.users.test_users_api import refusal, user_store as user_store
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
+pytestmark = [pytest.mark.asyncio, pytest.mark.invariant, pytest.mark.usefixtures("signin_config")]
 API = settings.api_v1_prefix
 MAIL = API + "/external/agent-mail"
 HEADERS = {"X-Synth-City-Supervisor-Session": "101"}
@@ -138,14 +138,10 @@ async def test_pane_credential_cannot_be_combined(client, supervisor, header):
     assert supervisor.calls == 0
 
 
-async def test_remote_and_signin_disabled(client, supervisor, signin_config, user_store):
+async def test_remote_caller_is_refused(supervisor, user_store):
     async with user_store() as db:
         with pytest.raises(HTTPException, match="loopback_required"):
             await caller.resolve_supervisor_caller(request(host="192.0.2.1"), db)
-    signin_config.github_oauth_client_id = ""
-    assert refusal(await client.get(MAIL + "/actors/me", headers=HEADERS)) == (
-        409, "supervisor_identity_signin_required",
-    )
     assert supervisor.calls == 0
 
 
@@ -161,7 +157,7 @@ async def test_gate_covers_every_mounted_api_route_and_docs(monkeypatch):
         for method in getattr(route, "methods", None) or ():
             incoming = request()
             incoming.scope.update(method=method, route=route)
-            allowed = (method, path) in caller._MAIL_ROUTES or (
+            allowed = (method, path) in caller._MAIL_ROUTES | caller._CONVERSATION_ROUTES or (
                 method in {"GET", "HEAD"} and (
                     path in _EXTERNAL_ACTOR_READS or path in _MOUNTED_SHIM_TARGETS and path != _AGENT_BRIDGE_TICKET_PATH
                 )

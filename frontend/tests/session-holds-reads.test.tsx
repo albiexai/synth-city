@@ -5,7 +5,7 @@ import { ProjectProvider } from '../src/contexts/ProjectContext'
 import { ProviderProvider } from '../src/contexts/ProviderContext'
 import { clearOperatorToken, setOperatorToken } from '../src/features/agent-teams/operatorAuth'
 import { refreshCredentials, resetAuthState, useSessionGate } from '../src/features/auth/useSession'
-import { resetRequestTracking, setSigninEnabled, signedIn } from '../src/lib/api'
+import { resetRequestTracking, signedIn } from '../src/lib/api'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
 import { jsonResponse } from './helpers/factory'
 
@@ -43,7 +43,6 @@ const renderProviders = () => render(<MemoryRouter><SessionGate /><ProjectProvid
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()
@@ -51,7 +50,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   resetAuthState()
@@ -60,7 +58,6 @@ afterEach(() => {
 describe('the app-wide reads and the first /auth/status', () => {
   it.each([
     ['sign-in is on', status(true), false],
-    ['sign-in is off', status(false), true],
     ['the status read fails', () => ({ status: 503 }), true],
     ['the status reply is malformed', () => ({ body: { signin_enabled: 'yes' } }), true],
   ])('with no credential, when %s', async (_name, answer, runs) => {
@@ -138,9 +135,9 @@ describe('the app-wide reads and the first /auth/status', () => {
     expect(reads()).not.toContain('projects')
   })
 
-  it('no read starts before the first status ends, and with sign-in off they start when it does', async () => {
+  it('no read starts before the first status ends, and after a failed one they start', async () => {
     let answer!: () => void
-    const pending = new Promise<{ body: unknown }>((resolve) => { answer = () => resolve({ body: { signin_enabled: false, device_flow_enabled: false } }) })
+    const pending = new Promise<{ status: number }>((resolve) => { answer = () => resolve({ status: 503 }) })
     fakeFetch(() => pending)
     renderProviders()
     await settle()

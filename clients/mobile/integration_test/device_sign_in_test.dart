@@ -112,7 +112,7 @@ void main() {
       Future<void> overview(Uri origin) async {
         await waitFor(find.text('Needs you'));
         expect(find.text(origin.origin), findsOneWidget);
-        expect(find.text('Sign in'), findsNothing);
+        expect(find.text('Read only'), findsNothing);
         expect(await sessions.read(origin) != null, isTrue);
         await t.tap(find.byTooltip('More options').hitTestable());
         await t.pumpAndSettle();
@@ -124,12 +124,13 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      Future<_Counts> signIn(Uri origin) async {
+      Future<_Counts> signIn(Uri origin, String choice) async {
         await waitFor(find.text('Check sign-in'));
         await t.tap(find.text('Check sign-in'));
-        await waitFor(find.text('Sign in'));
+        await waitFor(find.text(choice));
         expect(find.text(origin.origin), findsOneWidget);
-        await t.tap(find.text('Sign in'));
+        await t.ensureVisible(find.text(choice));
+        await t.tap(find.text(choice));
         final code = find.byKey(const ValueKey('device-user-code'));
         await waitFor(code);
         // Allow one pending poll before the fake account approves the code.
@@ -165,7 +166,7 @@ void main() {
         Finder label(String text) =>
             find.descendant(of: row(origin), matching: find.text(text));
         await waitFor(label(origin.origin));
-        await waitFor(label('Needs you ${counts.attention}'));
+        await waitFor(label('Needs attention ${counts.attention}'));
         expect(label('In review ${counts.review}'), findsOneWidget);
         expect(label('Signed in'), findsOneWidget);
       }
@@ -190,7 +191,7 @@ void main() {
       }
 
       app.main();
-      final firstCounts = await signIn(first);
+      final firstCounts = await signIn(first, 'Allow control');
       await checkSaved([first]);
       await restart();
       await overview(first);
@@ -207,7 +208,7 @@ void main() {
       expect(find.text(second.origin), findsOneWidget);
       await checkSaved([first]);
       await t.tap(find.text('Add'));
-      final secondCounts = await signIn(second);
+      final secondCounts = await signIn(second, 'Read only');
 
       await restart();
       await waitFor(find.text('Factories'));

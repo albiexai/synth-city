@@ -22,7 +22,6 @@ from app.services.providers.pi_cli import pi_launch_model
 from app.services.providers.platform_env import build_platform_env
 from app.services.supervisor_sessions.tmux import SUPERVISOR_SESSION_PREFIX, supervisor_tmux_command
 from app.services.team_workspace_trust import prepare_workspace_trust
-from app.services.user_sessions import signin_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +37,12 @@ class SpawnSessionError(ValueError):
 
     def __init__(
         self, message: str, workspace_trust_changed: bool = False, *, outcome_uncertain: bool = False,
+        session_name: str | None = None,
     ):
         super().__init__(message)
         self.workspace_trust_changed = workspace_trust_changed
         self.outcome_uncertain = outcome_uncertain
+        self.session_name = session_name  # of the session that can be running
 
 
 def _validate_directory(directory: str) -> str:
@@ -164,20 +165,24 @@ def spawn_session(
 
         # Codex clears the stdio child's environment. Forward the name from this
         # managed launch without persisting the pane's session identifier.
-        command[1:1] = ["--config", f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]']
+        # A reply with images can take 90 seconds, and Codex ends a call after 60 by itself.
+        command[1:1] = [
+            "--config", f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["SYNTH_CITY_SUPERVISOR_SESSION_ID"]',
+            "--config", f"mcp_servers.{MCP_SERVER_NAME}.tool_timeout_sec=120",
+        ]
+        if options.unattended is not None:
+            command = [*options.unattended.codex_proof, *command]
     elif not supervisor and provider.id in {"codex-cli", "muse-cli"}:
         from app.services.agent_mail_install_service import MCP_SERVER_NAME, TEAM_MAIL_ENV_NAMES, TEAM_MAIL_SOURCE_ENV
 
-        # Sign-in off must keep the original registration behavior, even
-        # before the pane binding exists. Do not remove context from pane hooks.
         team_env = extra_env or {}
-        mail_team_context = signin_enabled() and all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)
+        mail_team_context = all(team_env.get(name) for name in TEAM_MAIL_ENV_NAMES)
         if provider.id == "codex-cli":
             if mail_team_context:
                 command[1:1] = ["--config", f"mcp_servers.{MCP_SERVER_NAME}.env_vars={json.dumps(TEAM_MAIL_ENV_NAMES)}"]
         else:
             # Only the managed Mail config expands these aliases. Explicit
-            # empty values prevent inherited context on ordinary or sign-in-off launches.
+            # empty values prevent inherited context on ordinary launches.
             extra_env = {
                 **team_env,
                 **{source: team_env.get(name, "") if mail_team_context else ""
@@ -270,7 +275,9 @@ def spawn_session(
     except FileNotFoundError:
         raise SpawnSessionError("tmux is not installed or not in PATH", trust_changed)
     except subprocess.TimeoutExpired as exc:
-        raise SpawnSessionError("tmux new-session timed out", trust_changed, outcome_uncertain=True) from exc
+        raise SpawnSessionError(
+            "tmux new-session timed out", trust_changed, outcome_uncertain=True, session_name=name,
+        ) from exc
 
     pane_pid = int(identity[1]) if identity else None
     target = f"{name}:{identity[3]}" if identity else f"{name}:0.0"

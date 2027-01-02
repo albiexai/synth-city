@@ -20,8 +20,10 @@ import { useTerminal } from '../src/features/cc-bridge/useTerminal'
 import { AuditMetricsPage } from '../src/features/factory/AuditMetricsPanel'
 import { directorFailure } from '../src/features/factory/components/campaign/CampaignFinish'
 import { ProtectedRemedies } from '../src/features/factory/components/ProtectedRemedies'
-import { ApiHttpError, apiClient, keyWasRefused, resetRequestTracking, setSigninEnabled } from '../src/lib/api'
+import { ApiHttpError, apiClient, keyWasRefused, resetRequestTracking } from '../src/lib/api'
 import { clearUserSession, setUserSession } from '../src/lib/authHeaders'
+
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
 
 // #2089 (S3-b1a, V2 review 274): one failing test per Director-credential guard outside the shared key flow. Each case
 // runs with a session and a stored Director key present, unless it says otherwise, and drives the real page or function
@@ -87,7 +89,6 @@ const sessionOnly = (request: Sent | undefined) => {
 
 beforeEach(() => {
   resetRequestTracking()
-  setSigninEnabled(null)
   clearUserSession()
   clearOperatorToken()
   setOperatorToken('stored-key')
@@ -192,7 +193,6 @@ describe('settings key advice', () => {
 describe('group 2: lib/api.ts merges a caller header over the tab header whatever its letter case', () => {
   beforeEach(() => {
     clearUserSession()
-    setSigninEnabled(true)
   })
 
   it('a Headers instance carrying the key, with a key stored, sends one key value: the caller one', async () => {

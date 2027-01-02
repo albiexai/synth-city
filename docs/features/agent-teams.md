@@ -12,7 +12,7 @@ Teams retains saved rosters (**Members** tab) and autonomy controls (**Autonomy*
 
 The **Autonomy** tab links to each watched repository's settings page (`/repositories/<scope_id>` via **Manage ›**) and provides team-level operational controls:
 
-- **Autonomy toggle & dispatch pause:** turning team autonomy on or off controls polling across all enabled scopes. **Pause new dispatch** / **Resume new dispatch** pauses new work-item assignments (requiring a recorded reason) while active reviews, checks, and automatic merges continue.
+- **Autonomy toggle & dispatch pause:** turning team autonomy on or off controls polling across all enabled scopes. **Pause new dispatch** / **Resume new dispatch** pauses new work-item assignments (requiring a recorded reason) while active reviews, checks, and automatic merges continue. Pause it before you go back to v4.6.1. See [Check before going back](/guide/dependencies#check-before-going-back).
 - **Backlog coordination & queued handoffs:** per watched repository, displays Leader coordination policy/assessments when enabled and any queued Agent Mail handoffs waiting on team members.
 - **Repository setup & limits:** GitHub polling uses host access separately from operator authorization; GitHub App dispatch settings alone do not authenticate polling. Repository setup checks access and labels without creating records or labels. New teams start with automation off; new repository scopes start disabled. Explicit Leader changes require operator authority, a disabled team, and a quiescent team.
 
@@ -48,7 +48,7 @@ The path limit counts entries in the approved request. Each directory entry gran
 
 ## Authorization, reuse and deletion
 
-Roster, watched-repository, autonomy and recovery settings/remedies require the configured operator token. Browser launch planning uses the existing per-tab flow. Protected reads and constrained agent launch APIs have separate authenticated Mail-session principal rules; credentials are separate from GitHub polling and are not a role/bootstrap prompt.
+Roster, watched-repository, autonomy and recovery settings and remedies need a Director of the team or the emergency key. Factory-wide remedies need an admin. See [Who can do what](/guide/users-and-team-directors#who-can-do-what). Browser launch planning uses your signed-in session. Protected reads and constrained agent launch APIs have separate authenticated Mail-session principal rules; credentials are separate from GitHub polling and are not a role/bootstrap prompt.
 
 Normal reuse requires a live pane already bound to its intended slot. Unbound panes block the default plan; an operator must review target/PID and explicitly adopt or choose fresh spawn. An offline actor's link only selects launch context. Agent sessions cannot adopt, include disabled slots, override paths/prompts, force respawn or bypass plan confirmation.
 
@@ -66,7 +66,7 @@ Each team has slots. A slot stores:
 - repository path
 - display name
 - role and charter
-- area labels, the GitHub label names that route an issue to this slot (exact, case-sensitive match)
+- area labels, the GitHub label names that route an issue to this slot (exact, case-sensitive match); if no builder of the team has area labels or expertise, any builder can take an issue
 - expertise, a note that is stored but does not route work yet
 - optional UI color for Agent Bridge cards and terminals
 - optional bootstrap prompt
@@ -218,7 +218,7 @@ Before launch, Synth City computes a plan. The plan checks:
 - provider launch option validity
 - unsafe launch combinations, such as multiple same-repo Codex slots using `resume --last` or Copilot slots using `--continue`
 
-By default, launch only includes enabled slots and only reuses wakeable sessions observed through Agent Bridge. Connected non-tmux Agent Mail sessions can still communicate, but they are not reliable team launch/reuse targets.
+By default, launch only includes enabled slots and only reuses wakeable sessions observed through Agent Bridge. Only an agent that belongs to a team can register for [Agent Mail](/features/agent-mail). Outside tools use their own tokens.
 
 For same-repo Codex or Copilot teams, prefer fresh sessions (`plain`) or explicit `resume` session ids per slot. Do not use Codex `resume --last` or Copilot `--continue` for more than one slot in the same repo: each slot can resume the same conversation and lose the role-specific team boundary.
 
@@ -436,7 +436,7 @@ A bound pane reports Working, Idle or Waiting for input from its terminal title.
 
 ## Supervisor Binding
 
-The Supervisor line of a team page has an **Edit** button. It opens the supervisor binding editor. The editor needs the Director key.
+The Supervisor line of a team page has an **Edit** button. It opens the supervisor binding editor. Saving needs a Director of the team or the emergency key.
 
 - **Bind:** Enter the numeric external actor ID (returned when creating or listing external actors through the External Agent Mail API; the **Agent Mail → External actors** UI manages tokens by actor key, while this dialog takes the numeric ID). Select **Save**. The server checks the ID; an unknown ID returns "No external actor has this id."
 - **Change the grace:** Enter whole seconds, 1 or more. Select **Use the default grace** to remove the override. The default grace is at least 30 minutes.
@@ -461,7 +461,7 @@ A wait's GitHub update time does not identify the repository where the watcher s
 
 The Work notice uses the team and scope filters from the URL. The API returns at most 100 records of each kind and reports truncation. For a truncated waiting list, the notice shows a lower bound.
 
-API: `GET /api/v1/factory/milestone-states` with the optional filters `team_id` and `scope_id`. It needs no operator key. Waits and deferrals come from the watcher; this view only reads them.
+API: `GET /api/v1/factory/milestone-states` with the optional filters `team_id` and `scope_id`. Any signed-in user can read it. Waits and deferrals come from the watcher; this view only reads them.
 
 ## External Local Agents
 
@@ -472,6 +472,6 @@ Local external agents can use the JSON API:
 3. inspect `items` and `plan_hash`
 4. `POST /api/v1/agent-teams/presets/{preset_id}/launch`
 
-Planning (`plan-launch`) accepts the Director key (`X-Synth-City-Operator-Token`) or a qualifying authenticated Mail-session token (`X-Synth-City-Session-Token`). Executing `launch` is a Director action: it requires `X-Synth-City-Operator-Token` plus a reviewed current `confirm_plan_hash` and refuses Mail sessions (`403 director_action_not_via_mail`). A stale plan returns `409` with the updated plan. Skip-plan-confirmation, adoption and launch overrides are also Director-only.
+Planning (`plan-launch`) accepts a Director of the team, the emergency key (`X-Synth-City-Operator-Token`) or a qualifying authenticated Mail-session token (`X-Synth-City-Session-Token`). Executing `launch` is a Director action: it requires a Director of the team or the emergency key, plus a reviewed current `confirm_plan_hash` and refuses Mail sessions (`403 director_action_not_via_mail`). A stale plan returns `409` with the updated plan. Skip-plan-confirmation, adoption and launch overrides are also Director-only.
 
 After a launch, use the [External Agent Orchestration](./external-agent-orchestration.md) Agent Mail API to discover registered participants, send context requests, create handoffs, and poll for answers.

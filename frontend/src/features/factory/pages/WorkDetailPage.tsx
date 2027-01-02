@@ -2,18 +2,19 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { WorkDetailResponse } from "@/types/factory";
 import { WorkItemPanel } from "@/features/agent-teams/WorkItemPanel";
 import { ContextLinks } from "../components/ContextLinks";
+import { DependencyReason } from "../components/DependencyReason";
 import { GithubLink } from "../components/GithubLink";
 import { ProtectedRemedies } from "../components/ProtectedRemedies";
 import { RequiredCiNotice } from "../components/RequiredCiNotice";
 import { ReadStatus } from "../components/ReadStatus";
-import { PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "../components/ScopeEffortLimit";
+import { EffortUsed, PlanEstimate, PlanRefusalNotice, ScopeEffortLimit } from "../components/ScopeEffortLimit";
 import { anchor, panel } from "../components/styles";
 import { Time } from "../components/Time";
 import { SplitParts, StateText } from "../components/WorkTable";
 import { factoryQuery, isCampaignId } from "../filterHelpers";
 import { useObservation } from "../reads";
 import { ownerSessionEvidence, useNow } from "../sessionEvidence";
-import { securityReviewSentence, waitingSentence } from "../waitingActor";
+import { saysDependency, securityReviewSentence, waitingSentence } from "../waitingActor";
 
 export function WorkDetailPage() {
   const { workItemId } = useParams();
@@ -55,11 +56,13 @@ export function WorkDetailPage() {
             </p>
             <ScopeEffortLimit minutes={w.item.scope_default_effort_limit_minutes} />
             <PlanEstimate estimate={w.item.plan_estimate_minutes} limit={w.item.plan_limit_minutes} />
+            <EffortUsed used={w.item.approximate_effort_used_minutes} left={w.item.approximate_effort_left_minutes} />
             <PlanRefusalNotice refusal={w.item.plan_refusal} />
             <SplitParts work={w} />
-            {w.waiting && !w.display_state && (
+            {w.waiting && !w.display_state && !saysDependency(w) && (
               <p>{waitingSentence(w.waiting)}</p>
             )}
+            {w.dependencies && <DependencyReason info={w.dependencies} all />}
             {securityReview && <p>{securityReview}</p>}
             {w.item.dispatch_status === "completed" && (
               <p>

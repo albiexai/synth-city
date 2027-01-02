@@ -32,7 +32,7 @@ from app.models.schemas import (
     SupervisorCheckinRequest,
     SupervisorReportObservation,
 )
-from app.services.agent_mail_service import ActorSendScopeError
+from app.services.agent_mail_service import ActorCredential, ActorSendScopeError
 from app.services.external_agent_mail_service import (
     ExternalAgentMailAuthError,
     ExternalAgentMailCredentialError,
@@ -46,6 +46,7 @@ from app.services import campaign_pace_service as pace
 from app.services.campaign_pace_catalog import Submission
 from app.services.mail_redaction import redact_lease_thread
 from app.services.principal import Principal
+from app.services.request_locality import is_local_request
 from app.services.sqlite_busy_retry import SqliteBusyExhausted
 from app.services.supervisor_caller import SESSION_HEADER, resolve_supervisor_caller
 from app.services.supervisor_ownership import SupervisorOwnershipError, assign_owner, unowned_supervisors
@@ -91,6 +92,7 @@ async def external_actor(
         return await external_agent_mail_service.authenticate_actor(
             db,
             _bearer_token(authorization),
+            local=is_local_request(request),
         )
     except ExternalAgentMailAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
@@ -144,7 +146,7 @@ async def create_external_actor(
     db: AsyncSession = Depends(get_db),
     write_context: dict = Depends(operator_write_context),
 ):
-    """Provision a tab for the verified user or register through the local operator path."""
+    """Provision a tab for the verified user, or register an outside tool: as a local admin, or with the operator key."""
     response.headers["Cache-Control"] = "no-store"
     try:
         principal = route_authority_identity(request)
@@ -152,16 +154,23 @@ async def create_external_actor(
             # Provisioning acquires the policy lock before rechecking the session.
             # Finish any authentication write before entering that transaction.
             await db.commit()
-            return await external_agent_mail_service.provision_browser_actor(
+            create = external_agent_mail_service.provision_browser_actor
+            if not isinstance(actor_request.register_external, bool):
+                raise HTTPException(status_code=422, detail="register_external_must_be_boolean")
+            if actor_request.register_external:
+                if not is_local_request(request):
+                    raise HTTPException(status_code=403, detail="local_request_required")
+                create = external_agent_mail_service.register_owned_actor
+            return await create(
                 db, actor_request, principal.user_id, principal.session_id, operator_audit_actor(write_context),
             )
         if not _is_loopback_request(request):
             raise HTTPException(status_code=403, detail="External actor tokens can only be created locally")
+        await enforce_director_access_path(db, write_context, operator_token=x_synth_city_operator_token,
+                                           source="director_action.create_external_actor")
+        await require_operator(x_synth_city_operator_token)
         actor_id = await external_agent_mail_service.actor_id_for_key(db, actor_request.actor_key)
         if actor_id is not None:
-            await enforce_director_access_path(db, write_context, operator_token=x_synth_city_operator_token,
-                                               source="director_action.create_external_actor")
-            await require_operator(x_synth_city_operator_token)
             return await _change_actor_credential(db, actor_id, "rotate", write_context, actor_request)
         return await external_agent_mail_service.create_actor(db, actor_request)
     except ExternalAgentMailCredentialError as exc:
@@ -350,7 +359,7 @@ async def submit_supervisor_campaign_pace(
     actor: MailExternalActor = Depends(external_actor), db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await pace.submit(db, request_id, request, actor_id=actor.id)
+        return await pace.submit(db, request_id, request, actor_id=actor.id, credential=ActorCredential.of(actor))
     except pace.PaceError as error:
         await db.rollback()
         raise HTTPException(error.status, error.detail()) from None

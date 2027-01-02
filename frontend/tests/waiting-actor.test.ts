@@ -10,6 +10,8 @@ describe("waitingSentence", () => {
   it("shows Not determined with the summary, never the word unknown", () => {
     expect(waitingSentence(waiting("unknown"))).toBe("Not determined: The summary.");
     expect(waitingSentence(waiting("unknown", "B4"))).not.toMatch(/unknown/i);
+    // The dependency is known: its text says what the item waits for.
+    expect(waitingSentence({ ...waiting("unknown"), reason_code: "dependency_hold" })).toBe("The summary.");
   });
 
   it.each([

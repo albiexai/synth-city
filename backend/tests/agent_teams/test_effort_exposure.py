@@ -11,6 +11,7 @@ from sqlalchemy import update
 
 from app.models.database import TeamGithubScope
 from app.services.github_effort_limit_service import EffortLimitError, effort_limit_service as service
+from tests.auth_clients import gated_app, member
 from tests.agent_teams.test_effort_limit import (  # noqa: F401  (fixtures and helpers shared)
     T0, _code, _extend, _item, _limited, _set, fx,
 )
@@ -95,12 +96,13 @@ from app.models.database import (  # noqa: E402
 )
 
 VIEW_KEYS = {"estimate_minutes", "limit_minutes", "extension_minutes", "effective_limit_minutes",
-             "ceiling_minutes", "extension_cap_minutes"}
+             "ceiling_minutes", "extension_cap_minutes", "approximate_used_minutes", "approximate_left_minutes"}
 
 
 def _row(**values):
     return SimpleNamespace(effort_estimate_minutes=values.get("estimate"), effort_limit_minutes=values.get("limit"),
-                           effort_extension_minutes=values.get("extension", 0))
+                           effort_extension_minutes=values.get("extension", 0),
+                           effort_elapsed_seconds=values.get("elapsed", 0))
 
 
 def test_an_item_without_a_recorded_limit_has_no_view():
@@ -110,7 +112,8 @@ def test_an_item_without_a_recorded_limit_has_no_view():
 def test_the_view_shows_the_estimate_the_limit_and_the_room_under_the_ceiling():
     view = service.effort_view(_row(estimate=60, limit=60), SimpleNamespace(max_item_effort_minutes=120))
     assert view == {"estimate_minutes": 60, "limit_minutes": 60, "extension_minutes": 0,
-                    "effective_limit_minutes": 60, "ceiling_minutes": 120, "extension_cap_minutes": 15}
+                    "effective_limit_minutes": 60, "ceiling_minutes": 120, "extension_cap_minutes": 15,
+                    "approximate_used_minutes": 0, "approximate_left_minutes": 60}
 
 
 def test_the_view_shows_an_extension_and_the_room_still_left():
@@ -118,6 +121,8 @@ def test_the_view_shows_an_extension_and_the_room_still_left():
     assert view["extension_minutes"] == 15 and view["effective_limit_minutes"] == 75
     # #1101: another step of up to the per-step cap fits under the ceiling.
     assert view["extension_cap_minutes"] == 15 and set(view) == VIEW_KEYS
+    past = service.effort_view(_row(limit=60, elapsed=75 * 60), SimpleNamespace(max_item_effort_minutes=120))
+    assert (past["approximate_used_minutes"], past["approximate_left_minutes"]) == (75, 0)
 
 
 def test_the_view_clamps_the_next_step_to_the_room_left_under_the_ceiling():
@@ -166,14 +171,21 @@ def _no_private_values(fx, payload):
     assert fx.nonce not in text and "fixture-lease" not in text
 
 
+async def _revision_view(fx):
+    with gated_app(fx.maker) as app:
+        async with fx.maker() as db, member(app, db) as person:
+            answer = await person.get(f"/api/v1/agent-teams/github-work-items/{fx.item_id}/scope-revisions")
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
 @pytest.mark.asyncio
 async def test_the_revision_view_shows_the_recorded_estimate_and_limit(fx):
     await _limited(fx, limit=60)
     await _revision(fx)
-    async with fx.maker() as db:
-        rows = await agent_teams.list_github_work_item_scope_revisions(fx.item_id, principal=None, db=db)
-    assert len(rows) == 1 and rows[0].effort is not None
-    shown = rows[0].effort.model_dump()
+    rows = await _revision_view(fx)
+    assert len(rows) == 1 and rows[0]["effort"] is not None
+    shown = rows[0]["effort"]
     assert set(shown) == VIEW_KEYS and shown["estimate_minutes"] == 60 and shown["limit_minutes"] == 60
     assert shown["extension_cap_minutes"] == 15
     _no_private_values(fx, shown)
@@ -182,14 +194,13 @@ async def test_the_revision_view_shows_the_recorded_estimate_and_limit(fx):
 @pytest.mark.asyncio
 async def test_the_revision_view_without_a_recorded_limit_shows_none(fx):
     await _revision(fx)
-    async with fx.maker() as db:
-        rows = await agent_teams.list_github_work_item_scope_revisions(fx.item_id, principal=None, db=db)
-    assert rows[0].effort is None
+    rows = await _revision_view(fx)
+    assert rows[0]["effort"] is None
 
 
 @pytest.mark.asyncio
 async def test_the_work_item_context_shows_the_estimate_the_limit_and_the_extension(fx):
-    await _limited(fx, limit=60, effort_extension_minutes=15)
+    await _limited(fx, limit=60, effort_extension_minutes=15, effort_elapsed_seconds=20 * 60 + 59)
     await _revision(fx)
     session = await _owner_session(fx)
     async with fx.maker() as db:
@@ -198,6 +209,8 @@ async def test_the_work_item_context_shows_the_estimate_the_limit_and_the_extens
     assert context.effort is not None
     shown = context.effort.model_dump()
     assert shown["limit_minutes"] == 60 and shown["extension_minutes"] == 15
+    # #2623: the minutes used, a started one counted, and what is left of the limit with its extensions.
+    assert (shown["approximate_used_minutes"], shown["approximate_left_minutes"]) == (21, 54)
     assert shown["effective_limit_minutes"] == 75 and shown["ceiling_minutes"] == 120
     assert context.active_revision is not None and context.active_revision.effort == context.effort
     _no_private_values(fx, shown)

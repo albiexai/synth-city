@@ -8,10 +8,11 @@ import { resetFactoryReads } from "../src/features/factory/reads";
 import { InstallationPage } from "../src/features/installation/InstallationPage";
 import type { CheckResult, InstallationChecks, InstallationSettings } from "../src/features/installation/types";
 import { fixtureFetch, jsonResponse, renderRoute, settle } from "./helpers/factory";
+import { asAdmin, signedOut } from "./helpers/authStatus";
 
 // #2229 (IH-4b-4): who is looking. The page reads mode and role; whyNot says why a fix cannot run.
 const auth = vi.hoisted(() => ({
-  mode: "signin_off" as "signin_off" | "emergency_key" | "session" | "signed_out",
+  mode: "session" as "emergency_key" | "session" | "signed_out",
   role: null as "admin" | "member" | null,
   blocked: null as string | null,
   session: false,
@@ -121,7 +122,8 @@ function open(read: Read, path = "/installation") {
 
 beforeEach(() => {
   resetFactoryReads();
-  Object.assign(auth, { mode: "signin_off", role: null, blocked: null, session: false, known: true, credential: null, statusFailed: false, identityReadFinished: false, real: false });
+  asAdmin(); // only an admin views the page and runs its fixes
+  Object.assign(auth, { mode: "session", role: "admin", blocked: null, session: true, known: true, credential: "session:test-session", statusFailed: false, identityReadFinished: false, real: false });
 });
 afterEach(() => { vi.useRealTimers(); cleanup(); resetFactoryReads(); clearOperatorToken(); clearUserSession(); resetAuthState(); vi.unstubAllGlobals(); });
 
@@ -186,7 +188,9 @@ describe("the Installation checks", () => { // invariant
   });
 
   it("sends the Director key on the read and shows a refusal as a message", async () => {
+    signedOut(); // the key is the subject: no session is held
     setOperatorToken("fixture-key");
+    Object.assign(auth, { mode: "emergency_key", role: null, session: false, credential: null });
     const { fetch } = open({ status: 401 });
     expect(await screen.findByRole("alert")).toHaveTextContent("Enter the Director key to continue.");
     const headers = fetch.mock.calls[0][1]?.headers as Record<string, string>;
@@ -226,7 +230,8 @@ describe("Settings in force", () => { // invariant
     fireEvent.click(await screen.findByRole("button", { name: "Copy .env line for OPERATOR_TOKEN (secret value omitted)" }));
     const fallback = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "OPERATOR_TOKEN .env line" });
     expect(fallback).toHaveValue("OPERATOR_TOKEN=");
-    expect(fallback).toHaveFocus();
+    // The page focuses the field in an effect. The field can be in the document before that effect runs.
+    await waitFor(() => expect(fallback).toHaveFocus());
     expect(fallback.selectionStart).toBe(0);
     expect(fallback.selectionEnd).toBe("OPERATOR_TOKEN=".length);
     expect(fallback).toHaveAttribute("readonly");
@@ -246,6 +251,17 @@ describe("Settings in force", () => { // invariant
     expect(screen.getByText("port")).toBeInTheDocument();
     expect(screen.queryByText("host")).not.toBeInTheDocument();
     expect(screen.getByText(/Showing 1 of 4 settings/)).toBeInTheDocument();
+  });
+
+  it("says that a retired setting is no longer used, and offers no line to copy", async () => {
+    open({ settings: { ...SETTINGS, rows: [
+      { ...SETTINGS.rows[1], name: "signin_required", env_name: "SIGNIN_REQUIRED", is_set: true, no_longer_used: true },
+      { ...SETTINGS.rows[1], name: "github_token", env_name: "GITHUB_TOKEN" },
+    ] } }, "/installation?tab=settings");
+    const row = (await screen.findByText("signin_required")).closest("[role=row]") as HTMLElement;
+    expect(within(row).getByText("No longer used. You can remove it.")).toBeInTheDocument();
+    expect(within(row).queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Copy \.env line/ })).toHaveLength(1);
   });
 
   // #2129: the server decides who may see the code and when. The page shows what it is given, and nothing else.
@@ -282,7 +298,6 @@ describe("Settings in force", () => { // invariant
     // A read that the browser cannot make with the right credential is refused (401), and the e2e guard fails on it.
     // So only an admin session asks.
     it.each([
-      ["sign-in is off", { mode: "signin_off", role: null, session: false }],
       ["the Director key is the credential", { mode: "emergency_key", role: "admin", session: false }],
       ["nobody is signed in", { mode: "signed_out", role: null, session: false }],
       ["the role is not known yet", { mode: "session", role: null, session: true }],
@@ -431,23 +446,11 @@ describe("Check now on a phone", () => {
 
 const ACTION = result({ id: "teams.members_registered", area: "teams", state: "warn", summary: "A member is not registered",
   fix: { kind: "action", text: "Run the checks again", action_id: "refresh_checks" } });
-const KEYLESS_TEXT = "Set an operator key in backend/.env to enable one-click fixes. Printed commands still work.";
 const teamsRegion = () => screen.getByRole("region", { name: "Teams" });
 const previewButton = () => within(teamsRegion()).getByRole("button", { name: "Preview fix" });
 
 describe("one-click fixes (#2229)", () => { // invariant
-  it("keyless with sign-in off: the notice shows and the fix cannot be previewed", async () => {
-    const { requests } = open({ checks: checks({ results: [ACTION] }) });
-    expect(await screen.findByRole("note", { name: "Fixes need a key" })).toHaveTextContent("Keyless Quick start: fixes need a key");
-    expect(screen.getByRole("note", { name: "Fixes need a key" })).toHaveTextContent(KEYLESS_TEXT);
-    expect(previewButton()).toBeDisabled();
-    expect(within(teamsRegion()).getByText(KEYLESS_TEXT)).toBeInTheDocument();
-    fireEvent.click(previewButton());
-    expect(requests.some(request => request.path.startsWith("installation/fixes/"))).toBe(false);
-  });
-
-  it("with a stored key, previews then runs the fix with the typed confirmation, and reads the checks again", async () => {
-    setOperatorToken("fixture-key");
+  it("previews then runs the fix with the typed confirmation, and reads the checks again", async () => {
     const { requests, fetch } = open({ checks: checks({ results: [ACTION] }) });
     await screen.findByRole("region", { name: "Teams" });
     expect(screen.queryByRole("note", { name: "Fixes need a key" })).not.toBeInTheDocument();
@@ -478,7 +481,6 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("encodes the action id in the preview path", async () => {
-    setOperatorToken("fixture-key");
     const scoped = result({ ...ACTION, fix: { kind: "action", text: "Re-evaluate readiness", action_id: "rerun_activation_readiness:7" } });
     const { fetch } = open({ checks: checks({ results: [scoped] }) });
     await screen.findByRole("region", { name: "Teams" });
@@ -488,7 +490,6 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("a refused preview shows why and never runs the fix", async () => {
-    setOperatorToken("fixture-key");
     const { fetch } = open({ checks: checks({ results: [ACTION] }), previewStatus: 403 });
     await screen.findByRole("region", { name: "Teams" });
     fireEvent.click(previewButton());
@@ -501,7 +502,6 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("a failed run keeps the dialog open with the error", async () => {
-    setOperatorToken("fixture-key");
     open({ checks: checks({ results: [ACTION] }), runStatus: 503 });
     await screen.findByRole("region", { name: "Teams" });
     fireEvent.click(previewButton());
@@ -513,8 +513,7 @@ describe("one-click fixes (#2229)", () => { // invariant
   });
 
   it("a viewer who may not act sees the reason on a disabled button", async () => {
-    setOperatorToken("fixture-key");
-    Object.assign(auth, { mode: "session", role: "admin", blocked: "Only an admin can do this." });
+    Object.assign(auth, { blocked: "Only an admin can do this." });
     open({ checks: checks({ results: [ACTION] }) });
     await screen.findByRole("region", { name: "Teams" });
     expect(previewButton()).toBeDisabled();
@@ -533,14 +532,14 @@ describe("the Installation page with sign-in on (H8)", () => { // invariant
   });
 
   it("with a stored session, reads nothing until who is signed in is known", async () => {
-    Object.assign(auth, { mode: "signin_off", role: null, session: true, known: false });
+    Object.assign(auth, { role: null, known: false });
     const { requests } = open({});
     expect(await screen.findByText("Loading the installation checks…")).toBeInTheDocument();
     await settle();
     expect(requests.some(request => request.path.startsWith("installation/"))).toBe(false);
   });
 
-  it.each([["session", "admin"], ["signin_off", null], ["session", null]] as const)(
+  it.each([["session", "admin"], ["session", null]] as const)(
     "%s with role %s sees the page", async (mode, role) => {
       Object.assign(auth, { mode, role });
       open({});
@@ -549,7 +548,7 @@ describe("the Installation page with sign-in on (H8)", () => { // invariant
     });
 });
 
-// #2285: with sign-in off and a key configured, a tab with no key must be able to enter one. A refresh round of the
+// #2285: with a key configured, a tab with no key must be able to enter one. A refresh round of the
 // auth state must not blank the page or close an open fix.
 describe("the Director key prompt and the auth refresh (#2285)", () => {
   it.each([
@@ -558,6 +557,10 @@ describe("the Director key prompt and the auth refresh (#2285)", () => {
     ["user_session_invalid", 401, null, false],
     ["admin_required", 403, null, false],
   ] as const)("a read refused with %s (%s) %s offers the key prompt: %s", async (detail, status, stored, offers) => {
+    if (offers) { // the key is the subject: no session is held
+      signedOut();
+      Object.assign(auth, { mode: stored ? "emergency_key" : "signed_out", role: null, session: false, credential: null });
+    }
     if (stored) setOperatorToken(stored);
     const { fetch } = open({ needKey: { detail, status } });
     expect(await screen.findByRole("alert")).toBeInTheDocument();

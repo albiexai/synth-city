@@ -1,6 +1,7 @@
 import { contrastFailures, useTheme, type Theme } from '../support/contrast'
 import { expect, test } from '../support/guard'
 import { expectKeyboardReachable } from '../support/keyboard'
+import { SESSIONS } from '../support/person'
 
 // #536: Repositories is the single home for repository setup and settings.
 // Settings are viewed and edited in one place only; there is one flow to add a
@@ -64,7 +65,7 @@ test('@active Teams links to scoped workspace states and wait reasons at desktop
   const longPath = '/fixture/' + 'long-worktree-path-'.repeat(12)
   await page.route('**/api/v1/agent-teams/github-scopes/1/workspaces/readiness', async route => {
     expect(route.request().method()).toBe('GET')
-    expect(route.request().headers()['x-synth-city-operator-token']).toBe('fixture-director-key')
+    expect(route.request().headers()['x-synth-city-user-session']).toBe(SESSIONS.admin)
     await route.fulfill({
       json: {
         scope_id: 1,
@@ -86,9 +87,6 @@ test('@active Teams links to scoped workspace states and wait reasons at desktop
   const card = page.getByRole('region', { name: 'Workspaces' })
   await expect(card).toBeFocused()
   await card.getByRole('button', { name: 'Load workspace status' }).click()
-  const dialog = page.getByRole('dialog', { name: 'Director key' })
-  await dialog.getByLabel(/^Director key/).fill('fixture-director-key')
-  await dialog.getByRole('button', { name: 'Use key' }).click()
 
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 900 })

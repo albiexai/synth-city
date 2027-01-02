@@ -1,6 +1,7 @@
 """P01 disposable read fixtures, with no application lifespan or live boundaries."""
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ from app.models.database import (
 from app.config import settings
 from app.models.factory_schemas import RuntimeObservation
 from app.services import factory_projection_service as projection
+from tests.auth_clients import gated_app, member
 
 
 NOW = datetime(2026, 9, 30, 12, tzinfo=timezone.utc)
@@ -161,3 +163,18 @@ async def factory_client(factory_store):
     finally:
         app.dependency_overrides.clear()
         app.dependency_overrides.update(previous)
+
+
+@pytest_asyncio.fixture
+async def member_client(factory_store):
+    """The gated app, read by a signed-in member. Like ``factory_client``, it never commits a route's work."""
+    async def override():
+        async with factory_store.maker() as db:
+            try:
+                yield db
+            finally:
+                await db.rollback()
+
+    with gated_app(factory_store.maker) as gated, patch.dict(gated.dependency_overrides, {get_db: override}):
+        async with factory_store.maker() as db, member(gated, db) as caller:
+            yield caller

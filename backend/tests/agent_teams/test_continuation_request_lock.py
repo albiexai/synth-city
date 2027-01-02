@@ -17,9 +17,7 @@ from sqlalchemy import event, func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.config import settings
 from app.database import Base, configure_sqlite_connection, get_db
-from app.main import app
 from app.models.database import (
     FactoryAuditEvent, GithubApprovalRequest, GithubAttemptScopeRevision, GithubWorkItem, MailMessage,
 )
@@ -29,6 +27,7 @@ from app.services.sqlite_busy_retry import SqliteBusyExhausted, is_sqlite_busy, 
 from tests.agent_mail.test_api import (  # noqa: F401  (the route's fixtures and helpers, and its autouse session binding)
     _continuation_approval_fixture, _continuation_request_body, _stub_continuation_github, live_slot_session_bindings,
 )
+from tests.auth_clients import anonymous, gated_app
 
 REAL_ENSURE = github_approval_service.ensure_continuation_request_message  # before any test patches it
 BUSY_MS = 150  # short, so a held lock turns into a real 'database is locked' quickly
@@ -72,22 +71,17 @@ async def db(maker):
 
 
 @pytest_asyncio.fixture
-async def client(db, monkeypatch):
-    async with _lock_client(db, monkeypatch) as http:
+async def client(maker):
+    async with _lock_client(maker) as http:
         yield http
 
 
 @asynccontextmanager
-async def _lock_client(db, monkeypatch):
-    monkeypatch.setattr(settings, "operator_token", "test-director-key")
-
-    async def override():
-        yield db
-
-    app.dependency_overrides[get_db] = override
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-        yield http
-    app.dependency_overrides.clear()
+async def _lock_client(maker):
+    """No person: ``_post`` adds the Mail token of the item's owner, who asks for the continuation."""
+    with gated_app(maker) as app:
+        async with anonymous(app) as http:
+            yield http
 
 
 class HoldTheWriter:
@@ -110,7 +104,6 @@ class HoldTheWriter:
 
 
 async def _setup(db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     item, _scope, members, tokens, _workspace = await _continuation_approval_fixture(db)
     _stub_continuation_github(monkeypatch)
     return item, tokens[1]
@@ -273,7 +266,7 @@ async def test_a_context_change_during_the_retry_wait_is_refused_before_any_noti
         try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
-                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
+                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(maker) as client:
                     await _check_a_context_change_during_the_retry_wait_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
         except (Exception, pytest.fail.Exception) as error:
             error.add_note(f"Case parameters {change=}")
@@ -306,7 +299,7 @@ async def test_a_context_change_while_the_lock_is_held_is_refused_before_any_not
         try:
             tmp_path = tmp_path_factory.mktemp("case")
             with pytest.MonkeyPatch.context() as monkeypatch:
-                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(db, monkeypatch) as client:
+                async with _lock_database(tmp_path) as maker, maker() as db, _lock_client(maker) as client:
                     await _check_a_context_change_while_the_lock_is_held_is_refused_before_any_notice(client, db, maker, monkeypatch, change)
         except (Exception, pytest.fail.Exception) as error:
             error.add_note(f"Case parameters {change=}")
@@ -493,7 +486,7 @@ async def test_busy_timeout_controls_whether_the_second_writer_waits(tmp_path):
 # --- the log names the route; direct callers and FastAPI injection both work --------------------------------------
 
 async def _scenario_get_db_names_the_route_when_fastapi_injects_the_request(caplog):
-    small = FastAPI()
+    small = FastAPI()  # Below the gate: this is about ``get_db`` itself, and ``gated_app`` replaces it.
 
     @small.post("/lock-me")
     async def lock_me(db: AsyncSession = Depends(get_db)):

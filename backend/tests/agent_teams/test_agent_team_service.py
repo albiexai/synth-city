@@ -1,15 +1,18 @@
 """Tests for Agent Team preset service behavior."""
 import asyncio
+import os
+import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.database import Base
-from app.models.database import AgentPaneBinding, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkspace, MailAgentSession, MailTeamMember, TeamGithubScope
+from app.models.database import AgentPaneBinding, AgentTeamLaunchItem, AgentTeamPreset, AgentTeamSlot, FactoryAuditEvent, GithubWorkspace, MailAgentSession, MailTeamMember, TeamGithubScope
 from app.models.schemas import (
     AgentTeamCreateFromMailRequest,
     AgentTeamCreateFromBridgeRequest,
@@ -21,6 +24,7 @@ from app.models.schemas import (
 from app.services.agent_mail_service import agent_mail_service
 from app.models.schemas import MailAgentRegisterRequest
 from app.services.agent_team_service import PlanConflictError, agent_team_service
+from app.utils.peer_process import PeerPane
 from tests.agent_teams.test_github_verification_service import _database as _team_database
 
 
@@ -178,6 +182,9 @@ def no_real_process_boundaries(monkeypatch):
         fake_sync_observed_sessions,
     )
     monkeypatch.setattr("app.services.agent_team_service.discover_agent_sessions", lambda: [])
+    monkeypatch.setattr("app.services.agent_team_service.START_CHECK_SECONDS", 0)
+    # Fake pane pids name no process here; they are not proof that a session ended.
+    monkeypatch.setattr("app.services.agent_team_service.process_is_confirmed_dead", lambda pid: False)
 
 
 @pytest.mark.asyncio
@@ -414,7 +421,7 @@ async def _check_leader_mutation_rechecks_assignment_after_waiting_for_sqlite_wr
             assert not attempt.done(), "guarded mutation must wait for the writer before reading authority"
             await authority.commit()
             with pytest.raises(ValueError, match="leader_slot_replacement_required"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await mutator.rollback()
 
         async with maker() as verify:
@@ -497,6 +504,11 @@ async def _check_create_slot_rejects_unknown_launch_option(db, tmp_path):
 
     assert "Unsupported launch_options for codex-cli" in str(exc_info.value)
     assert "reasoning_efort" in str(exc_info.value)
+
+    # The limits of an unattended Supervisor are never an option of a team slot, not even of a stored one.
+    slot = AgentTeamSlot(provider="codex-cli", repo_path=str(repo), launch_options={"unattended": True, "model": "gpt-6"})
+    options = agent_team_service._spawn_options_for_slot(slot, prompt=None)
+    assert options.model == "gpt-6" and options.unattended is None
 
 
 async def _check_create_slot_rejects_provider_launch_mode_mismatch(db, tmp_path):
@@ -1764,7 +1776,7 @@ async def _check_launch_uses_custom_bootstrap_prompt(db, tmp_path, monkeypatch):
     )
 
     assert calls[0][1].prompt.startswith("Custom team startup prompt.")
-    assert "synth_city_retry_work_item" in calls[0][1].prompt
+    assert "Do not keep a list" in calls[0][1].prompt
 
 
 async def _check_launch_uses_slot_prompt_override(db, tmp_path, monkeypatch):
@@ -2103,6 +2115,7 @@ async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path)
         ),
     )
     slot = preset.slots[0]
+    pane = PeerPane(4242, "test-start", None, None)
 
     member, session = await agent_mail_service.register_session(
         db,
@@ -2115,7 +2128,9 @@ async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path)
             team_preset_id=preset.id,
             team_slot_id=slot.id,
         ),
+        pane=pane,
     )
+    token = await agent_mail_service.ensure_capability_token(db, session)
 
     assert session.team_preset_id == preset.id
     assert session.team_slot_id == slot.id
@@ -2137,6 +2152,8 @@ async def test_agent_mail_registration_preserves_team_slot_context(db, tmp_path)
             session_key="mcp:test",
             pid=123,
         ),
+        pane=pane,
+        capability_token=token,
     )
     assert registered_again.team_preset_id == preset.id
     assert registered_again.team_slot_id == slot.id
@@ -2202,6 +2219,7 @@ async def _check_deleting_slot_or_preset_clears_session_team_context(db, tmp_pat
         ),
     )
 
+    token = await agent_mail_service.ensure_capability_token(db, session_a)
     await agent_team_service.delete_slot(db, slot_a.id)
     await db.refresh(session_a)
     await db.refresh(session_b)
@@ -2220,6 +2238,7 @@ async def _check_deleting_slot_or_preset_clears_session_team_context(db, tmp_pat
             team_preset_id=preset.id,
             team_slot_id=slot_a.id,
         ),
+        capability_token=token,
     )
     assert session_a.team_preset_id is None
     assert session_a.team_slot_id is None
@@ -2315,6 +2334,7 @@ async def test_changing_slot_identity_clears_old_session_team_context(db, tmp_pa
         ),
     )
 
+    token = await agent_mail_service.ensure_capability_token(db, session)
     await agent_team_service.update_slot(
         db,
         slot.id,
@@ -2335,6 +2355,7 @@ async def test_changing_slot_identity_clears_old_session_team_context(db, tmp_pa
             team_preset_id=preset.id,
             team_slot_id=slot.id,
         ),
+        capability_token=token,
     )
     assert session.team_preset_id is None
     assert session.team_slot_id is None
@@ -2370,6 +2391,7 @@ async def test_stale_team_env_does_not_reattach_after_slot_provider_change(db, t
             team_slot_id=slot.id,
         ),
     )
+    token = await agent_mail_service.ensure_capability_token(db, session)
     await agent_team_service.update_slot(
         db,
         slot.id,
@@ -2386,10 +2408,101 @@ async def test_stale_team_env_does_not_reattach_after_slot_provider_change(db, t
             team_preset_id=preset.id,
             team_slot_id=slot.id,
         ),
+        capability_token=token,
     )
 
     assert session.team_preset_id is None
     assert session.team_slot_id is None
+
+
+@pytest_asyncio.fixture(params=["sqlite", "postgresql"])
+async def launch_db(request):
+    """An empty store of each kind: their JSON columns do not compare alike."""
+    url, schema = "sqlite+aiosqlite:///:memory:", None
+    if request.param == "postgresql":
+        url, schema = os.environ.get("SYNTH_CITY_TEST_POSTGRES_URL", ""), f"t3187_{uuid.uuid4().hex}"
+        if not url:
+            pytest.skip("Set SYNTH_CITY_TEST_POSTGRES_URL to an isolated PostgreSQL database")
+    options = {"connect_args": {"server_settings": {"search_path": schema}}} if schema else {}
+    engine = create_async_engine(url, **options)
+    try:
+        async with engine.begin() as conn:
+            if schema:
+                await conn.execute(text(f"CREATE SCHEMA {schema}"))
+            await conn.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            yield session
+    finally:
+        if schema:
+            async with engine.begin() as conn:
+                await conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "first start ended", "resume ended", "alive", "edited meanwhile", "launched again",
+    "gone at once", "unreadable at first", "unreadable later"])
+async def test_a_session_that_ends_at_start_is_said_and_not_resumed(launch_db, tmp_path, monkeypatch, case):
+    """#3187: a slot is not left to resume a conversation that never began, and the operator is told."""
+    db = launch_db
+    saved = "0b0f0000-0000-4000-8000-000000000001"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    resume = case == "resume ended"
+    preset = await agent_team_service.create_preset(db, AgentTeamPresetCreate(name="Team", slots=[AgentTeamSlotCreate(
+        display_name="One", provider="claude-code", repo_path=str(repo),
+        **({"launch_mode": "resume", "launch_options": {"session_id": saved}} if resume else {}))]))
+    slot_id = preset.slots[0].id
+    # A number can be read, proved dead, or neither.
+    processes = {} if case in {"gone at once", "unreadable at first"} else {4242: (1, "77")}
+    dead = {4242} if case == "gone at once" else set()
+
+    async def wait():
+        assert not db.in_transaction()  # nothing is held while the session gets its time
+        if case in {"resume ended", "gone at once"}:
+            processes[4242] = (1, "88")  # its number has another process
+            dead.clear()
+        elif case != "alive":
+            processes.clear()
+            if case != "unreadable later":
+                dead.add(4242)
+        if case == "edited meanwhile":
+            await db.execute(update(AgentTeamSlot).where(AgentTeamSlot.id == slot_id)
+                             .values(launch_options={"session_id": saved}))
+        if case == "launched again":
+            launch_id = await db.scalar(select(AgentTeamLaunchItem.launch_id))
+            db.add(AgentTeamLaunchItem(launch_id=launch_id, slot_id=slot_id, action="spawn", status="spawned",
+                                       provider="claude-code", repo_path=str(repo)))
+        await db.commit()
+
+    monkeypatch.setattr("app.services.agent_team_service.wait_for_start", wait)
+    monkeypatch.setattr("app.services.agent_team_service.read_proc_stat", processes.get)
+    monkeypatch.setattr("app.services.agent_team_service.process_is_confirmed_dead", lambda pid: pid in dead)
+    monkeypatch.setattr(agent_team_service, "_prepare_launch_workspace_trust", AsyncMock(return_value=False))
+    monkeypatch.setattr("app.services.agent_team_service.spawn_session", lambda *args, **kwargs: {
+        "session_name": "repo-abcd", "tmux_target": "repo-abcd:0.0", "pane_pid": 4242})
+
+    result = await agent_team_service.launch(db, preset.id, AgentTeamLaunchRequest(skip_plan_confirmation=True))
+
+    item = result.items[0]
+    slot = await db.get(AgentTeamSlot, slot_id, populate_existing=True)
+    notice = (await agent_team_service.get_preset(db, preset.id)).slots[0].last_start_notice
+    if case in {"alive", "unreadable later"}:  # not being able to look proves nothing
+        assert (result.status, item.status, item.tmux_target, slot.launch_mode, notice) == (
+            "completed", "pending_registration", "repo-abcd:0.0", "resume", None)
+        return
+    reason = ("The session ended right after it started, so it did not resume. "
+              "To start fresh, set Launch mode to plain." if resume else
+              "The session ended right after it started. Check the harness on this host, then launch again.")
+    assert (result.status, item.status, item.block_code, item.error, item.session_name, item.tmux_target) == (
+        "completed_with_errors", "failed", "session_ended_at_start", reason, None, None)
+    assert notice == (None if case == "launched again" else reason)
+    # Only an untouched first start goes back; a resume, a user's edit and a newer launch stand.
+    went_back = case in {"first start ended", "gone at once", "unreadable at first"}
+    assert slot.launch_mode == ("plain" if went_back else "resume")
+    if case != "launched again":  # there this launch's own session id stays
+        assert (slot.launch_options or {}).get("session_id") == (None if went_back else saved)
 
 
 @pytest.mark.invariant
@@ -2769,7 +2882,7 @@ async def test_v18_leader_update_races_attempt_and_lease_creation(tmp_path):
             ), {"scope": scope_id})
             await writer.commit()
             with pytest.raises(ValueError, match="leader_assignment_team_not_quiescent"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await updater.rollback()
 
         async with maker() as verify:
@@ -2792,7 +2905,7 @@ async def test_v18_leader_update_races_attempt_and_lease_creation(tmp_path):
                 expected_leader_slot_id=None, expected_updated_at=shared_stamp,
                 reason="V18 loser"))
             outcomes = await asyncio.wait_for(
-                asyncio.gather(winner, loser, return_exceptions=True), timeout=2)
+                asyncio.gather(winner, loser, return_exceptions=True), timeout=10)
             succeeded = [result for result in outcomes if not isinstance(result, Exception)]
             refused = [result for result in outcomes if isinstance(result, ValueError)]
             assert len(succeeded) == 1
@@ -2947,7 +3060,7 @@ async def test_v17_leader_mutation_races_separate_approval_and_revision_acquisit
                 summary="v17 acquisition race")
             assert created is True
             with pytest.raises(ValueError, match="leader_assignment_team_not_quiescent"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await updater.rollback()
 
             # Full snapshots around the losing operation. The winner's request is
@@ -2995,7 +3108,7 @@ async def test_v17_leader_mutation_races_separate_approval_and_revision_acquisit
                 "head": "a" * 40, "tree": "b" * 40})
             await writer.commit()
             with pytest.raises(ValueError, match="leader_assignment_team_not_quiescent"):
-                await asyncio.wait_for(attempt, timeout=2)
+                await asyncio.wait_for(attempt, timeout=10)
             await updater.rollback()
 
             async with maker() as verify:

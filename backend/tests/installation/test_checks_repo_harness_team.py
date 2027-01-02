@@ -3,6 +3,7 @@ tmux, harness login or agent home is read."""
 import asyncio
 import base64
 import json
+import os
 import subprocess
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.models.base import Base
-from app.models.database import AgentTeamPreset, AgentTeamSlot, TeamGithubScope
+from app.models.database import AgentTeamPreset, AgentTeamSlot, SupervisorSession, TeamGithubScope
 from app.services.github_client import GithubClient
 from app.services.installation import engine
 from app.services.installation.checks import git_github, harnesses, multi_user, scopes
@@ -249,20 +250,24 @@ async def test_dedicated_reads_the_agent_home_not_the_controllers(database, tmp_
     assert (row.subject, row.state) == (f"provider:{provider}", "fail")
 
 
+DENIED = ("unknown", "permission denied")
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads every mode")
-@pytest.mark.parametrize(("provider", "check", "relative", "content", "missing", "readable"), [
-    ("claude-code", "_login", ".claude/.credentials.json", {}, "unknown", "pass"),
-    ("codex-cli", "_login", ".codex/auth.json", {}, "unknown", "pass"),
+@pytest.mark.parametrize(("provider", "check", "relative", "content", "missing", "readable", "unreadable"), [
+    ("claude-code", "_login", ".claude/.credentials.json", {}, "unknown", "pass", ("pass", None)),
+    ("codex-cli", "_login", ".codex/auth.json", {}, "unknown", "pass", ("pass", None)),
     ("antigravity-cli", "_login", ".gemini/antigravity-cli/cache/onboarding.json", {"onboardingComplete": True},
-     "fail", "pass"),
-    ("claude-code", "_agent_mail", ".claude/settings.json", {}, "fail", "fail"),
-    ("muse-cli", "_agent_mail", ".config/muse/settings.json", {}, "fail", "fail"),
-    ("antigravity-cli", "_agent_mail", ".gemini/config/mcp_config.json", {}, "fail", "fail"),
+     "fail", "pass", DENIED),
+    ("claude-code", "_agent_mail", ".claude/settings.json", {}, "fail", "fail", DENIED),
+    ("muse-cli", "_agent_mail", ".config/muse/settings.json", {}, "fail", "fail", DENIED),
+    ("antigravity-cli", "_agent_mail", ".gemini/config/mcp_config.json", {}, "fail", "fail", DENIED),
 ])
 async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monkeypatch, provider, check, relative,
-                                                        content, missing, readable):
-    """V1 on #2110: denied access proves neither a login nor a missing installation; a missing file still does."""
+                                                        content, missing, readable, unreadable):
+    """V1 on #2110: denied access proves neither a login nor a missing installation; a missing file still does.
+    #2880: a Claude Code or Codex login verdict needs only that the file exists."""
     agent = tmp_path / "agent"
     agent.mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "controller"))
@@ -284,10 +289,13 @@ async def test_dedicated_unreadable_evidence_is_unknown(database, tmp_path, monk
     assert (await outcome())[0] == readable
     try:
         evidence.chmod(0)
-        assert await outcome() == ("unknown", "permission denied")
+        assert await outcome() == unreadable
+        if (provider, check) == ("codex-cli", "_login"):  # the expiry is in the content of the same file
+            [expiry] = await harnesses._codex_login_expiry(context(database, tmp_path, "dedicated"))
+            assert (expiry.state, expiry.summary) == ("unknown", "The Codex login could not be read")
         evidence.chmod(0o600)
         evidence.parent.chmod(0)  # the file is there, but its folder cannot be searched
-        assert await outcome() == ("unknown", "permission denied")
+        assert await outcome() == DENIED
     finally:
         evidence.parent.chmod(0o700)
         evidence.chmod(0o600)
@@ -478,15 +486,25 @@ async def test_login_detection_limits_are_not_measurable(database, tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_dedicated_unreadable_agent_home_unknown(database, tmp_path, monkeypatch):
-    dedicated_agent(monkeypatch, tmp_path / "locked")
-    monkeypatch.setattr(harnesses.os, "access", lambda path, mode: False)
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads every mode")
+@pytest.mark.parametrize(("mode", "login", "agent_mail"), [
+    (0o100, ("pass", None), ("fail", "Claude Code Agent Mail MCP is not installed")),
+    (0o600, ("unknown", "agent home not readable"), ("unknown", "agent home not readable")),
+], ids=["traverse-only", "no-traverse"])
+async def test_dedicated_agent_home_needs_traverse_only(database, tmp_path, monkeypatch, mode, login, agent_mail):
+    """#2613: the checks open known files, so a 0710 home works. The owner's bits stand in for the group's here."""
+    agent = tmp_path / "agent"
+    (agent / ".claude").mkdir(parents=True)
+    (agent / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+    dedicated_agent(monkeypatch, agent)
     await team(database, ("claude-code", "builder", None))
-
-    [row] = await harnesses._agent_mail(context(database, tmp_path, "dedicated"))
-
-    assert (row.subject, row.state, row.evidence) == ("provider:claude-code", "unknown",
-                                                      {"reason": "agent home not readable"})
+    try:
+        agent.chmod(mode)
+        for check, expected in ((harnesses._login, login), (harnesses._agent_mail, agent_mail)):
+            [row] = await check(context(database, tmp_path, "dedicated"))
+            assert (row.subject, row.state, row.evidence.get("reason")) == ("provider:claude-code", *expected)
+    finally:
+        agent.chmod(0o700)
 
 
 def codex_login(home: Path, expires: datetime) -> str:
@@ -555,6 +573,30 @@ async def test_safe_directory_honours_resets_and_unreadable_config(database, tmp
     [row] = await git_github._safe_directory(context(database, tmp_path))
 
     assert (row.subject, row.state) == (str(tmp_path), state)
+
+
+@pytest.mark.asyncio
+async def test_safe_directory_covers_the_supervisors_that_run(database, tmp_path, monkeypatch):
+    """#3571: the controller's user owns these folders, and a Supervisor works there as the agents' user."""
+    folders = {state: str(tmp_path / "supervisors" / state) for state in ("trusted", "refused", "ended")}
+    monkeypatch.setattr(git_github.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 1, pw_dir="/agent"))
+    monkeypatch.setattr(git_github, "_protected_values",
+                        lambda home: [folders["trusted"]] if home == Path("/agent") else [])
+    monkeypatch.setattr(git_github, "_owner", lambda path: os.getuid())
+    scope_id = await team(database, repo_path=folders["trusted"])
+    async with database() as session:
+        session.add_all([SupervisorSession(
+            actor_id=number, owner_user_id=1, preset_id=1, scope_id=scope_id, provider="codex-cli", state="running",
+            checkout_path=path, ended_at=NOW.replace(tzinfo=None) if state == "ended" else None,
+        ) for number, (state, path) in enumerate(folders.items(), 1)])
+        session.add(SupervisorSession(actor_id=9, owner_user_id=1, preset_id=1, scope_id=scope_id, provider="codex-cli"))
+        await session.commit()
+
+    refused, trusted = await git_github._safe_directory(context(database, tmp_path, "dedicated"))
+
+    assert (trusted.subject, trusted.state) == (folders["trusted"], "pass")
+    assert (refused.subject, refused.state) == (folders["refused"], "fail")
+    assert refused.fix.text == f"sudo -u agent -H git config --global --add safe.directory {folders['refused']}"
 
 
 @pytest.mark.asyncio

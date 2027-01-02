@@ -13,6 +13,8 @@ import type { AgentStatus } from '@/types/agentStatus'
 import type { MailMemberResponse, MailSessionResponse } from '@/types/agentMail'
 import { fixtureFetch, jsonResponse } from './helpers/factory'
 
+vi.mock('@/features/auth/usePermissions', async (original) => (await import('./helpers/allowOutsideProvider')).allowOutsideProvider(await original()))
+
 const NOW = Date.now()
 
 function agentStatus(overrides: Partial<AgentStatus> = {}): AgentStatus {

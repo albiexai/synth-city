@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -9,12 +9,16 @@ import { Button } from '@/components/ui/button'
 import {
   Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { ApiHttpError } from '@/lib/api'
 import { storedCredential } from '@/lib/authHeaders'
+import { MODAL_SIZES } from '@/lib/constants'
 import { useOperatorTokenFlow } from '@/features/agent-teams/useOperatorTokenFlow'
 import { ReadOnlyNotice } from '@/features/agent-teams/ReadOnlyNotice'
 import { useTeamAction } from '@/features/agent-teams/teamActionPermissions'
-import { useAdminReadAccess } from '@/features/auth/usePermissions'
-import { changeExternalActor, fetchExternalActors, type ExternalActor, type ExternalActorAction } from './api'
+import { useAdminReadAccess, usePermissions } from '@/features/auth/usePermissions'
+import { useAuthState } from '@/features/auth/useSession'
+import { changeExternalActor, fetchExternalActors, registerExternalActor, type ExternalActor, type ExternalActorAction } from './api'
 import { formatDateTime } from './utils'
 
 const actions = {
@@ -23,15 +27,86 @@ const actions = {
   restore: { label: 'Restore', description: 'This restores the actor with a new token.' },
 }
 
+const unconfirmed = 'Could not confirm the registration. Refresh the list before trying again.'
+const refusals: Record<string, string> = {
+  local_request_required: 'Open this page on the factory’s own computer, at localhost, and register the tool there.',
+  admin_required: 'Only an admin can register an outside tool.',
+  external_actor_key_exists: 'Another actor already uses this key. Choose a different key, or give that actor a new token in the list.',
+  'actor_key must be 2-80 chars using letters, numbers, _, ., :, or -':
+    'The key needs 2 to 80 characters: letters, numbers, and _ . : - only.',
+  'display_name is required': 'Enter a name for the tool.',
+  'kind must be 80 chars or less': 'The kind can have at most 80 characters.',
+  external_actor_busy: 'The factory is busy. Nothing was registered. Try again in a moment.',
+  external_actor_audit_unavailable: 'The factory could not write its audit record. Nothing was registered. Try again later.',
+}
+
+function refusalSentence(error: unknown): string {
+  if (!(error instanceof ApiHttpError)) return unconfirmed
+  if (error.status === 401) return 'Your session has ended. Sign in again.'
+  return error.detailCode && Object.hasOwn(refusals, error.detailCode) ? refusals[error.detailCode] : unconfirmed
+}
+
+const fields = [
+  { name: 'actor_key', label: 'Key', value: '', hint: 'Identifies the tool, for example release-bot. It cannot be changed later.' },
+  { name: 'display_name', label: 'Name', value: '', hint: 'Shown in Agent Mail.' },
+  { name: 'kind', label: 'Kind', value: 'external_tool', hint: 'What the tool is, for example supervisor.' },
+] as const
+
+type Profile = Parameters<typeof registerExternalActor>[0]
+
+function RegisterDialog({ busy, error, onRegister, onClose }: {
+  busy: boolean; error: string | null; onRegister: (profile: Profile) => void; onClose: () => void
+}) {
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy) return
+    const values = new FormData(event.currentTarget)
+    const value = (name: keyof Profile) => String(values.get(name) ?? '')
+    onRegister({ actor_key: value('actor_key'), display_name: value('display_name'), kind: value('kind') })
+  }
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
+      <DialogContent className={MODAL_SIZES.SM}>
+        <DialogHeader>
+          <DialogTitle>Register an outside tool</DialogTitle>
+          <DialogDescription>The tool gets its own token for Agent Mail, and you become its owner.</DialogDescription>
+        </DialogHeader>
+        <form className="space-y-4" onSubmit={submit}>
+          {fields.map(({ name, label, value, hint }) => (
+            <div key={name} className="space-y-1">
+              <label htmlFor={`register-${name}`} className="text-sm font-medium">{label}</label>
+              <Input id={`register-${name}`} name={name} defaultValue={value} required={name !== 'kind'} readOnly={busy}
+                autoComplete="off" aria-describedby={`register-${name}-hint`} />
+              <p id={`register-${name}-hint`} className="text-xs text-muted-foreground">{hint}</p>
+            </div>
+          ))}
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          <DialogFooter className="gap-2">
+            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={busy}>{busy ? 'Registering…' : 'Register'}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export function ExternalActorsPage() {
   const { allowed, isAllowed, assertAllowed, reason, id, aria } = useTeamAction('admin')
   const canRead = useAdminReadAccess()
-  const { withOperatorToken, tokenDialog } = useOperatorTokenFlow('to manage external actors')
+  const { withOperatorToken, tokenDialog, directorCredential } = useOperatorTokenFlow('to manage external actors')
+  const { status } = useAuthState()
+  const { mode, role } = usePermissions()
+  // The factory sends this field only when sign-in is required. Without that, the route ignores `register_external`.
+  const canRegister = status?.remembered_sessions === true && mode === 'session' && role === 'admin'
   const [actors, setActors] = useState<ExternalActor[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmation, setConfirmation] = useState<{ actor: ExternalActor; action: ExternalActorAction } | null>(null)
-  const [newToken, setNewToken] = useState<string | null>(null)
+  const [registering, setRegistering] = useState(false)
+  const [registerError, setRegisterError] = useState<string | null>(null)
+  // `session` is set for a new registration: only the session that asked for the token may see it.
+  const [newToken, setNewToken] = useState<{ token: string; session?: string } | null>(null)
   const [copyMessage, setCopyMessage] = useState('')
 
   const loadActors = useCallback(async () => {
@@ -72,7 +147,7 @@ export function ExternalActorsPage() {
       setActors((rows) => rows?.map((row) => row.id === actor.id ? updatedActor : row) ?? null)
       if ('token' in result) {
         setCopyMessage('')
-        setNewToken(result.token)
+        setNewToken({ token: result.token })
       }
     } catch {
       setError('Could not confirm the credential change. Refresh the list before trying again.')
@@ -80,6 +155,27 @@ export function ExternalActorsPage() {
       setBusy(false)
     }
   }
+
+  async function register(profile: Profile) {
+    const sent = storedCredential()
+    if (!canRegister || !sent) return
+    setBusy(true)
+    setRegisterError(null)
+    try {
+      const result = await registerExternalActor(profile, sent)
+      setActors((rows) => rows && [...rows, result.actor])
+      setRegistering(false)
+      setCopyMessage('')
+      setNewToken({ token: result.token, session: sent.token })
+    } catch (failure) {
+      setRegisterError(refusalSentence(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const revealed = newToken && (newToken.session === undefined
+    || (canRegister && directorCredential?.token === newToken.session)) ? newToken.token : null
 
   async function copyToken(token: string) {
     if (!isAllowed()) return
@@ -97,9 +193,14 @@ export function ExternalActorsPage() {
       <Link className="text-sm text-primary underline" to="/agent-mail">Back to Agent Mail</Link>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-3xl font-bold">External actors</h1>
-        <Button variant="outline" disabled={busy} onClick={() => void loadActors()} {...aria}>
-          {allowed && actors ? 'Refresh' : 'Load external actors'}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {canRegister && (
+            <Button disabled={busy} onClick={() => { setRegisterError(null); setRegistering(true) }}>Register an outside tool</Button>
+          )}
+          <Button variant="outline" disabled={busy} onClick={() => void loadActors()} {...aria}>
+            {allowed && actors ? 'Refresh' : 'Load external actors'}
+          </Button>
+        </div>
       </div>
       <ReadOnlyNotice id={id} reason={reason} />
       {allowed && error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -158,17 +259,22 @@ export function ExternalActorsPage() {
         )}
       </AlertDialog>
 
-      <Dialog open={allowed && newToken !== null} onOpenChange={(open) => { if (!open) setNewToken(null) }}>
-        {newToken && (
+      {canRegister && registering && (
+        <RegisterDialog busy={busy} error={registerError} onRegister={(profile) => void register(profile)}
+          onClose={() => setRegistering(false)} />
+      )}
+
+      <Dialog open={allowed && revealed !== null} onOpenChange={(open) => { if (!open) setNewToken(null) }}>
+        {revealed && (
           <DialogContent>
             <DialogHeader>
               <DialogTitle>New token</DialogTitle>
               <DialogDescription>Copy this token before closing. This is your only chance to see it.</DialogDescription>
             </DialogHeader>
-            <code className="block wrap-anywhere rounded bg-muted p-3 text-sm select-all">{newToken}</code>
+            <code className="block wrap-anywhere rounded bg-muted p-3 text-sm select-all">{revealed}</code>
             {copyMessage && <p role="status" className="text-sm">{copyMessage}</p>}
             <DialogFooter className="gap-2">
-              <Button variant="outline" onClick={() => void copyToken(newToken)}>Copy token</Button>
+              <Button variant="outline" onClick={() => void copyToken(revealed)}>Copy token</Button>
               <DialogClose asChild><Button>Done</Button></DialogClose>
             </DialogFooter>
           </DialogContent>

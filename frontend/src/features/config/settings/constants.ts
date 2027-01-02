@@ -1,4 +1,8 @@
 export const MODEL_OPTIONS = [
+  { value: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
+  { value: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
+  { value: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
+  { value: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
   { value: 'claude-sonnet-5', label: 'Claude Sonnet 5' },
   { value: 'claude-opus-4-8', label: 'Claude Opus 4.8' },
   { value: 'claude-opus-4-7', label: 'Claude Opus 4.7' },
@@ -6,9 +10,6 @@ export const MODEL_OPTIONS = [
   { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
   { value: 'claude-fable-5', label: 'Claude Fable 5' },
   { value: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
-  { value: 'claude-sonnet-4-5-20250929', label: 'Claude Sonnet 4.5' },
-  { value: 'claude-3-5-sonnet-20241022', label: 'Claude 3.5 Sonnet' },
-  { value: 'claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku' },
 ]
 
 export const PERMISSION_MODE_OPTIONS = [

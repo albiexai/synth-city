@@ -76,7 +76,6 @@ from app.services.github_dispatch_service import github_dispatch_service
 from app.services.github_effort_limit_service import effort_limit_service
 from app.services.mail_redaction import redact_lease_message, redact_lease_thread
 from app.services.principal import Principal
-from app.services.user_sessions import signin_enabled
 from app.services.github_approval_service import (
     GithubApprovalError,
     GithubPlanRefusalRecorded,
@@ -110,14 +109,6 @@ async def watch_required_checks(request: MailRequiredCheckWatchCreate,
             "settled_head_amendment_required",
         } else "check_watch_unavailable") from None
 
-async def require_mail_director(
-    x_synth_city_operator_token: Optional[str] = Header(default=None),
-) -> None:
-    """Require the Director key when the installation has configured one."""
-    if settings.operator_token:
-        await require_operator(x_synth_city_operator_token)
-
-
 _INITIAL_APPROVAL_MAX_ATTEMPTS = 2
 
 
@@ -127,26 +118,26 @@ async def mail_read_session(
     x_synth_city_operator_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> Optional[MailAgentSession]:
-    """Accept an authenticated web read, Mail session, or legacy Director key."""
+    """A person and the emergency key read all Mail; None means that. An agent reads its own threads.
+
+    An outside tool or a Supervisor has no reader here, with or without a configured key: it reads its own teams' Mail
+    through /external/agent-mail.
+    """
     if x_synth_city_operator_token is not None:
-        await require_mail_director(x_synth_city_operator_token)
+        await require_operator(x_synth_city_operator_token)
     if x_synth_city_session_token is not None:
         return await require_mail_session(await mail_session(x_synth_city_session_token, db))
-    if (isinstance(read_identity(request), Principal)
-            or x_synth_city_operator_token is not None or not settings.operator_token
-            or not settings.mail_capability_tokens_required):
+    if x_synth_city_operator_token is not None or isinstance(read_identity(request), Principal):
         return None
-    await require_operator(x_synth_city_operator_token)
-    return None
+    raise HTTPException(status_code=401, detail="operator_token_required")
 
 
 async def require_mail_install_operator(
     request: Request,
     x_synth_city_operator_token: Optional[str] = Header(default=None),
 ) -> None:
-    """Protect install information in strict mode and validate supplied keys."""
-    if settings.operator_token and (settings.mail_capability_tokens_required or x_synth_city_operator_token is not None):
-        await require_operator(x_synth_city_operator_token, request=request)
+    """Install information is for an admin's session or the emergency key."""
+    await require_operator(x_synth_city_operator_token, request=request)
 
 
 def _approval_response(request) -> GithubApprovalRequestResponse:
@@ -619,7 +610,7 @@ async def request_work_item_approval(
     if response.status == "pending":
         try:
             await agent_mail_service.auto_nudge_members(
-                db, {response.leader_member_id}
+                db, {response.leader_member_id}, message_ids=[response.request_message_id],
             )
         except Exception as exc:
             # The message is durable. A best-effort wake is not a submission
@@ -715,6 +706,7 @@ async def decide_work_item(
         await agent_mail_service.auto_nudge_members(
             db,
             {approval.owner_member_id},
+            message_ids=[message.id],
         )
     except Exception as exc:
         if not decided:
@@ -898,6 +890,7 @@ async def decide_work_item_continuation(
                 await agent_mail_service.auto_nudge_members(
                     db,
                     {approval.owner_member_id},
+                    message_ids=[linked.id],
                 )
     except Exception as exc:
         if not decided:
@@ -1174,28 +1167,40 @@ async def register_agent(
     http_request: Request,
     request: MailAgentRegisterRequest,
     x_synth_city_session_token: Optional[str] = Header(default=None),
+    x_synth_city_proposed_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
+    try:
+        return await _register_agent(
+            http_request, request, x_synth_city_session_token, x_synth_city_proposed_session_token, db)
+    except HTTPException as exc:
+        if exc.detail in {"token_required_for_rebind", "session_token_invalid", "session_token_stale"}:
+            await agent_mail_service.note_refused_registration(
+                db, request.session_key, resolve_request_pane(http_request),
+                proposed=x_synth_city_proposed_session_token is not None)
+        raise
+
+
+async def _register_agent(
+    http_request: Request, request: MailAgentRegisterRequest, token: str | None, proposed: str | None,
+    db: AsyncSession,
+) -> MailAgentRegisterResponse:
+    if proposed is not None and (token is not None or not agent_mail_service.is_proposed_token(proposed)):
+        raise HTTPException(status_code=401, detail="session_token_invalid")
+    presented = token or proposed
     existing = await agent_mail_service.peek_session_by_key(db, request.session_key)
     if existing is not None and existing.closed_at is not None:
         raise HTTPException(status_code=409, detail="session_token_closed")
-    hashless_rebind = existing is not None and existing.capability_token_hash is None
-    if hashless_rebind and settings.mail_capability_tokens_required:
-        raise HTTPException(status_code=409, detail="token_required_for_rebind")
-    if (
-        existing is not None
-        and existing.capability_token_hash is not None
-        and settings.mail_capability_tokens_required
-    ):
-        if not x_synth_city_session_token:
+    if existing is not None:
+        if existing.capability_token_hash is None or not presented:
             raise HTTPException(status_code=409, detail="token_required_for_rebind")
-        presented_hash = agent_mail_service.hash_capability_token(x_synth_city_session_token)
+        presented_hash = agent_mail_service.hash_capability_token(presented)
         if not hmac.compare_digest(existing.capability_token_hash, presented_hash):
             raise HTTPException(status_code=401, detail="session_token_invalid")
 
     claims_team_context = request.team_preset_id is not None or request.team_slot_id is not None
-    requires_team = signin_enabled()
-    if requires_team and not claims_team_context:
+    if not claims_team_context:
+        # Agent Mail is for agents that belong to a team.
         raise HTTPException(status_code=409, detail="bind_unverifiable")
     # OpenCode registrations resolve the peer once, so the identity gate below
     # checks the same pane that is bound and stored.
@@ -1204,7 +1209,6 @@ async def register_agent(
     if (
         existing is not None
         and existing.team_slot_id is not None
-        and settings.mail_capability_tokens_required
         and (
             pane is None
             or existing.bound_pane_pid is None
@@ -1215,23 +1219,12 @@ async def register_agent(
     ):
         raise HTTPException(status_code=401, detail="session_token_stale")
 
-    binding = None
     if pane is None:
-        if claims_team_context and settings.mail_capability_tokens_required:
-            raise HTTPException(status_code=409, detail="bind_unverifiable")
-    else:
-        binding = await agent_mail_service.resolve_pane_binding(db, pane)
-        if binding is None and claims_team_context:
-            raise HTTPException(status_code=409, detail="bind_pending")
-        if requires_team and (binding is None or binding.slot_id is None or binding.preset_id is None):
-            raise HTTPException(status_code=409, detail="bind_pending")
-
-    derived_slot_id = binding.slot_id if binding is not None else None
-    if (
-        request.team_slot_id is not None
-        and derived_slot_id is not None
-        and request.team_slot_id != derived_slot_id
-    ):
+        raise HTTPException(status_code=409, detail="bind_unverifiable")
+    binding = await agent_mail_service.resolve_pane_binding(db, pane)
+    if binding is None or binding.slot_id is None or binding.preset_id is None:
+        raise HTTPException(status_code=409, detail="bind_pending")
+    if request.team_slot_id is not None and request.team_slot_id != binding.slot_id:
         raise HTTPException(status_code=403, detail="slot_claim_mismatch")
 
     if request.provider == "opencode-cli":
@@ -1244,25 +1237,20 @@ async def register_agent(
         from app.services.omp_activity_service import omp_registration_matches
 
         if (
-            not settings.mail_capability_tokens_required or request.source != "mcp" or pane is None
-            or not omp_registration_matches(pane, request.pid, request.cwd, derived_slot_id)
+            request.source != "mcp"
+            or not omp_registration_matches(pane, request.pid, request.cwd, binding.slot_id)
         ):
             raise HTTPException(status_code=409, detail="omp_mail_binding_unverified")
 
-    request = request.model_copy(
-        update={
-            "team_slot_id": derived_slot_id,
-            "team_preset_id": binding.preset_id if binding is not None else None,
-        }
-    )
+    request = request.model_copy(update={"team_slot_id": binding.slot_id, "team_preset_id": binding.preset_id})
     try:
         member, session = await agent_mail_service.register_session(
-            db, request, pane=pane, require_existing_token=settings.mail_capability_tokens_required,
-            capability_token=x_synth_city_session_token,
+            db, request, pane=pane, capability_token=presented, proposed_token=proposed,
         )
-        capability_token = (
-            None if hashless_rebind else await agent_mail_service.ensure_capability_token(db, session)
-        )
+        capability_token = await agent_mail_service.ensure_capability_token(db, session)
+        # Returned only when it is this session's token: the lost reply of a first registration, or its repeat.
+        if proposed is not None and session.capability_token_hash == agent_mail_service.hash_capability_token(proposed):
+            capability_token = proposed
     except MailAuthorityError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     members = await agent_mail_service.list_team(db)
@@ -1390,40 +1378,6 @@ def _payload_int(payload: dict, key: str) -> Optional[int]:
         return None
 
 
-async def _register_from_hook(db: AsyncSession, payload: dict, http_request: Optional[Request] = None):
-    session_key = _hook_session_key(payload)
-    cwd = payload.get("cwd")
-    if not session_key or not cwd:
-        return None, None
-    if _hook_provider(payload) == "opencode-cli":
-        # OpenCode 2 or later only. The identity comes from the kernel-owned
-        # peer of this request socket, never from the payload's pid.
-        if http_request is None:
-            return None, None
-        resolution = resolve_request_pane_detailed(http_request)
-        if not opencode_version.member_gate_for_peer(resolution.pane, resolution.walked_pids).ready:
-            logger.warning("hook registration refused: %s", opencode_version.BLOCK_CODE)
-            return None, None
-    return await agent_mail_service.register_session(
-        db,
-        MailAgentRegisterRequest(
-            source="hook",
-            provider=_hook_provider(payload),
-            cwd=cwd,
-            session_key=session_key,
-            pid=payload.get("pid"),
-            team_preset_id=_payload_int(payload, "team_preset_id"),
-            team_slot_id=_payload_int(payload, "team_slot_id"),
-        ),
-    )
-
-
-async def _content_hook_session(db, token):
-    if not settings.mail_capability_tokens_required and token is None:
-        return None
-    return await require_mail_session(await mail_session(token, db))
-
-
 async def _bound_hook_mcp_session(
     db: AsyncSession, pane: peer_process.PeerPane, slot: AgentTeamSlot,
 ) -> MailAgentSession | None:
@@ -1472,28 +1426,17 @@ def _hook_inbox_reminder(event):
 async def hook_session_start(
     http_request: Request,
     payload: dict[str, Any] = Body(...),
-    x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        native = signin_enabled()
-        verified = await _native_hook_session(http_request, db) if native else None
-        if native and verified is None:
-            return _hook_inbox_reminder("SessionStart")
-        session = verified if native else await _content_hook_session(db, x_synth_city_session_token)
+        session = await _native_hook_session(http_request, db)
     except HTTPException:
+        session = None
+    if session is None:
         return _hook_inbox_reminder("SessionStart")
     try:
-        if session is not None:
-            member_id = session.member_id
-        else:
-            member, session = await _register_from_hook(db, payload, http_request)
-            if member is None:
-                return {}
-            member_id = member.id
         context = await agent_mail_service.build_session_start_context(
-            db, member_id, session.session_key if session is not None else None,
-            team_preset_id=verified.team_preset_id if verified is not None else None,
+            db, session.member_id, session.session_key, team_preset_id=session.team_preset_id,
         )
         if not context:
             return {}
@@ -1507,27 +1450,16 @@ async def hook_session_start(
 async def hook_user_prompt_submit(
     http_request: Request,
     payload: dict[str, Any] = Body(...),
-    x_synth_city_session_token: Optional[str] = Header(default=None),
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        native = signin_enabled()
-        verified = await _native_hook_session(http_request, db) if native else None
-        if native and verified is None:
-            return _hook_inbox_reminder("UserPromptSubmit")
-        session = verified if native else await _content_hook_session(db, x_synth_city_session_token)
+        session = await _native_hook_session(http_request, db)
     except HTTPException:
+        session = None
+    if session is None:
         return _hook_inbox_reminder("UserPromptSubmit")
     try:
-        if session is not None:
-            session = await agent_mail_service.heartbeat_session(db, session.session_key)
-        else:
-            session_key = _hook_session_key(payload)
-            if session_key is None:
-                return {}
-            session = await agent_mail_service.heartbeat_session(db, session_key)
-            if session is None:
-                _, session = await _register_from_hook(db, payload, http_request)
+        session = await agent_mail_service.heartbeat_session(db, session.session_key)
         if session is None:
             return {}
         context = await agent_mail_service.build_prompt_submit_context(db, session.member_id)
@@ -1546,12 +1478,9 @@ async def hook_session_end(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        if signin_enabled():
-            target = await _native_hook_activity_target(db, resolve_request_pane(http_request), payload)
-            if target is not None:
-                await agent_mail_service.update_native_hook_session(db, *target, ended=True)
-        elif (session_key := _hook_session_key(payload)) is not None:
-            await agent_mail_service.mark_session_offline(db, session_key)
+        target = await _native_hook_activity_target(db, resolve_request_pane(http_request), payload)
+        if target is not None:
+            await agent_mail_service.update_native_hook_session(db, *target, ended=True)
     except Exception as exc:
         logger.warning("session-end hook failed: %s", exc)
     return {}
@@ -1569,21 +1498,15 @@ async def hook_input_wait(
     process that runs the trusted OpenCode 2 binary. The payload never chooses the slot.
     """
     try:
-        native = signin_enabled()
-        verified = await _native_hook_session(http_request, db) if native else None
-        if native and verified is None:
-            return {}
-        provider = verified.provider if verified is not None else payload.get("provider")
-        if provider != "opencode-cli":
+        verified = await _native_hook_session(http_request, db)
+        if verified is None or verified.provider != "opencode-cli":
             return {}
         from app.services import opencode_input_wait
         resolution = resolve_request_pane_detailed(http_request)
         pane = resolution.pane
         if pane is None or not opencode_version.member_gate_for_peer(pane, resolution.walked_pids).ready:
             return {}
-        if verified is not None and (
-            verified.bound_pane_pid != pane.pane_pid or verified.bound_pane_proc_start != pane.pane_proc_start
-        ):
+        if verified.bound_pane_pid != pane.pane_pid or verified.bound_pane_proc_start != pane.pane_proc_start:
             return {}
         await opencode_input_wait.record(
             db, pane_pid=pane.pane_pid, pane_proc_start=pane.pane_proc_start,
@@ -1613,8 +1536,7 @@ async def hook_pre_tool_use(
     differently. The refusal names only the message id.
     """
     try:
-        native = signin_enabled()
-        verified = await _native_hook_session(http_request, db) if native else None
+        verified = await _native_hook_session(http_request, db)
         provider = verified.provider if verified is not None else _hook_provider(payload)
         if provider == "antigravity-cli":
             # The agy hook shim denies ask_question itself, without waiting for this route (#736).
@@ -1622,7 +1544,7 @@ async def hook_pre_tool_use(
             slot = verified.team_slot_id if verified is not None else _payload_int(payload, "team_slot_id")
             # Logged only where the shim denies: a team member with a positive slot id.
             if (
-                (not native or verified is not None)
+                verified is not None
                 and _hook_tool_name(payload) == "ask_question"
                 and slot is not None and slot > 0
             ):
@@ -1631,25 +1553,9 @@ async def hook_pre_tool_use(
         claimed_slot = verified.team_slot_id if verified is not None else _payload_int(payload, "team_slot_id")
         if claimed_slot is None or not is_guarded_tool(payload.get("tool_name")):
             return _GUARD_ALLOW
-        if native and verified is None:
+        if verified is None:
             return _GUARD_UNAVAILABLE
-        if verified is not None:
-            member_id = verified.member_id
-        else:
-            pane = resolve_request_pane(http_request)
-            binding = await agent_mail_service.resolve_pane_binding(db, pane) if pane is not None else None
-            if binding is None or binding.slot_id != claimed_slot:
-                return _GUARD_UNAVAILABLE
-            member_id = await db.scalar(
-                select(MailTeamMember.id)
-                .where(MailTeamMember.team_slot_id == binding.slot_id)
-                .order_by(MailTeamMember.id)
-                .limit(1)
-            )
-        if member_id is None:
-            # The slot has not registered with Agent Mail yet, so no Mail can be waiting for it.
-            return _GUARD_ALLOW
-        blocking = await agent_mail_service.blocking_unread_authority(db, member_id)
+        blocking = await agent_mail_service.blocking_unread_authority(db, verified.member_id)
         if blocking is None:
             return _GUARD_ALLOW
         return {"hookSpecificOutput": {
@@ -1677,31 +1583,21 @@ async def hook_post_tool_use(
         file_path = tool_input.get("file_path")
         if file_path:
             activity = f"edited {os.path.basename(str(file_path))}"
-        if signin_enabled():
-            if _hook_provider(payload) == "opencode-cli":
-                resolution = resolve_request_pane_detailed(http_request)
-                pane = resolution.pane
-                if pane is None or not opencode_version.member_gate_for_peer(pane, resolution.walked_pids).ready:
-                    return {}
-            else:
-                pane = resolve_request_pane(http_request)
-            target = await _native_hook_activity_target(db, pane, payload)
-            if target is None:
+        if _hook_provider(payload) == "opencode-cli":
+            resolution = resolve_request_pane_detailed(http_request)
+            pane = resolution.pane
+            if pane is None or not opencode_version.member_gate_for_peer(pane, resolution.walked_pids).ready:
                 return {}
-            pane, slot, _, _ = target
-            await agent_mail_service.update_native_hook_session(db, *target, ended=False, activity=activity)
-            mcp = await _bound_hook_mcp_session(db, pane, slot)
-            if mcp is not None:
-                await agent_mail_service.heartbeat_session(db, mcp.session_key, activity=activity)
+        else:
+            pane = resolve_request_pane(http_request)
+        target = await _native_hook_activity_target(db, pane, payload)
+        if target is None:
             return {}
-        session_key = _hook_session_key(payload)
-        if session_key is None:
-            return {}
-        session = await agent_mail_service.heartbeat_session(db, session_key, activity=activity)
-        if session is None:
-            await _register_from_hook(db, payload, http_request)
-            if activity:
-                await agent_mail_service.heartbeat_session(db, session_key, activity=activity)
+        pane, slot, _, _ = target
+        await agent_mail_service.update_native_hook_session(db, *target, ended=False, activity=activity)
+        mcp = await _bound_hook_mcp_session(db, pane, slot)
+        if mcp is not None:
+            await agent_mail_service.heartbeat_session(db, mcp.session_key, activity=activity)
     except Exception as exc:
         logger.warning("post-tool-use hook failed: %s", exc)
     return {}

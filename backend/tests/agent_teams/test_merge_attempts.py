@@ -45,10 +45,8 @@ def _enable_ordinary_merge(monkeypatch):
     covered by test_head_acceptance)."""
     from unittest.mock import AsyncMock
 
-    from app.config import settings
     from app.services import github_head_acceptance_service as acceptance
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(acceptance, "gate_note", AsyncMock(return_value=None))
 
 
@@ -153,10 +151,8 @@ def superseded(monkeypatch):
     """The superseded-revision path's own enforcement settings (test_superseded_revision_promotion)."""
     from unittest.mock import AsyncMock
 
-    from app.config import settings
     from app.services.github_approval_service import github_approval_service
 
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     monkeypatch.setattr(github_approval_service, "github_read_token", AsyncMock(return_value=None))
 
 

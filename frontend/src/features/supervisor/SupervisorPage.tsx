@@ -3,17 +3,21 @@ import { Eye, Play } from 'lucide-react'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { usePermissions } from '@/features/auth/usePermissions'
+import { useAuthState } from '@/features/auth/useSession'
 import { useObservation } from '@/features/factory/reads'
 import { UserAvatar } from '@/features/users/AccountPreview'
 import type { FactoryUser } from '@/features/users/api'
 import type { AgentTeamPresetListResponse } from '@/types/agentTeams'
 import { launchSupervisor, restartSupervisor, stopSupervisor } from './api'
+import { CHAT_LINKS } from './chatApi'
+import { ChatLinks } from './ChatLinks'
 import { errorCode, SUPERVISOR_ERRORS, supervisorErrorText, type ErrorText } from './errors'
 import { LaunchDialog } from './LaunchDialog'
+import { FreshStart } from './LinkChatDialog'
 import { StateBadge, SupervisorStatusCard } from './SupervisorStatusCard'
 import { SupervisorTerminal } from './SupervisorTerminal'
 import { UnownedSupervisors } from './UnownedSupervisors'
-import { providerLabel, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
+import { hasEnded, modeOf, providerLabel, type ChatLink, type RestartMode, type SupervisorLaunchRequest, type SupervisorSession, type SupervisorSessionDetail } from './types'
 import { useSupervisorSessions } from './useSupervisorSessions'
 
 const LEDE = 'Your Supervisor works on the teams you direct. Watch it, type to it when it needs you, and stop or restart it here.'
@@ -30,15 +34,15 @@ function Refusal({ text, action }: { text: ErrorText; action?: ReactNode }) {
 
 const launchRequestOf = (session: SupervisorSession): SupervisorLaunchRequest => ({
   preset_id: session.preset_id, scope_id: session.scope_id, provider: session.provider as SupervisorLaunchRequest['provider'],
-  model: session.model, effort: session.effort,
+  model: session.model, effort: session.effort, permission_mode: modeOf(session),
 })
 
 export function SupervisorPage() {
   const permissions = usePermissions()
-  const signinOff = permissions.mode === 'signin_off'
   const session = permissions.mode === 'session'
   const isAdmin = session && permissions.role === 'admin'
-  const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session)
+  // Read once the role is known, or an admin would get a member's typing terminal for a moment (#3301).
+  const { own, watchable, rows, waiting, loaded, error, refresh } = useSupervisorSessions(session && !permissions.rolePending)
   const [watchId, setWatchId] = useState<number | null>(null)
   const [personalTerminal, setPersonalTerminal] = useState(false)
   const visible = isAdmin ? rows.filter((row) => row.state === 'running') : watchable
@@ -46,6 +50,9 @@ export function SupervisorPage() {
   const watchedDetail = useObservation<SupervisorSessionDetail>(session && watched ? `supervisor-sessions/${watched.id}` : null)
   const presets = useObservation<AgentTeamPresetListResponse>(session ? 'agent-teams/presets' : null)
   const users = useObservation<FactoryUser[]>(isAdmin ? 'users' : null, false)
+  // The chats need the person's own id: an admin's list also has the chats of others.
+  const { me } = useAuthState()
+  const chats = useObservation<ChatLink[]>(session && me ? CHAT_LINKS : null)
   const [dialog, setDialog] = useState<{ initial?: SupervisorLaunchRequest } | null>(null)
   const [external, setExternal] = useState<SupervisorLaunchRequest | null>(null)
   const [notice, setNotice] = useState<ErrorText | null>(null)
@@ -90,32 +97,39 @@ export function SupervisorPage() {
     return failure
   }
 
-  async function act(work: () => Promise<unknown>) {
-    await guarded(async () => {
+  /** Answers the refusal too, for a dialog that covers the notice. */
+  async function act(work: () => Promise<unknown>): Promise<ErrorText | null> {
+    return await guarded(async () => {
       setNotice(null)
       setResumeRefused(false)
-      try { await work() } catch (problem) {
-        setNotice(supervisorErrorText(problem))
+      try { await work(); return null } catch (problem) {
+        const text = supervisorErrorText(problem)
+        setNotice(text)
         setResumeRefused(errorCode(problem) === 'supervisor_resume_unverified')
+        return text
       } finally { await refresh() }
-    })
+    }) ?? null
   }
 
+  const openOtherSettings = () => { if (own !== null) setDialog({ initial: launchRequestOf(own) }) }
   const lifecycle = own === null ? undefined : {
     stop: () => void act(() => stopSupervisor(own.id)),
     restart: (mode: RestartMode) => void act(() => restartSupervisor(own.id, mode)),
-    relaunch: () => { void launch(launchRequestOf(own)).then((failure) => { if (failure) setNotice(failure) }) },
+    launchOther: openOtherSettings,
   }
-  const openOtherSettings = () => { if (own !== null) setDialog({ initial: launchRequestOf(own) }) }
 
-  if (signinOff || !session) {
+  const freshStartActor = own?.state === 'running' && own.chat_ready === false ? own.actor_id : null
+  const startFresh = async () => own === null ? null : act(() => restartSupervisor(own.id, 'plain'))
+  const needsFreshStart = chats.data?.some((link) => link.owner_user_id === me?.user_id && link.actor_id === freshStartActor)
+
+  if (!session) {
     return (
       <section className="space-y-4">
         <h1 className="text-2xl font-semibold">Supervisor</h1>
         <div className="space-y-2 rounded-lg border bg-card p-6">
           <h2 className="text-lg font-semibold">{SUPERVISOR_ERRORS.supervisor_sessions_require_signin.title}</h2>
           <p className="max-w-prose text-muted-foreground">
-            {signinOff ? SUPERVISOR_ERRORS.supervisor_sessions_require_signin.detail : 'Sign in with your own account. The Director key cannot own a Supervisor.'}
+            {SUPERVISOR_ERRORS.supervisor_sessions_require_signin.detail}
           </p>
         </div>
       </section>
@@ -148,7 +162,8 @@ export function SupervisorPage() {
           <Button type="button" disabled={busy} onClick={() => setDialog({})}><Play className="mr-2 size-4" />Launch</Button>
         </section>
       ) : (
-        <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle} />
+        <SupervisorStatusCard session={own} teamName={teamNames.get(own.preset_id) ?? null} waiting={waiting} name="Your Supervisor" mine busy={busy} actions={lifecycle}
+          notice={needsFreshStart && <FreshStart busy={busy} onStart={() => void startFresh()} />} />
       )}
       {isAdmin && !personalTerminal && own?.state === 'running' && (
         <Button type="button" size="sm" variant="outline" onClick={() => {
@@ -158,9 +173,10 @@ export function SupervisorPage() {
       )}
       {!watched && own?.state === 'running' && (!isAdmin || personalTerminal) &&
         <SupervisorTerminal key={own.id} session={own} waiting={waiting} />}
-      {own !== null && !resumeRefused && (own.state === 'stopped' || own.state === 'lost' || own.state === 'failed') && (
+      {own?.can_restart && !resumeRefused && hasEnded(own) && (
         <Button type="button" variant="outline" disabled={busy} onClick={openOtherSettings}>Launch with other settings</Button>
       )}
+      {loaded && me && <ChatLinks userId={me.user_id} isAdmin={isAdmin} ownerNames={ownerNames} freshStartActor={freshStartActor} busy={busy} onStartFresh={startFresh} />}
       {(isAdmin || visible.length > 0) && (
         <section aria-label={isAdmin ? 'Every Supervisor' : 'Supervisors you can watch'} className="rounded-lg border bg-card">
           <div className="flex flex-wrap items-baseline justify-between gap-2 px-4 pb-2 pt-3.5">

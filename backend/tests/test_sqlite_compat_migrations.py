@@ -217,6 +217,31 @@ async def test_handoff_deadline_migration_preserves_existing_pending_handoff():
 
 
 @pytest.mark.asyncio
+async def test_start_columns_are_added_empty_and_an_older_controller_can_still_write():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    insert = text("INSERT INTO github_work_items (scope_id, issue_number, issue_title, issue_url, github_updated_at, "
+                  "issue_type, dispatch_status, approval_round_count, retry_count, active_scope_revision, "
+                  "attempt_phase, diagnostic_retry_count, created_at, updated_at) VALUES (1, :number, 't', 'u', "
+                  "'2026-12-24', 'code', 'pending', 0, 0, 0, 'implementation', 0, '2026-12-24', '2026-12-24')")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for column in ("first_brief_at", "unstarted_attempt", "dependency_hold", "dependency_checked_at"):
+                await conn.execute(text(f"ALTER TABLE github_work_items DROP COLUMN {column}"))
+            await conn.execute(insert, {"number": 7})
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            await conn.execute(insert, {"number": 8})  # v4.6 names only the columns it knows
+            assert (await conn.execute(text(
+                "SELECT issue_number, first_brief_at, unstarted_attempt, dependency_hold, dependency_checked_at "
+                "FROM github_work_items ORDER BY issue_number"
+            ))).all() == [(7, None, None, None, None), (8, None, None, None, None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_recovery_escalation_timestamp_migration_keeps_legacy_items():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
@@ -2635,5 +2660,117 @@ async def test_supervisor_writer_reservations_arrive_with_their_live_writer_inde
             await conn.execute(text(row), {"ref": "live", "released": None})
             with pytest.raises(IntegrityError):
                 await conn.execute(text(row), {"ref": "second-live", "released": None})
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_conversation_tables_and_chat_revision_reach_an_older_database():
+    """#2739: a database from before v4.7 gets the five tables, and a session that was there has no chat."""
+    tables = [f"conversation_{name}" for name in ("confirmations", "parts", "messages", "link_codes", "links")]
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for table in tables:
+                await conn.execute(text(f"DROP TABLE {table}"))
+            await conn.execute(text("ALTER TABLE supervisor_sessions DROP COLUMN chat_revision"))
+            await conn.execute(text(
+                "INSERT INTO supervisor_sessions (id, actor_id, owner_user_id, preset_id, scope_id, provider, state, "
+                "launch_mode, created_at) VALUES (4, 1, 1, 1, 1, 'codex_cli', 'running', 'plain', CURRENT_TIMESTAMP)"
+            ))
+            for _ in range(2):  # startup: create missing tables, then the compat migrations; twice is a no-op
+                await conn.run_sync(Base.metadata.create_all)
+                await _run_sqlite_compat_migrations(conn)
+            present = set((await conn.scalars(text("SELECT name FROM sqlite_master WHERE type = 'table'"))).all())
+            assert set(tables) <= present
+            assert (await conn.execute(text("SELECT id, chat_revision FROM supervisor_sessions"))).all() == [(4, None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_sessions_from_an_older_database_get_the_permission_mode():
+    """#2726: the column is added, a session that was there has no mode, and a second start changes nothing."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("ALTER TABLE supervisor_sessions DROP COLUMN permission_mode"))
+            await conn.execute(text(
+                "INSERT INTO supervisor_sessions (id, actor_id, owner_user_id, preset_id, scope_id, provider, state, "
+                "launch_mode, created_at) VALUES (4, 1, 1, 1, 1, 'codex_cli', 'running', 'plain', CURRENT_TIMESTAMP)"
+            ))
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT id, permission_mode FROM supervisor_sessions"))).all() == [(4, None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_chat_messages_from_an_older_database_are_in_no_thread():
+    """#3392: the column is added, a message that was there keeps its text, and a second start changes nothing."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("ALTER TABLE conversation_messages DROP COLUMN thread_id"))
+            await conn.execute(text(
+                "INSERT INTO conversation_messages (id, format_version, link_id, actor_id, conversation_id, seq, "
+                "direction, speaker, kind, content_kind, entry_method, channel, account_key, chat_key, reference, body, "
+                "created_at, state, state_changed_at, notified_reasons, waiting_notices, forwarded, edited) "
+                "VALUES (4, 1, 1, 1, 'c', 1, 'in', 'owner', 'text', 'text', 'typed', 'slack', 'T1:A1', 'D1', 'K7M2QX', "
+                "'yes', CURRENT_TIMESTAMP, 'waiting', CURRENT_TIMESTAMP, '[]', 0, 0, 0)"
+            ))
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            rows = (await conn.execute(text("SELECT id, body, thread_id FROM conversation_messages"))).all()
+            assert rows == [(4, "yes", None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wake_attempts_from_an_older_database_get_the_resubmit_time():
+    """#2725: the column is added, a row that was there keeps no time, and a second start changes nothing."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("ALTER TABLE mail_wake_attempts DROP COLUMN resubmitted_at"))
+            await conn.execute(text(
+                "INSERT INTO mail_wake_attempts (id, member_id, actor_type, source, reason_code, correlation_id, "
+                "unread_count, pending_count, result, created_at) "
+                "VALUES (7, 1, 'server', 'auto_nudge', 'auto_nudge', 'c', 1, 0, 'delivered', CURRENT_TIMESTAMP)"
+            ))
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            assert (await conn.execute(text("SELECT id, resubmitted_at FROM mail_wake_attempts"))).all() == [(7, None)]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_control_is_added_off_and_an_older_controller_can_still_write():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    inserts = {
+        "user_sessions": "INSERT INTO user_sessions (user_id, token_sha256, client, created_at, last_used_at, expires_at) "
+                         "VALUES (1, :key, 'mobile', '2026-12-26', '2026-12-26', '2027-01-26')",
+        "signin_attempts": "INSERT INTO signin_attempts (handle_sha256, flow, created_at, expires_at) "
+                           "VALUES (:key, 'mobile', '2026-12-26', '2026-12-27')",
+    }
+    try:
+        async with engine.connect() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            for table, insert in inserts.items():
+                await conn.execute(text(f"ALTER TABLE {table} DROP COLUMN supervisor_control"))
+                await conn.execute(text(insert), {"key": "before"})
+            await conn.commit()
+            for _ in range(2):
+                await _run_sqlite_compat_migrations(conn)
+            for table, insert in inserts.items():
+                await conn.execute(text(insert), {"key": "after"})  # v4.6 names only the columns it knows
+                assert (await conn.execute(text(f"SELECT supervisor_control FROM {table}"))).scalars().all() == [0, 0]
     finally:
         await engine.dispose()

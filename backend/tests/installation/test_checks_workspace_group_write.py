@@ -2,9 +2,13 @@
 
 The worktrees are temporary folders and the shared group is the test user's own primary group, so no real
 user, group or root is needed."""
+import asyncio
 import grp
 import os
 import stat
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -294,6 +298,95 @@ async def test_an_unreadable_folder_is_not_a_pass(database, tmp_path, monkeypatc
 
     assert (row.state, row.summary) == ("unknown", "Part of the dispatch workspace could not be read")
     assert row.evidence["unread"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_the_folders_are_walked_one_after_the_other_in_one_thread(database, tmp_path, monkeypatch):
+    roots = [worktree(tmp_path / name) for name in ("first", "second", "third")]
+    ids = await workspaces(database, *roots)
+    walking, walks = [], []
+    real = scopes._count_group_unwritable
+
+    def walk(root, *rest):
+        walking.append(root)
+        walks.append((root, len(walking), threading.get_ident()))
+        time.sleep(0.05)  # long enough for another thread to start its walk, if there is one
+        try:
+            return real(root, *rest)
+        finally:
+            walking.remove(root)
+
+    monkeypatch.setattr(scopes, "_count_group_unwritable", walk)
+
+    rows = await scopes._workspace_group_write(context(database, tmp_path))
+
+    assert [(root, at_once) for root, at_once, _thread in walks] == [(str(root), 1) for root in roots]
+    assert len({thread for _root, _at_once, thread in walks}) == 1
+    assert [(row.subject, row.state) for row in rows] == [(f"workspace:{each}", "pass") for each in ids]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["controller stop", "time limit"])
+async def test_a_cancelled_check_stops_its_walk(database, tmp_path, monkeypatch, ended_by):
+    first = worktree(tmp_path / "first")
+    worktree(first / "sub")
+    deep = []
+    for number in range(20):
+        (first / "sub" / f"file{number}").write_text("ok", encoding="utf-8")
+        (first / "sub" / f"file{number}").chmod(CLEAN_FILE)
+        deep.append((first / "sub" / f"file{number}").stat().st_ino)
+    await workspaces(database, first, worktree(tmp_path / "second"))
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))  # so the next job runs only after the walk ended
+    inside, release = asyncio.Event(), threading.Event()
+    judged, opened, still_open = [], [], set()
+    real_judge, real_open, real_close = scopes._group_writable, os.open, os.close
+
+    def judge(info, gid):
+        judged.append(info.st_ino)
+        if info.st_ino in deep and not release.is_set():
+            loop.call_soon_threadsafe(inside.set)
+            assert release.wait(10)
+        return real_judge(info, gid)
+
+    def open_folder(path, flags, *args, **kwargs):
+        descriptor = real_open(path, flags, *args, **kwargs)
+        if flags == scopes._FOLDER_FLAGS:
+            opened.append(descriptor)
+            still_open.add(descriptor)
+        return descriptor
+
+    def close(descriptor):
+        still_open.discard(descriptor)
+        real_close(descriptor)
+
+    monkeypatch.setattr(scopes, "_group_writable", judge)
+    monkeypatch.setattr(os, "open", open_folder)
+    monkeypatch.setattr(os, "close", close)
+    limits = []
+
+    async def check():
+        async with asyncio.timeout(None) as limit:  # the engine ends a slow check with the same tool
+            limits.append(limit)
+            return await scopes._workspace_group_write(context(database, tmp_path))
+
+    task = asyncio.create_task(check())
+    async with asyncio.timeout(10):
+        await inside.wait()
+    judged_before = len(judged)
+    if ended_by == "controller stop":
+        task.cancel()
+    else:
+        limits[0].reschedule(loop.time())
+    done, _ = await asyncio.wait({task}, timeout=10)
+    release.set()
+    async with asyncio.timeout(10):
+        await asyncio.to_thread(lambda: None)
+
+    assert done  # no result of a part: the call raised
+    assert task.cancelled() if ended_by == "controller stop" else isinstance(task.exception(), TimeoutError)
+    assert len(judged) == judged_before  # no entry after the one in hand
+    assert len(opened) == 2 and not still_open  # the first folder and its subfolder, both closed again
 
 
 @pytest.mark.asyncio

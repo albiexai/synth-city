@@ -3,14 +3,12 @@
 import hashlib
 from datetime import datetime, timedelta
 
-import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
 
 import app.api.v1.agent_mail as agent_mail_routes
 from app.config import Settings, settings
-from app.database import get_db
 from app.main import app
 from app.models.database import (
     AgentPaneBinding,
@@ -22,24 +20,18 @@ from app.models.database import (
     MailTeamMember,
 )
 from app.models.schemas import MailAgentRegisterRequest
-from app.services.agent_mail_service import agent_mail_service
-from app.services.user_sessions import signin_enabled
+from app.services.agent_mail_service import MailAuthorityError, agent_mail_service
 from app.utils import peer_process
 from app.utils.peer_process import PeerPane
 from app.utils.repo_utils import derive_repo_identity
-from tests.users.test_user_sessions import signin_config as signin_config
+from tests.agent_mail.conftest import app_client, seat
+from tests.auth_clients import member as signed_in_member
 
 
 @pytest_asyncio.fixture
 async def client(db):
-    async def _override():
-        yield db
-
-    app.dependency_overrides[get_db] = _override
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+    async with app_client(db) as http_client:
         yield http_client
-    app.dependency_overrides.clear()
 
 
 @pytest_asyncio.fixture
@@ -91,6 +83,15 @@ def pane_resolver(monkeypatch):
         )
 
     return _set
+
+
+@pytest_asyncio.fixture
+async def agent_pane(db, slot, pane_resolver):
+    """With sign-in required, an agent registers from the bound pane of its slot (#2641). Returns the body's claim."""
+    db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="mail-seat-0", slot_id=slot.id, preset_id=slot.preset_id))
+    await db.commit()
+    pane_resolver(_pane(start="mail-seat-0"))
+    return {"provider": slot.provider, "team_slot_id": slot.id, "team_preset_id": slot.preset_id}
 
 
 def _register(cwd: str, session_key: str = "mcp:abc123") -> MailAgentRegisterRequest:
@@ -163,12 +164,18 @@ async def _slot_session(db, slot, token, *, pane_pid=3000, pane_start="111"):
     return session
 
 
+async def _bound_slot_session(db, slot, token):
+    """With the pane's binding, so that the sign-in gate lets the session reach what the test is about."""
+    session = await _slot_session(db, slot, token)
+    db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="111", slot_id=slot.id, preset_id=slot.preset_id))
+    await db.commit()
+    return session
+
+
 @pytest.mark.invariant
-def test_capability_token_settings_default_to_strict_mode():
-    """Use declared defaults without loading private installation values."""
-    fields = Settings.model_fields
-    assert fields["mail_capability_tokens_required"].default is True
-    assert fields["operator_token"].default == ""
+def test_there_is_no_emergency_key_by_default():
+    """Use the declared default without loading private installation values."""
+    assert Settings.model_fields["operator_token"].default == ""
 
 
 @pytest.mark.invariant
@@ -262,7 +269,7 @@ async def test_ensure_capability_token_does_not_rotate(db, tmp_path):
     _member, session = await agent_mail_service.register_session(db, _register(str(tmp_path)))
     first = await agent_mail_service.ensure_capability_token(db, session)
 
-    _member, again = await agent_mail_service.register_session(db, _register(str(tmp_path)))
+    _member, again = await agent_mail_service.register_session(db, _register(str(tmp_path)), capability_token=first)
     assert again.id == session.id
     second = await agent_mail_service.ensure_capability_token(db, again)
 
@@ -323,13 +330,12 @@ async def test_two_sessions_get_different_tokens(db, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_register_route_returns_the_token_once(client, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+async def test_register_route_returns_the_token_once(client, tmp_path, monkeypatch, slot, agent_pane):
     body = {
         "source": "mcp",
         "provider": "claude",
-        "cwd": str(tmp_path),
-        "session_key": "mcp:route1",
+        "cwd": slot.repo_path,
+        "session_key": "mcp:route1", **agent_pane,
     }
     first = await client.post("/api/v1/agent-mail/agent/register", json=body)
     assert first.status_code == 200
@@ -348,13 +354,12 @@ async def test_register_route_returns_the_token_once(client, tmp_path, monkeypat
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_hashed_rebind_requires_the_existing_token_under_enforcement(
-    client, db, tmp_path, monkeypatch
-):
+    client, db, tmp_path, monkeypatch, slot, agent_pane):
     body = {
         "source": "mcp",
         "provider": "claude",
-        "cwd": str(tmp_path),
-        "session_key": "mcp:authenticated-rebind",
+        "cwd": slot.repo_path,
+        "session_key": "mcp:authenticated-rebind", **agent_pane,
     }
     first = await client.post("/api/v1/agent-mail/agent/register", json=body)
     assert first.status_code == 200
@@ -362,7 +367,6 @@ async def test_hashed_rebind_requires_the_existing_token_under_enforcement(
     session_id = first.json()["session"]["id"]
     before = await db.get(MailAgentSession, session_id)
     before_values = (before.member_id, before.cwd, before.pid, before.capability_token_hash)
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
 
     missing = await client.post("/api/v1/agent-mail/agent/register", json=body)
     invalid = await client.post(
@@ -383,10 +387,92 @@ async def test_hashed_rebind_requires_the_existing_token_under_enforcement(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
+@pytest.mark.parametrize("old_switch", [None, "false", "synthetic-value-of-an-old-setting"])
+async def test_the_old_switch_opens_nothing(client, db, monkeypatch, slot, agent_pane, old_switch):
+    """#2671: nothing reads the setting. A caller without a token is refused, whatever its value."""
+    monkeypatch.setattr(settings, "mail_capability_tokens_required", old_switch)
+    body = _body(slot.repo_path, session_key="mcp:old-switch", **agent_pane)
+    first = await client.post("/api/v1/agent-mail/agent/register", json=body)
+    assert first.status_code == 200, first.text
+    inbox = "/api/v1/agent-mail/agent/inbox"
+    accepted = await client.get(inbox, headers={"X-Synth-City-Session-Token": first.json()["capability_token"]})
+    assert accepted.status_code == 200, accepted.text
+
+    async with signed_in_member(app, db) as person:  # past the read gate, so the route itself decides
+        nobody = await person.get(inbox)
+    rebind = await client.post("/api/v1/agent-mail/agent/register", json=body)
+    assert (nobody.status_code, nobody.json()["detail"]) == (401, "session_token_required")
+    assert (rebind.status_code, rebind.json()["detail"]) == (409, "token_required_for_rebind")
+
+    session = await db.get(MailAgentSession, first.json()["session"]["id"])
+    session.mailbox_status = "offline"
+    await db.commit()
+    offline = await client.get(inbox, headers={"X-Synth-City-Session-Token": first.json()["capability_token"]})
+    assert (offline.status_code, offline.json()["detail"]) == (401, "session_token_stale")
+
+
+REBINDS = [
+    pytest.param({}, 409, "token_required_for_rebind", id="no-token"),
+    pytest.param({"X-Synth-City-Session-Token": "wrong-token"}, 401, "session_token_invalid", id="wrong-token"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("headers,status,detail", REBINDS)
+async def test_the_route_refuses_a_rebind_before_the_service(
+    client, monkeypatch, slot, agent_pane, headers, status, detail):
+    body = _body(slot.repo_path, session_key="mcp:route-only", **agent_pane)
+    assert (await client.post("/api/v1/agent-mail/agent/register", json=body)).status_code == 200
+    reached = []
+
+    async def register_session(*_args, **_kwargs):
+        reached.append(True)
+        raise MailAuthorityError("the_service_was_reached", status_code=418)
+
+    monkeypatch.setattr(agent_mail_service, "register_session", register_session)
+    refused = await client.post("/api/v1/agent-mail/agent/register", json=body, headers=headers)
+    assert (refused.status_code, refused.json()["detail"], reached) == (status, detail, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
+@pytest.mark.parametrize("headers,status,detail", REBINDS)
+async def test_the_service_refuses_a_session_that_appeared_meanwhile(
+    client, db, monkeypatch, slot, agent_pane, headers, status, detail):
+    """Another request registers the key after the route looked. Only the service can see that row."""
+    body = _body(slot.repo_path, session_key="mcp:service-only", **agent_pane)
+    first = await client.post("/api/v1/agent-mail/agent/register", json=body)
+    assert first.status_code == 200, first.text
+
+    async def nothing_yet(*_args):
+        return None
+
+    monkeypatch.setattr(agent_mail_service, "peek_session_by_key", nothing_yet)
+    refused = await client.post("/api/v1/agent-mail/agent/register", json=body, headers=headers)
+    assert (refused.status_code, refused.json()["detail"]) == (status, detail)
+
+    # The same without the route, and with the right token from another pane.
+    request = MailAgentRegisterRequest(**body)
+    for given, code in (
+        ({"pane": _pane(start="mail-seat-0"), "capability_token": next(iter(headers.values()), None)}, detail),
+        ({"pane": _pane(pid=4000, start="222"), "capability_token": first.json()["capability_token"]},
+         "session_token_stale"),
+    ):
+        with pytest.raises(MailAuthorityError) as refusal:
+            await agent_mail_service.register_session(db, request, **given)
+        assert refusal.value.detail == code
+    db.expire_all()
+    [row] = await db.scalars(select(MailAgentSession).where(MailAgentSession.session_key == "mcp:service-only"))
+    assert row.capability_token_hash == agent_mail_service.hash_capability_token(first.json()["capability_token"])
+    assert (row.bound_pane_pid, row.bound_pane_proc_start) == (3000, "mail-seat-0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.invariant
 async def test_stale_slot_token_cannot_rebind_the_row_to_another_pane(
     client, db, tmp_path, pane_resolver, slot, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     db.add(
         AgentPaneBinding(
             pane_pid=3000,
@@ -431,15 +517,13 @@ async def test_stale_slot_token_cannot_rebind_the_row_to_another_pane(
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_a_hashless_existing_row_refuses_rather_than_minting(
-    client, db, tmp_path, monkeypatch
-):
+    client, db, tmp_path, monkeypatch, slot, agent_pane):
     """Under enforcement: refuse, and mint nothing."""
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     body = {
         "source": "mcp",
         "provider": "claude",
-        "cwd": str(tmp_path),
-        "session_key": "mcp:pre-pr0",
+        "cwd": slot.repo_path,
+        "session_key": "mcp:pre-pr0", **agent_pane,
     }
     first = await client.post("/api/v1/agent-mail/agent/register", json=body)
     assert first.status_code == 200
@@ -467,14 +551,13 @@ async def test_a_hashless_existing_row_refuses_rather_than_minting(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_the_refusal_does_not_repoint_the_row(client, db, tmp_path, monkeypatch):
+async def test_the_refusal_does_not_repoint_the_row(client, db, tmp_path, monkeypatch, slot, agent_pane):
     """The refusal must precede register_session, not follow it."""
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     body = {
         "source": "mcp",
         "provider": "claude",
-        "cwd": str(tmp_path),
-        "session_key": "mcp:norepoint",
+        "cwd": slot.repo_path,
+        "session_key": "mcp:norepoint", **agent_pane,
         "pid": 1111,
     }
     assert (await client.post("/api/v1/agent-mail/agent/register", json=body)).status_code == 200
@@ -493,7 +576,7 @@ async def test_the_refusal_does_not_repoint_the_row(client, db, tmp_path, monkey
     other = dict(body, cwd=str(tmp_path / "elsewhere"), pid=2222)
     (tmp_path / "elsewhere").mkdir()
     replay = await client.post("/api/v1/agent-mail/agent/register", json=other)
-    assert replay.status_code == 409
+    assert (replay.status_code, replay.json()["detail"]) == (409, "token_required_for_rebind")
 
     after = (
         await db.execute(
@@ -506,43 +589,9 @@ async def test_the_refusal_does_not_repoint_the_row(client, db, tmp_path, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_a_hashless_row_in_grace_mode_neither_mints_nor_refuses(client, db, tmp_path, monkeypatch):
-    """The same row shape, enforcement off: 200 with no token, hash still NULL."""
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert settings.mail_capability_tokens_required is False
-    body = {
-        "source": "mcp",
-        "provider": "claude",
-        "cwd": str(tmp_path),
-        "session_key": "mcp:grace1",
-    }
-    assert (await client.post("/api/v1/agent-mail/agent/register", json=body)).status_code == 200
-    await db.execute(
-        text("UPDATE mail_agent_sessions SET capability_token_hash = NULL WHERE session_key = :k"),
-        {"k": "mcp:grace1"},
-    )
-    await db.commit()
-
-    replay = await client.post("/api/v1/agent-mail/agent/register", json=body)
-    assert replay.status_code == 200, "grace mode must not break a running shim"
-    payload = replay.json()
-    assert payload["capability_token"] is None
-    assert payload["member"]["id"] and payload["session"]["session_key"] == "mcp:grace1"
-
-    still_null = (
-        await db.execute(
-            text("SELECT capability_token_hash FROM mail_agent_sessions WHERE session_key = :k"),
-            {"k": "mcp:grace1"},
-        )
-    ).scalar_one()
-    assert still_null is None, "grace mode must not backfill a hash either"
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_a_fresh_session_key_from_the_same_pane_still_mints(client, tmp_path):
+async def test_a_fresh_session_key_from_the_same_pane_still_mints(client, tmp_path, slot, agent_pane):
     """A restarted shim gets a fresh row and token from its new session key."""
-    base = {"source": "mcp", "provider": "claude", "cwd": str(tmp_path)}
+    base = {"source": "mcp", "provider": "claude", "cwd": slot.repo_path, **agent_pane}
     first = await client.post(
         "/api/v1/agent-mail/agent/register", json=dict(base, session_key="mcp:aaa")
     )
@@ -617,7 +666,6 @@ async def test_resolve_pane_binding_keeps_a_row_it_cannot_observe(db, monkeypatc
 @pytest.mark.invariant
 @pytest.mark.parametrize("provider", ["codex-cli", "muse-cli"])
 async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_resolver, slot, provider):
-    assert not signin_enabled() and settings.mail_capability_tokens_required
     slot.provider = provider
     db.add(
         AgentPaneBinding(
@@ -634,7 +682,7 @@ async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_reso
     # _resolve_team_context discards the derived slot and returns (None, None).
     response = await client.post(
         "/api/v1/agent-mail/agent/register",
-        json=_body(slot.repo_path, provider=slot.provider),
+        json=_body(slot.repo_path, provider=slot.provider, team_slot_id=slot.id, team_preset_id=slot.preset_id),
     )
     assert response.status_code == 200
     assert response.json()["capability_token"]
@@ -652,43 +700,10 @@ async def test_row_with_a_slot_binds_the_session(client, db, tmp_path, pane_reso
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
-async def test_row_with_a_null_slot_mints_unbound(client, db, tmp_path, pane_resolver, provider):
-    assert not signin_enabled() and settings.mail_capability_tokens_required
-    db.add(AgentPaneBinding(pane_pid=3000, pane_proc_start="111", slot_id=None, preset_id=None))
-    await db.commit()
-    pane_resolver(_pane())
-
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
-    assert response.status_code == 200
-    assert response.json()["capability_token"]
-    slot_id = (
-        await db.execute(
-            text("SELECT team_slot_id FROM mail_agent_sessions WHERE session_key = 'mcp:bind'")
-        )
-    ).scalar_one()
-    assert slot_id is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
-async def test_no_row_and_no_claim_mints_unbound(client, tmp_path, pane_resolver, provider):
-    """A hand-started pane Deck never launched is an ordinary repo member."""
-    assert not signin_enabled() and settings.mail_capability_tokens_required
-    pane_resolver(_pane())
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
-    assert response.status_code == 200
-    assert response.json()["capability_token"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
 async def test_no_row_but_a_team_claim_is_bind_pending(
     client, tmp_path, pane_resolver, slot
 ):
     """Retryable: Deck may not have committed the binding yet."""
-    assert not signin_enabled() and settings.mail_capability_tokens_required
     pane_resolver(_pane())
     response = await client.post(
         "/api/v1/agent-mail/agent/register",
@@ -727,18 +742,7 @@ async def test_a_disagreeing_slot_claim_is_403(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-@pytest.mark.parametrize("provider", ["claude", "codex-cli", "muse-cli"])
-async def test_no_pane_ancestor_mints_unbound(client, tmp_path, pane_resolver, provider):
-    assert not signin_enabled() and settings.mail_capability_tokens_required
-    pane_resolver(None)
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path, provider=provider))
-    assert response.status_code == 200
-    assert response.json()["capability_token"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_first_registration_requires_bound_pane_with_signin_on(client, db, slot, pane_resolver, signin_config):
+async def test_first_registration_requires_bound_pane_with_signin_on(client, db, slot, pane_resolver):
     url = "/api/v1/agent-mail/agent/register"
     body = _body(slot.repo_path, provider=slot.provider, team_slot_id=slot.id, team_preset_id=slot.preset_id)
     pane_resolver(None)
@@ -768,10 +772,13 @@ async def test_first_registration_requires_bound_pane_with_signin_on(client, db,
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_unteamed_registration_refused_with_signin_on(client, tmp_path, pane_resolver, signin_config):
-    pane_resolver(None)
-    response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
-    assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
+async def test_unteamed_registration_refused_with_signin_on(client, db, tmp_path, pane_resolver):
+    for pane in (None, _pane()):
+        pane_resolver(pane)
+        response = await client.post("/api/v1/agent-mail/agent/register", json=_body(tmp_path))
+        assert (response.status_code, response.json()["detail"]) == (409, "bind_unverifiable")
+    for model in (MailAgentSession, MailTeamMember):
+        assert (await db.scalars(select(model))).all() == []
 
 
 @pytest.mark.asyncio
@@ -779,8 +786,7 @@ async def test_unteamed_registration_refused_with_signin_on(client, tmp_path, pa
 async def test_live_slot_session_token_authenticates_under_enforcement(
     client, db, slot, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    await _slot_session(db, slot, "live-slot-token")
+    await _bound_slot_session(db, slot, "live-slot-token")
     observed = []
     monkeypatch.setattr(
         peer_process,
@@ -794,7 +800,7 @@ async def test_live_slot_session_token_authenticates_under_enforcement(
     )
 
     assert response.status_code == 200
-    assert observed == [(3000, "111")]
+    assert observed == [(3000, "111")] * 2  # the read gate, then the route
 
 
 @pytest.mark.asyncio
@@ -809,8 +815,7 @@ async def test_live_slot_session_token_authenticates_under_enforcement(
 async def test_dead_or_reused_slot_session_token_is_stale(
     client, db, slot, monkeypatch, proc_stat, token
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    await _slot_session(db, slot, token)
+    await _bound_slot_session(db, slot, token)
     monkeypatch.setattr(peer_process, "read_proc_stat", lambda _pid: proc_stat)
 
     response = await client.get(
@@ -825,8 +830,7 @@ async def test_dead_or_reused_slot_session_token_is_stale(
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_unobservable_slot_session_fails_closed(client, db, slot, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    await _slot_session(db, slot, "unobservable-slot-token")
+    await _bound_slot_session(db, slot, "unobservable-slot-token")
     monkeypatch.setattr(peer_process, "pane_is_alive", lambda _pid, _start: None)
 
     response = await client.get(
@@ -843,7 +847,6 @@ async def test_unobservable_slot_session_fails_closed(client, db, slot, monkeypa
 async def test_slot_session_without_a_complete_binding_is_stale(
     client, db, slot, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     await _slot_session(
         db,
         slot,
@@ -868,43 +871,7 @@ async def test_slot_session_without_a_complete_binding_is_stale(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_unbound_manual_session_remains_valid_under_enforcement(
-    client, db, monkeypatch
-):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
-    member = await _member(db, "manual", "manual")
-    token = "manual-session-token"
-    db.add(
-        MailAgentSession(
-            member_id=member.id,
-            provider="codex-cli",
-            source="mcp",
-            session_key="mcp:manual",
-            cwd=member.repo_path,
-            mailbox_status="connected",
-            last_seen_at=datetime.utcnow(),
-            capability_token_hash=agent_mail_service.hash_capability_token(token),
-        )
-    )
-    await db.commit()
-    monkeypatch.setattr(
-        peer_process,
-        "pane_is_alive",
-        lambda *_args: pytest.fail("manual sessions have no role binding to validate"),
-    )
-
-    response = await client.get(
-        "/api/v1/agent-mail/agent/inbox",
-        headers={"X-Synth-City-Session-Token": token},
-    )
-
-    assert response.status_code == 200
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
 async def test_explicitly_offline_session_token_is_stale(client, db, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     member = await _member(db, "offline", "offline")
     token = "offline-session-token"
     db.add(
@@ -920,6 +887,8 @@ async def test_explicitly_offline_session_token_is_stale(client, db, monkeypatch
         )
     )
     await db.commit()
+    # A slot and its bound pane, so that only "offline" refuses.
+    await seat(db, await db.scalar(select(MailAgentSession).where(MailAgentSession.session_key == "mcp:offline")))
     monkeypatch.setattr(
         peer_process,
         "pane_is_alive",
@@ -937,31 +906,9 @@ async def test_explicitly_offline_session_token_is_stale(client, db, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_grace_mode_does_not_apply_slot_liveness_gate(
-    client, db, slot, monkeypatch
-):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    await _slot_session(db, slot, "grace-slot-token")
-    monkeypatch.setattr(
-        peer_process,
-        "pane_is_alive",
-        lambda *_args: pytest.fail("grace mode must retain compatibility"),
-    )
-
-    response = await client.get(
-        "/api/v1/agent-mail/agent/inbox",
-        headers={"X-Synth-City-Session-Token": "grace-slot-token"},
-    )
-
-    assert response.status_code == 200
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
 async def test_unresolvable_peer_refuses_under_enforcement(
     client, tmp_path, pane_resolver, monkeypatch
 ):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     pane_resolver(None)
     response = await client.post(
         "/api/v1/agent-mail/agent/register",
@@ -973,25 +920,10 @@ async def test_unresolvable_peer_refuses_under_enforcement(
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_unresolvable_peer_mints_unbound_in_grace_mode(client, tmp_path, pane_resolver, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert settings.mail_capability_tokens_required is False
-    pane_resolver(None)
-    response = await client.post(
-        "/api/v1/agent-mail/agent/register",
-        json=_body(tmp_path, team_slot_id=1, team_preset_id=1),
-    )
-    assert response.status_code == 200
-    assert response.json()["capability_token"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_write_with_a_valid_token_derives_the_sender(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+async def test_write_with_a_valid_token_derives_the_sender(client, db, tmp_path, monkeypatch, slot, agent_pane):
     register = await client.post(
         "/api/v1/agent-mail/agent/register",
-        json=_body(tmp_path, session_key="mcp:send"),
+        json=_body(slot.repo_path, session_key="mcp:send", **agent_pane),
     )
     token = register.json()["capability_token"]
     sender_id = register.json()["member"]["id"]
@@ -1014,7 +946,6 @@ async def test_write_with_a_valid_token_derives_the_sender(client, db, tmp_path,
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_write_with_no_token_is_401_under_enforcement(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     recipient = await _member(db, "other-repo", "other")
     response = await client.post(
         "/api/v1/agent-mail/messages",
@@ -1033,8 +964,6 @@ async def test_write_with_no_token_is_401_under_enforcement(client, db, tmp_path
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_an_invalid_token_never_falls_back(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert settings.mail_capability_tokens_required is False
     recipient = await _member(db, "other-repo", "other")
     response = await client.post(
         "/api/v1/agent-mail/messages",
@@ -1053,32 +982,10 @@ async def test_an_invalid_token_never_falls_back(client, db, tmp_path, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_agent_mail_write_requires_a_session_even_in_grace_mode(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", False)
-    assert settings.mail_capability_tokens_required is False
-    sender = await _member(db, "sender-repo", "sender")
-    recipient = await _member(db, "other-repo", "other")
-    response = await client.post(
-        "/api/v1/agent-mail/messages",
-        json={
-            "kind": "message",
-            "sender_member_id": sender.id,
-            "recipient_member_id": recipient.id,
-            "subject": "s",
-            "body_markdown": "b",
-        },
-    )
-    assert response.status_code == 401
-    assert response.json()["detail"] == "session_token_required"
-
-
-@pytest.mark.asyncio
-@pytest.mark.invariant
-async def test_a_disagreeing_sender_is_403(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+async def test_a_disagreeing_sender_is_403(client, db, tmp_path, monkeypatch, slot, agent_pane):
     register = await client.post(
         "/api/v1/agent-mail/agent/register",
-        json=_body(tmp_path, session_key="mcp:forge"),
+        json=_body(slot.repo_path, session_key="mcp:forge", **agent_pane),
     )
     token = register.json()["capability_token"]
     victim = await _member(db, "victim-repo", "victim")
@@ -1102,20 +1009,19 @@ async def test_a_disagreeing_sender_is_403(client, db, tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_inbox_without_a_token_is_401(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
     member = await _member(db, "inbox-repo", "inbox")
-    response = await client.get(f"/api/v1/agent-mail/agent/inbox?member_id={member.id}")
+    async with signed_in_member(app, db) as person:  # past the read gate, so the route itself decides
+        response = await person.get(f"/api/v1/agent-mail/agent/inbox?member_id={member.id}")
     assert response.status_code == 401
     assert response.json()["detail"] == "session_token_required"
 
 
 @pytest.mark.asyncio
 @pytest.mark.invariant
-async def test_the_forged_liveness_attack_writes_nothing(client, db, tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+async def test_the_forged_liveness_attack_writes_nothing(client, db, tmp_path, monkeypatch, slot, agent_pane):
     register = await client.post(
         "/api/v1/agent-mail/agent/register",
-        json=_body(tmp_path, session_key="mcp:victim"),
+        json=_body(slot.repo_path, session_key="mcp:victim", **agent_pane),
     )
     leader_id = register.json()["member"]["id"]
 
@@ -1144,9 +1050,8 @@ async def test_the_forged_liveness_attack_writes_nothing(client, db, tmp_path, m
     leader.last_inbox_checked_at = None
     await db.commit()
 
-    response = await client.get(
-        f"/api/v1/agent-mail/agent/inbox?member_id={leader_id}&mark_read=true"
-    )
+    async with signed_in_member(app, db) as person:  # past the read gate, so the route itself decides
+        response = await person.get(f"/api/v1/agent-mail/agent/inbox?member_id={leader_id}&mark_read=true")
     assert response.status_code == 401
     assert response.json()["detail"] == "session_token_required"
 
@@ -1170,12 +1075,10 @@ async def test_the_forged_liveness_attack_writes_nothing(client, db, tmp_path, m
 @pytest.mark.asyncio
 @pytest.mark.invariant
 async def test_inbox_with_a_token_ignores_a_disagreeing_member_id(
-    client, db, tmp_path, monkeypatch
-):
-    monkeypatch.setattr(settings, "mail_capability_tokens_required", True)
+    client, db, tmp_path, monkeypatch, slot, agent_pane):
     register = await client.post(
         "/api/v1/agent-mail/agent/register",
-        json=_body(tmp_path, session_key="mcp:holder"),
+        json=_body(slot.repo_path, session_key="mcp:holder", **agent_pane),
     )
     token = register.json()["capability_token"]
     holder_id = register.json()["member"]["id"]

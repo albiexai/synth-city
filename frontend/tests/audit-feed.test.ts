@@ -63,6 +63,16 @@ describe("buildFeed rows", () => { // invariant
     expect(JSON.stringify(slot[0].subject)).not.toContain("Leader");
   });
 
+  it("names local sign-in, and keeps its row apart from the same person's GitHub session", () => {
+    const write = { actor_kind: "operator", actor_reference: "user:1", item_id: null };
+    const { rows } = buildFeed([
+      event("policy_change", 5, { ...write, actor_credential: "local_signin" }),
+      event("policy_change", 5, { ...write, actor_credential: "session" }),
+      event("policy_change", 5, { ...write, actor_credential: "session" }),
+    ], CTX);
+    expect(rows.map((row) => [row.actor, row.count])).toEqual([["Director (local sign-in)", 1], ["Director", 2]]);
+  });
+
   it("shows a refused request with its plain reason", () => {
     const { rows } = buildFeed([event("continuation_request", 5, {
       action_outcome: "rejected", sanitized_reason: "allowed_paths_invalid", actor_kind: "member", actor_reference: "member:2",

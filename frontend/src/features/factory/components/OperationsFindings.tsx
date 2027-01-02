@@ -25,7 +25,13 @@ const REASON_WORDS: Record<string, string> = {
   item_skipped: "Skipped by verification, poll after poll",
   admission_missing: "A ready issue has no work item",
   poll_rolled_back: "A poll failed and its writes were discarded",
+  dispatch_round_overdue: "The polls of a repository do not end",
   team_summary_overload: "Team summary observations are overloaded",
+  repository_renamed: "A watched repository has another name on GitHub",
+  dependency_links_unreadable: "The links of waiting issues cannot be read",
+  dependency_base_mismatch: "A new workspace does not contain a merge that its issue needs",
+  ready_list_unreadable: "The list of ready issues cannot be read",
+  plan_unacknowledged: "An approved plan is not acknowledged",
   findings_unreadable: "The findings could not be read",
 };
 

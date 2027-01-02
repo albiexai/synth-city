@@ -22,6 +22,112 @@
           "title": "CampaignAreaGroup",
           "type": "object"
         },
+        "CampaignBacklogRepository": {
+          "additionalProperties": false,
+          "properties": {
+            "missing": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Missing"
+            },
+            "observed_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Observed At"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "scope_id": {
+              "exclusiveMinimum": 0,
+              "title": "Scope Id",
+              "type": "integer"
+            },
+            "stale": {
+              "default": false,
+              "title": "Stale",
+              "type": "boolean"
+            },
+            "state": {
+              "enum": [
+                "read",
+                "unread",
+                "not_found",
+                "too_large"
+              ],
+              "title": "State",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope_id",
+            "repository",
+            "state"
+          ],
+          "title": "CampaignBacklogRepository",
+          "type": "object"
+        },
+        "CampaignCounts": {
+          "additionalProperties": false,
+          "properties": {
+            "attention": {
+              "minimum": 0,
+              "title": "Attention",
+              "type": "integer"
+            },
+            "done": {
+              "minimum": 0,
+              "title": "Done",
+              "type": "integer"
+            },
+            "held_or_queued": {
+              "minimum": 0,
+              "title": "Held Or Queued",
+              "type": "integer"
+            },
+            "not_started": {
+              "minimum": 0,
+              "title": "Not Started",
+              "type": "integer"
+            },
+            "total": {
+              "minimum": 0,
+              "title": "Total",
+              "type": "integer"
+            },
+            "under_way": {
+              "minimum": 0,
+              "title": "Under Way",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "done",
+            "under_way",
+            "attention",
+            "held_or_queued",
+            "not_started",
+            "total"
+          ],
+          "title": "CampaignCounts",
+          "type": "object"
+        },
         "CampaignDecision": {
           "additionalProperties": false,
           "properties": {
@@ -44,6 +150,52 @@
             "state"
           ],
           "title": "CampaignDecision",
+          "type": "object"
+        },
+        "CampaignDelivery": {
+          "additionalProperties": false,
+          "properties": {
+            "issue_number": {
+              "exclusiveMinimum": 0,
+              "title": "Issue Number",
+              "type": "integer"
+            },
+            "merged_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Merged At"
+            },
+            "pull_number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pull Number"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "issue_number",
+            "title",
+            "pull_number",
+            "merged_at"
+          ],
+          "title": "CampaignDelivery",
           "type": "object"
         },
         "CampaignDispatchItem": {
@@ -178,6 +330,35 @@
           "title": "CampaignDoneItem",
           "type": "object"
         },
+        "CampaignHourlyDeliveries": {
+          "additionalProperties": false,
+          "properties": {
+            "counts": {
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 12,
+              "title": "Counts",
+              "type": "array"
+            },
+            "incomplete": {
+              "default": false,
+              "title": "Incomplete",
+              "type": "boolean"
+            },
+            "until": {
+              "format": "date-time",
+              "title": "Until",
+              "type": "string"
+            }
+          },
+          "required": [
+            "until",
+            "counts"
+          ],
+          "title": "CampaignHourlyDeliveries",
+          "type": "object"
+        },
         "CampaignQueuedItem": {
           "additionalProperties": false,
           "properties": {
@@ -190,6 +371,26 @@
             "title"
           ],
           "title": "CampaignQueuedItem",
+          "type": "object"
+        },
+        "CampaignStartDeliveries": {
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "minimum": 0,
+              "title": "Count",
+              "type": "integer"
+            },
+            "incomplete": {
+              "title": "Incomplete",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "count",
+            "incomplete"
+          ],
+          "title": "CampaignStartDeliveries",
           "type": "object"
         },
         "CampaignUnderWayItem": {
@@ -281,6 +482,193 @@
             "name"
           ],
           "title": "DeferredWorkItemRepository",
+          "type": "object"
+        },
+        "DependencyBlocker": {
+          "additionalProperties": false,
+          "description": "An undone blocker. One that the reader may not see is ``hidden`` and names nothing.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Number"
+            },
+            "reason": {
+              "enum": [
+                "links_unread",
+                "blocker_unknown",
+                "repository_unresolved",
+                "blocker_cancelled",
+                "blocker_reopened",
+                "merge_unproven",
+                "merge_not_in_base",
+                "blocked"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repository"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url"
+            }
+          },
+          "required": [
+            "reason",
+            "text",
+            "hidden"
+          ],
+          "title": "DependencyBlocker",
+          "type": "object"
+        },
+        "DependencyProblem": {
+          "additionalProperties": false,
+          "description": "What someone must do about a dependency. A cycle is one entry with its issues of this repository.",
+          "properties": {
+            "action": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "retry",
+                    "add_label",
+                    "change_link"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Action"
+            },
+            "blocker": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyBlocker"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "issue_numbers": {
+              "items": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              },
+              "title": "Issue Numbers",
+              "type": "array"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "links_unread",
+                    "blocker_unknown",
+                    "repository_unresolved",
+                    "blocker_cancelled",
+                    "blocker_reopened",
+                    "merge_unproven",
+                    "merge_not_in_base",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "enum": [
+                    "cycle",
+                    "label_missing",
+                    "dependency_done"
+                  ],
+                  "type": "string"
+                }
+              ],
+              "title": "Reason"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "scope_id": {
+              "exclusiveMinimum": 0,
+              "title": "Scope Id",
+              "type": "integer"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "work_item_id": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Work Item Id"
+            }
+          },
+          "required": [
+            "scope_id",
+            "repository",
+            "reason",
+            "issue_numbers",
+            "text"
+          ],
+          "title": "DependencyProblem",
           "type": "object"
         },
         "ReminderAttention": {
@@ -376,6 +764,11 @@
               "minimum": 0,
               "title": "Reminder Count",
               "type": "integer"
+            },
+            "retries_by_itself": {
+              "default": false,
+              "title": "Retries By Itself",
+              "type": "boolean"
             },
             "scope_id": {
               "exclusiveMinimum": 0,
@@ -634,6 +1027,26 @@
               "title": "Attention Count",
               "type": "integer"
             },
+            "backlog_note": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "reading",
+                    "no_scope",
+                    "partial",
+                    "not_found",
+                    "too_large",
+                    "failed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Backlog Note"
+            },
             "backlog_observed_at": {
               "anyOf": [
                 {
@@ -646,6 +1059,13 @@
               ],
               "default": null,
               "title": "Backlog Observed At"
+            },
+            "backlog_repositories": {
+              "items": {
+                "$ref": "#/$defs/CampaignBacklogRepository"
+              },
+              "title": "Backlog Repositories",
+              "type": "array"
             },
             "backlog_stale": {
               "default": false,
@@ -703,12 +1123,60 @@
               "default": null,
               "title": "Closed Without Delivery Count"
             },
+            "counts": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CampaignCounts"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "decisions_ahead": {
               "items": {
                 "$ref": "#/$defs/CampaignDecision"
               },
               "title": "Decisions Ahead",
               "type": "array"
+            },
+            "delivered_per_hour": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CampaignHourlyDeliveries"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "delivered_recent": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/CampaignDelivery"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Delivered Recent"
+            },
+            "delivered_since_start": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CampaignStartDeliveries"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "dispatch_order": {
               "items": {
@@ -803,6 +1271,12 @@
               ],
               "default": null,
               "title": "Selector"
+            },
+            "uncertain_closed_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Uncertain Closed Count",
+              "type": "integer"
             },
             "under_way": {
               "items": {
@@ -1131,6 +1605,19 @@
               ],
               "default": null,
               "title": "Pause Id"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "const": "plan_unacknowledged",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Reason"
             },
             "recipient": {
               "anyOf": [
@@ -1643,6 +2130,34 @@
           "title": "Coverage Reason",
           "type": "array"
         },
+        "dependency_problem_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dependency Problem Count"
+        },
+        "dependency_problems": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/DependencyProblem"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dependency Problems"
+        },
         "description": {
           "anyOf": [
             {
@@ -1710,6 +2225,13 @@
           "exclusiveMinimum": 0,
           "title": "Preset Id",
           "type": "integer"
+        },
+        "release_retries": {
+          "items": {
+            "$ref": "#/$defs/ReminderAttention"
+          },
+          "title": "Release Retries",
+          "type": "array"
         },
         "remaining_work": {
           "$ref": "#/$defs/TeamRemainingWork"
@@ -2096,6 +2618,11 @@
               "title": "Reminder Count",
               "type": "integer"
             },
+            "retries_by_itself": {
+              "default": false,
+              "title": "Retries By Itself",
+              "type": "boolean"
+            },
             "scope_id": {
               "exclusiveMinimum": 0,
               "title": "Scope Id",
@@ -2207,6 +2734,13 @@
           "format": "date-time",
           "title": "Generated At",
           "type": "string"
+        },
+        "release_retries": {
+          "items": {
+            "$ref": "#/$defs/ReminderAttention"
+          },
+          "title": "Release Retries",
+          "type": "array"
         },
         "reminder_attention": {
           "items": {
@@ -2908,6 +3442,59 @@
           "title": "BridgeTarget",
           "type": "object"
         },
+        "CycleInfo": {
+          "additionalProperties": false,
+          "description": "Issues that wait for each other. ``hidden``: there are more, which the reader may not see.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "issues": {
+              "items": {
+                "$ref": "#/$defs/CycleIssue"
+              },
+              "title": "Issues",
+              "type": "array"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "issues",
+            "hidden"
+          ],
+          "title": "CycleInfo",
+          "type": "object"
+        },
+        "CycleIssue": {
+          "additionalProperties": false,
+          "properties": {
+            "number": {
+              "exclusiveMinimum": 0,
+              "title": "Number",
+              "type": "integer"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "url": {
+              "title": "Url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository",
+            "number",
+            "url"
+          ],
+          "title": "CycleIssue",
+          "type": "object"
+        },
         "DeferredWorkItemDisplay": {
           "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
           "properties": {
@@ -2960,6 +3547,174 @@
             "name"
           ],
           "title": "DeferredWorkItemRepository",
+          "type": "object"
+        },
+        "DependencyBlocker": {
+          "additionalProperties": false,
+          "description": "An undone blocker. One that the reader may not see is ``hidden`` and names nothing.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Number"
+            },
+            "reason": {
+              "enum": [
+                "links_unread",
+                "blocker_unknown",
+                "repository_unresolved",
+                "blocker_cancelled",
+                "blocker_reopened",
+                "merge_unproven",
+                "merge_not_in_base",
+                "blocked"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repository"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url"
+            }
+          },
+          "required": [
+            "reason",
+            "text",
+            "hidden"
+          ],
+          "title": "DependencyBlocker",
+          "type": "object"
+        },
+        "DependencyInfo": {
+          "additionalProperties": false,
+          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.\n\n``action``: it waits for nothing, but someone must act, for ``label_missing`` and ``dependency_done``.",
+          "properties": {
+            "blockers": {
+              "items": {
+                "$ref": "#/$defs/DependencyBlocker"
+              },
+              "title": "Blockers",
+              "type": "array"
+            },
+            "cycle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CycleInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "read_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Read At"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "links_unread",
+                    "blocker_unknown",
+                    "repository_unresolved",
+                    "blocker_cancelled",
+                    "blocker_reopened",
+                    "merge_unproven",
+                    "merge_not_in_base",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "enum": [
+                    "cycle",
+                    "label_missing",
+                    "dependency_done"
+                  ],
+                  "type": "string"
+                }
+              ],
+              "title": "Reason"
+            },
+            "state": {
+              "enum": [
+                "held",
+                "warning",
+                "action"
+              ],
+              "title": "State",
+              "type": "string"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "reason",
+            "text",
+            "blockers",
+            "read_at"
+          ],
+          "title": "DependencyInfo",
           "type": "object"
         },
         "FactoryAction": {
@@ -3416,6 +4171,30 @@
               "title": "Approval Round Count",
               "type": "integer"
             },
+            "approximate_effort_left_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Left Minutes"
+            },
+            "approximate_effort_used_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Used Minutes"
+            },
             "attempt_phase": {
               "title": "Attempt Phase",
               "type": "string"
@@ -3946,6 +4725,17 @@
               "title": "Category",
               "type": "string"
             },
+            "dependencies": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "display_state": {
               "anyOf": [
                 {
@@ -4321,6 +5111,165 @@
           "title": "BridgeTarget",
           "type": "object"
         },
+        "CampaignBacklogRepository": {
+          "additionalProperties": false,
+          "properties": {
+            "missing": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Missing"
+            },
+            "observed_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Observed At"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "scope_id": {
+              "exclusiveMinimum": 0,
+              "title": "Scope Id",
+              "type": "integer"
+            },
+            "stale": {
+              "default": false,
+              "title": "Stale",
+              "type": "boolean"
+            },
+            "state": {
+              "enum": [
+                "read",
+                "unread",
+                "not_found",
+                "too_large"
+              ],
+              "title": "State",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope_id",
+            "repository",
+            "state"
+          ],
+          "title": "CampaignBacklogRepository",
+          "type": "object"
+        },
+        "CampaignCounts": {
+          "additionalProperties": false,
+          "properties": {
+            "attention": {
+              "minimum": 0,
+              "title": "Attention",
+              "type": "integer"
+            },
+            "done": {
+              "minimum": 0,
+              "title": "Done",
+              "type": "integer"
+            },
+            "held_or_queued": {
+              "minimum": 0,
+              "title": "Held Or Queued",
+              "type": "integer"
+            },
+            "not_started": {
+              "minimum": 0,
+              "title": "Not Started",
+              "type": "integer"
+            },
+            "total": {
+              "minimum": 0,
+              "title": "Total",
+              "type": "integer"
+            },
+            "under_way": {
+              "minimum": 0,
+              "title": "Under Way",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "done",
+            "under_way",
+            "attention",
+            "held_or_queued",
+            "not_started",
+            "total"
+          ],
+          "title": "CampaignCounts",
+          "type": "object"
+        },
+        "CycleInfo": {
+          "additionalProperties": false,
+          "description": "Issues that wait for each other. ``hidden``: there are more, which the reader may not see.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "issues": {
+              "items": {
+                "$ref": "#/$defs/CycleIssue"
+              },
+              "title": "Issues",
+              "type": "array"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "issues",
+            "hidden"
+          ],
+          "title": "CycleInfo",
+          "type": "object"
+        },
+        "CycleIssue": {
+          "additionalProperties": false,
+          "properties": {
+            "number": {
+              "exclusiveMinimum": 0,
+              "title": "Number",
+              "type": "integer"
+            },
+            "repository": {
+              "title": "Repository",
+              "type": "string"
+            },
+            "url": {
+              "title": "Url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository",
+            "number",
+            "url"
+          ],
+          "title": "CycleIssue",
+          "type": "object"
+        },
         "DeferredWorkItemDisplay": {
           "description": "A work item that a milestone move ended. The target is unknown when the audit event does not name one.\n\nThe repository is the one that the stored issue URL records, so it stays right after a scope moves. It is null\nwhen that URL does not prove the issue, and then no GitHub link is given.",
           "properties": {
@@ -4373,6 +5322,174 @@
             "name"
           ],
           "title": "DeferredWorkItemRepository",
+          "type": "object"
+        },
+        "DependencyBlocker": {
+          "additionalProperties": false,
+          "description": "An undone blocker. One that the reader may not see is ``hidden`` and names nothing.",
+          "properties": {
+            "hidden": {
+              "title": "Hidden",
+              "type": "boolean"
+            },
+            "number": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Number"
+            },
+            "reason": {
+              "enum": [
+                "links_unread",
+                "blocker_unknown",
+                "repository_unresolved",
+                "blocker_cancelled",
+                "blocker_reopened",
+                "merge_unproven",
+                "merge_not_in_base",
+                "blocked"
+              ],
+              "title": "Reason",
+              "type": "string"
+            },
+            "repository": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repository"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url"
+            }
+          },
+          "required": [
+            "reason",
+            "text",
+            "hidden"
+          ],
+          "title": "DependencyBlocker",
+          "type": "object"
+        },
+        "DependencyInfo": {
+          "additionalProperties": false,
+          "description": "What an item waits for, for one reader. Only dependency_projection.py makes it.\n\n``action``: it waits for nothing, but someone must act, for ``label_missing`` and ``dependency_done``.",
+          "properties": {
+            "blockers": {
+              "items": {
+                "$ref": "#/$defs/DependencyBlocker"
+              },
+              "title": "Blockers",
+              "type": "array"
+            },
+            "cycle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CycleInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "read_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Read At"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "links_unread",
+                    "blocker_unknown",
+                    "repository_unresolved",
+                    "blocker_cancelled",
+                    "blocker_reopened",
+                    "merge_unproven",
+                    "merge_not_in_base",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "enum": [
+                    "cycle",
+                    "label_missing",
+                    "dependency_done"
+                  ],
+                  "type": "string"
+                }
+              ],
+              "title": "Reason"
+            },
+            "state": {
+              "enum": [
+                "held",
+                "warning",
+                "action"
+              ],
+              "title": "State",
+              "type": "string"
+            },
+            "text": {
+              "title": "Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "reason",
+            "text",
+            "blockers",
+            "read_at"
+          ],
+          "title": "DependencyInfo",
           "type": "object"
         },
         "FactoryAction": {
@@ -4828,6 +5945,30 @@
               "title": "Approval Round Count",
               "type": "integer"
             },
+            "approximate_effort_left_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Left Minutes"
+            },
+            "approximate_effort_used_minutes": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Approximate Effort Used Minutes"
+            },
             "attempt_phase": {
               "title": "Attempt Phase",
               "type": "string"
@@ -5249,6 +6390,17 @@
         "WorkCampaign": {
           "additionalProperties": false,
           "properties": {
+            "counts": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CampaignCounts"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "done": {
               "title": "Done",
               "type": "integer"
@@ -5284,9 +6436,56 @@
               "default": null,
               "title": "Not Started"
             },
+            "note": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "reading",
+                    "no_scope",
+                    "partial",
+                    "not_found",
+                    "too_large",
+                    "failed",
+                    "not_recorded"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Note"
+            },
+            "observed_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Observed At"
+            },
+            "repositories": {
+              "items": {
+                "$ref": "#/$defs/CampaignBacklogRepository"
+              },
+              "title": "Repositories",
+              "type": "array"
+            },
             "selector": {
               "title": "Selector",
               "type": "string"
+            },
+            "uncertain_closed_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Uncertain Closed Count",
+              "type": "integer"
             }
           },
           "required": [
@@ -5332,6 +6531,11 @@
               ],
               "title": "Category",
               "type": "string"
+            },
+            "dependency": {
+              "default": false,
+              "title": "Dependency",
+              "type": "boolean"
             },
             "issue_number": {
               "anyOf": [
@@ -5460,6 +6664,17 @@
         "WorkNotStartedIssue": {
           "additionalProperties": false,
           "properties": {
+            "dependencies": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "issue_number": {
               "exclusiveMinimum": 0,
               "title": "Issue Number",
@@ -5574,6 +6789,17 @@
               ],
               "title": "Category",
               "type": "string"
+            },
+            "dependencies": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DependencyInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "display_state": {
               "anyOf": [
