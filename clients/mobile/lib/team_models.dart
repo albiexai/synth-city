@@ -294,11 +294,24 @@ final class SupervisorLaunchOptions {
     this.models,
     this.permissionModes,
     this.efforts,
+    this.hostWarning,
   );
 
   final String? defaultModel, defaultEffort;
   final List<String> models; // Only those that can be selected.
   final List<String> permissionModes, efforts;
+
+  /// The factory's sentence about a critical host problem, cleaned and
+  /// bounded. Null when there is none, and from an older factory.
+  final String? hostWarning;
+
+  static String? _warning(Object? value) {
+    if (value is! String) return null;
+    final line = value.replaceAll(_unprintable, ' ').trim();
+    return line.isEmpty ? null : String.fromCharCodes(line.runes.take(300));
+  }
+
+  static final _unprintable = RegExp(r'[\p{Cc}\p{Cf}\s]+', unicode: true);
 
   static SupervisorLaunchOptions _decode(_Json data) {
     List<String> words(String key) => [
@@ -316,6 +329,7 @@ final class SupervisorLaunchOptions {
       ],
       words('permission_modes'),
       words('efforts'),
+      _warning(data['host_warning']),
     );
   }
 }

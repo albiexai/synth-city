@@ -270,6 +270,7 @@ type SupervisorOptions struct {
 	Models, Efforts             []SupervisorChoice
 	DefaultModel, DefaultEffort string
 	Modes                       []string // the permission modes the factory allows, the default first
+	HostWarning                 string   // about a critical host problem; empty from an older factory
 }
 
 // Launch and restart answer with the new session, which only needs its ID here.
@@ -395,6 +396,32 @@ func (c *Client) SupervisorLaunchOptions(ctx context.Context, presetID int64, pr
 	return o, nil
 }
 
+// hostWarning is the factory's sentence about a critical host problem (#3706), cleaned and bounded.
+// A factory without the field gives none.
+func hostWarning(raw []byte) string {
+	var body struct {
+		Warning string `json:"host_warning"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return ""
+	}
+	words := []rune(Plain(body.Warning))
+	return string(words[:min(len(words), 300)])
+}
+
+// SupervisorHostWarning reads the warning before a restart. A failed or refused read gives none:
+// the person can still restart.
+func (c *Client) SupervisorHostWarning(ctx context.Context, presetID int64, provider string) string {
+	if provider != "claude-code" && provider != "codex-cli" || presetID <= 0 {
+		return ""
+	}
+	raw, err := c.getJSON(ctx, supervisorSessionsPath+"/launch-options", url.Values{"provider": {provider}, "preset_id": {strconv.FormatInt(presetID, 10)}}, true)
+	if err != nil {
+		return ""
+	}
+	return hostWarning(raw)
+}
+
 // teamLaunchOptions adds what the controller knows of the team's settings. A 4.6.0 controller
 // has no such route, and any failed or unexpected read leaves the options as they are.
 func (c *Client) teamLaunchOptions(ctx context.Context, presetID int64, provider string, o *SupervisorOptions) {
@@ -402,6 +429,7 @@ func (c *Client) teamLaunchOptions(ctx context.Context, presetID int64, provider
 	if err != nil {
 		return
 	}
+	o.HostWarning = hostWarning(raw)
 	var team struct {
 		DefaultModel  *string  `json:"default_model"`
 		DefaultEffort *string  `json:"default_effort"`

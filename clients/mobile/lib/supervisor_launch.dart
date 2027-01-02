@@ -519,6 +519,10 @@ class _SupervisorLaunchFormState extends State<SupervisorLaunchForm> {
               ],
               const SizedBox(height: 16),
               if (_oldActive) const Text('Stop the current Supervisor first.'),
+              if (options?.hostWarning case final warning?) ...[
+                HostWarning(warning),
+                const SizedBox(height: 8),
+              ],
               FilledButton(
                 onPressed: ready ? _launch : null,
                 child: const Text('Launch'),
