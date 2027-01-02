@@ -212,7 +212,8 @@ def test_reader_uses_its_view_only_until_a_live_or_unproven_agent_view(host, mon
     monkeypatch.setattr(host_disks, "watched_folders", lambda *_, **__: [state])
     monkeypatch.setattr(host_reader_process, "_space", lambda _: host_reader_process.Space(5, 10, 3, 9, False))
     reader = host_reader_process.Reader()
-    host.tmux["team"] = (1, "", "error connecting to /tmp/tmux-1/default (No such file or directory)\n")
+    host.tmux["team"] = (1, "", "error connecting to /tmp/my sockets/team (No such file or directory)\n")
+    host.tmux["supervisor"] = (1, "", "no server running on /run/my sockets/supervisor\n")
 
     def reading(reason, device):
         row, = reader.read([])
@@ -268,11 +269,27 @@ def test_absent_servers_require_a_valid_same_account_native_quick_start(host, mo
     (2, "", "no server running on /run/sock\n"),
     (0, "", ""),
     (0, "41 42\n41 4", ""),
+    (1, "", "no server running on \n"),
+    (1, "", "no server running on /run/ \n"),
+    (1, "", "no server running on /run/\n"),
+    (1, "", "no server running on /run/sock\x00\n"),
+    (1, "", "error connecting to (No such file or directory)\n"),
+    (1, "", "error connecting to /run/sock (No such file or direc\n"),
+    (1, "", "no server running on /run/team.sock (Permission denied)\n"),
+    (1, "", "error connecting to /run/sock (Permission denied) (No such file or directory)\n"),
+    (1, "", "no server running on /run/sock\nerror connecting to /run/sock (Permission denied)\n"),
 ])
-def test_one_unproven_server_precludes_fallback(host, server, answer):
+def test_one_unproven_server_precludes_fallback(host, monkeypatch, server, answer):
     host.tmux["team"] = (1, "", "no server running on /run/team.sock\n")
     host.tmux[server] = answer
-    assert host_disks.agent_views("agent", layout_result("quick_start")) is None
+    found = layout_result("quick_start")
+    assert host_disks.agent_views("agent", found) is None
+    state = host.folder("state", "data")
+    monkeypatch.setattr(host_reader_process, "load_layout", lambda: found)
+    monkeypatch.setattr(host_disks, "watched_folders", lambda *_, **__: [state])
+    row, = host_reader_process.Reader().read([])
+    assert row.disk.device is None and row.disk.folders[0].reason == "agents_view_unknown"
+    assert row.space is None
 
 
 @pytest.mark.parametrize("url", [

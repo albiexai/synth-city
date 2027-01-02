@@ -126,8 +126,14 @@ def _tmux_processes(command: Sequence[str]) -> set[int] | None:
                 return None
             errors = _tmux_errors(answer)  # without the warning that sudo can write first (#3575)
             error = errors[0] if len(errors) == 1 else ""
-            if error.startswith("no server running on ") or (
-                    error.startswith("error connecting to ") and error.endswith("(No such file or directory)")):
+            absent = (re.fullmatch(r"no server running on (/.+)", error)
+                      or re.fullmatch(r"error connecting to (/.+) \(No such file or directory\)", error))
+            if absent:
+                path = absent[1]
+                # A trailing diagnostic or incomplete socket path does not prove absence.
+                if (path.endswith("/") or path != path.rstrip()
+                        or re.search(r"[\x00-\x1f\x7f]| \([^()]*\)(?: |$)", path)):
+                    return None
                 return set()
             if error != "no current target":
                 return None
