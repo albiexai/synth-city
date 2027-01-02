@@ -356,15 +356,15 @@ async def _agent_mail(ctx: CheckContext, *, selected: str | None = None) -> list
     return await _per_provider(ctx, judge, selected=selected)
 
 
-def _codex_expiry() -> datetime | None:
-    """The expiry of the Codex login token, decoded in memory; ``None`` for an API key login."""
+def _codex_expiry() -> tuple[datetime, bool] | None:
+    """Access-token expiry and refresh-token availability, or ``None`` for an API key login."""
     from app.services.providers.codex_cli import get_codex_home
 
     document = json.loads((get_codex_home() / "auth.json").read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError("auth.json is not an object")
     tokens = document.get("tokens")
-    token = tokens.get("id_token") if isinstance(tokens, dict) else None
+    token = tokens.get("access_token") if isinstance(tokens, dict) else None
     if not (isinstance(token, str) and token):
         api_key = document.get("OPENAI_API_KEY")
         if isinstance(api_key, str) and api_key:
@@ -372,22 +372,29 @@ def _codex_expiry() -> datetime | None:
         raise ValueError("no recognised Codex login")  # affirmative evidence only: unknown, never pass
     payload = token.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-    return datetime.fromtimestamp(int(claims["exp"]), UTC)
+    expiry = claims["exp"]
+    if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
+        raise ValueError("invalid access-token expiry")
+    refresh = tokens.get("refresh_token")
+    return datetime.fromtimestamp(expiry, UTC), isinstance(refresh, str) and bool(refresh.strip())
 
 
 async def _codex_login_expiry(ctx: CheckContext, *, selected: str | None = None) -> list[Reading]:
     async def judge(provider: str, home: Path | None) -> Reading:
         try:
-            expires = await asyncio.to_thread(_in_home, home, _codex_expiry)
+            login = await asyncio.to_thread(_in_home, home, _codex_expiry)
         except FileNotFoundError:
             return Reading("unknown", "No Codex login was found")
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return Reading("unknown", "The Codex login could not be read")
-        if expires is None:
+        if login is None:
             return Reading("pass", "Codex uses an API key login, which does not expire")
+        expires, can_refresh = login
         evidence = {"expires_at": expires.date().isoformat()}
         fix = Fix(kind="info", text="Log in to Codex again as the agent user: codex login")
         if expires <= ctx.now:
+            if can_refresh:
+                return Reading("warn", "The Codex access token has expired and a refresh token is present", evidence, fix)
             return Reading("fail", "The Codex login has expired", evidence, fix)
         if expires - ctx.now < CODEX_EXPIRY_WARNING:
             return Reading("warn", "The Codex login expires within 7 days", evidence, fix)
