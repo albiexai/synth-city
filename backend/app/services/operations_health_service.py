@@ -1038,9 +1038,13 @@ class OperationsHealthService:
         """health, reasons and open_findings for /health. Unreadable findings are themselves degraded."""
         from app.services.installation.runner import installation_runner
 
+        from app.services.database_writes import HEALTH_REASON, database_writes
         from app.services.host_levels import host_levels
 
         result = await self._bounded_findings_health()
+        if database_writes.blocked:  # from memory: a blocked database stores no finding (#3796)
+            result["health"] = "degraded"
+            result["reasons"] = sorted({*result["reasons"], HEALTH_REASON})
         levels = host_levels.levels()
         if levels:
             critical = {key for key, level in levels.items() if level.level == "critical"}

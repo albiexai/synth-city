@@ -23,6 +23,7 @@ from app.services import host_settings, host_sign_of_life
 from app.services.access_revocation import revocation_sweep
 from app.services.supervisor_sessions.reconcile import reconcile_supervisor_sessions
 from app.services.agent_bridge.attachments import agent_bridge_attachment_service
+from app.services.database_writes import database_writes
 from app.services.github_dispatch_scheduler import github_dispatch_scheduler
 from app.services.github_offline import warn_ignored_github_api_base
 from app.services.github_rate_limit_history import GithubRateLimitHistory
@@ -115,6 +116,7 @@ async def lifespan(app: FastAPI):
                 "campaign-reading": 180, "campaign-finish": 60,
             })
             cleanup.callback(host_sign_of_life.progress.configure, {})
+            await cleanup.enter_async_context(database_writes.running())  # it also watches the start of the others
             await cleanup.enter_async_context(time_away.running())  # first: the timers of the scheduler need it
             await cleanup.enter_async_context(reconcile_supervisor_sessions(AsyncSessionLocal))
             slack = SlackChannel(SlackClient(

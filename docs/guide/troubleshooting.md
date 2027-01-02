@@ -203,6 +203,7 @@ Query `GET /api/v1/health/findings` to see open findings first, followed by rece
 | `campaign_finish_poll_failed` | The background campaign-finish poller failed a tick | Check backend logs; clears on the next clean tick |
 | `github_rate_limited` | GitHub API quota temporarily exhausted | Check `github_rate_limit.retry_at` on `/api/v1/health` |
 | `findings_unreadable` | Operations findings table could not be queried (schema damage or DB lock) | Check `backend/synth_city.db` integrity and SQLite lock status immediately |
+| `database_writes_blocked` | No write to the SQLite database has worked for 60 seconds | Usually nothing: the controller tries to free its own lock, once every 10 seconds. It closes forgotten connections and its own write transactions that are older than 60 seconds, and the work in them fails. If the reason stays, another program holds the lock, or the database cannot be opened or only be read. The backend log has the SQLite name of the error after `database_writes_blocked`. A full disk does not show here: see the disk levels of the host |
 
 ### `503 {"detail": "database_busy"}` with `Retry-After: 1`
 

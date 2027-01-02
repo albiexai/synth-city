@@ -47,7 +47,7 @@ Requires a signed-in user. Always returns `status: "ok"` alongside the operation
 }
 ```
 
-When operational findings are open, cannot be read (`findings_unreadable`), or GitHub polling quota is degraded, `health` becomes `"degraded"`, `reasons` lists the sorted reason codes, and `github_rate_limit` is included when rate-limit telemetry is present. File-backed installation checks can add `installation_check_failed` and `installation_checks_unknown` (see [Installation health](/guide/installation-health)).
+When operational findings are open, cannot be read (`findings_unreadable`), or GitHub polling quota is degraded, `health` becomes `"degraded"`, `reasons` lists the sorted reason codes, and `github_rate_limit` is included when rate-limit telemetry is present. File-backed installation checks can add `installation_check_failed` and `installation_checks_unknown` (see [Installation health](/guide/installation-health)). `database_writes_blocked` means that no write has worked for 60 seconds (see [Troubleshooting](/guide/troubleshooting)).
 
 `read_admission` reports current heavy-read admission limits (`overloaded` becomes `true` when `team_summary_overload` is open, scaling `requests_per_second` and `burst` by `FACTORY_READ_OVERLOAD_FACTOR`).
 
