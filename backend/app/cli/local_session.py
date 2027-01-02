@@ -70,6 +70,10 @@ SAFE_ERROR_MESSAGES = {
     "setup_supervisor_lost": "The Supervisor session is lost. Review its state.",
     "setup_supervisor_uncertain": "The Supervisor state is uncertain. Review its state.",
     "setup_supervisor_failed": "The Supervisor step could not finish. Review its state.",
+    "setup_supervisor_trust_failed": "Folder trust could not be prepared. Check the factory account's native configuration and preview again.",
+    "setup_supervisor_trust_pending": "Open the Supervisor terminal and answer the trust question. Preview setup again.",
+    "setup_supervisor_unready": "Open the Supervisor terminal. Check its screen and preview setup again.",
+    "setup_supervisor_other_team": "The Supervisor already serves another team. Ask it to propose this repository. Approve on the Supervisor page or in synth.",
     "setup_run_failed": "Setup stopped. Review its state and preview again.",
     "plan_conflict": "The launch plan changed. Review it before starting agents.",
 }

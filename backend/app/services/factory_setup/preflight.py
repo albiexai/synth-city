@@ -26,8 +26,8 @@ from app.services.github_client import GithubClient, GithubClientResponseError, 
 from app.services.installation.checks import harnesses
 from app.services.installation.engine import CheckContext
 from app.services.installation.layout import LayoutResult, load_layout
-from app.services.providers.codex_cli import get_codex_home
-from app.services.supervisor_sessions.tmux import supervisor_tmux_problem
+from app.services.supervisor_sessions.tmux import supervisor_tmux_command, supervisor_tmux_problem
+from app.services.team_workspace_trust import _primary_checkout, _read_restricted, _snapshot, native_user
 from .plan import build_plan
 from .contracts import (
     BranchName, CheckoutPlan, Commit, ComputerChange, DirectoryIdentity, ExistingCheckout,
@@ -246,12 +246,19 @@ def _label(labels: list[str], name: str, repair: bool) -> tuple[Check, LabelPlan
 
 
 def codex_folder_trusted(path: str) -> bool:
-    """Only a readable, matching trust entry proves folder trust."""
+    """Only a readable trust entry for the primary checkout proves Codex trust."""
     try:
-        with (get_codex_home() / "config.toml").open("rb") as stream:
-            config = tomllib.load(stream)
-        return config["projects"][path]["trust_level"] == "trusted"
-    except (OSError, ValueError, KeyError, TypeError):
+        primary = _primary_checkout(Path(path).resolve(strict=True))
+        user = native_user(supervisor_tmux_command())
+        config_path = Path(user.environment.get("CODEX_HOME") or user.home / ".codex") / "config.toml"
+        if user.uid != os.geteuid() or not config_path.is_absolute():
+            return False
+        before = _snapshot(config_path)
+        if before is None or before[3] != user.uid:
+            return False
+        config = tomllib.loads(_read_restricted(config_path, before))
+        return config["projects"][str(primary)]["trust_level"] == "trusted"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return False
 
 
@@ -451,8 +458,8 @@ async def inspect_setup(
             checks["supervisor"] = Check("blocked", "setup_other_supervisor", "Review the existing team Supervisor.")
             return PreflightResult(checks, deferred)
         if isinstance(supervisor, FirstSupervisor):
-            trusted = request.harness != "codex-cli" or (supervisor.worktree.existing and await asyncio.to_thread(
-                codex_folder_trusted, supervisor.worktree.path))
+            trusted = request.harness != "codex-cli" or (not checkout.clone and await asyncio.to_thread(
+                codex_folder_trusted, checkout.path))
             mode = approved_permission_mode(request.harness, trusted,
                 supervisor.permission_mode if supervisor.session_id is not None else None)
             if mode is None:

@@ -3,10 +3,12 @@ import json
 import re
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from app.services import unsent_prompt_service
+from app.services.supervisor_sessions.tmux import PaneProbe
 from app.services.supervisor_sessions.chat_screen import (
     MEASURED_VERSIONS, box_holds, read_chat_screen, sent_after_enter,
 )
@@ -79,6 +81,22 @@ def test_every_capture(provider, name):
     if entry.get("moment") == "pasted":
         held = "unsent_text" in (want, entry["want"]) and (provider, name) not in NOT_HELD
         assert box_holds(provider, shown, text_of(entry), line_was_empty=True, same_size=True) is held
+
+
+@pytest.mark.parametrize("question", ["Trust this folder?", "Trust this repository?"])
+def test_claude_trust_question_texts(question):
+    # The captured title has ANSI colour changes between its words.
+    shown = screen("claude-code", "trust-80x24").replace("folder?", question.removeprefix("Trust this "))
+    assert question in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", shown)
+    assert read_chat_screen("claude-code", shown).prompt == "trust"
+
+
+@pytest.mark.parametrize("state,usable", [("0:0", True), ("1:0", False), ("0:1", False), ("", False)])
+def test_setup_capture_requires_a_live_pane_outside_copy_mode(monkeypatch, state, usable):
+    shown = screen("claude-code", "idle-80x24")
+    probe = PaneProbe()
+    monkeypatch.setattr(probe, "_run", lambda *args: SimpleNamespace(returncode=0, stdout=f"{state}\n{shown}"))
+    assert probe.capture_chat("%42") == (shown if usable else None)
 
 
 @BOTH

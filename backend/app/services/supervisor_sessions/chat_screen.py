@@ -71,7 +71,7 @@ _KEYS = re.compile(r"\b(?:enter|esc)\b|^\s*ctrl\+g to edit", re.IGNORECASE)
 _KEY_LINES = 3
 _SIGNS = {
     "claude-code": (
-        ("trust", r"Trust this folder\?"),
+        ("trust", r"Trust this (?:folder|repository)\?"),
         ("sign_in", r"Select login method|Choose the text style|Paste code here"),
         ("model_picker", r"^\s*Select model"),
         ("resume_picker", r"^\s*Resume session"),
