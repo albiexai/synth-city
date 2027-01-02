@@ -39,6 +39,7 @@ type supervisorActions interface {
 	RestartSupervisor(context.Context, int64, string) (int64, error)
 	SupervisorRepositories(context.Context, int64) ([]factory.SupervisorRepository, error)
 	SupervisorLaunchOptions(context.Context, int64, string) (factory.SupervisorOptions, error)
+	SupervisorHostWarning(context.Context, int64, string) string
 }
 
 var harnesses = [...]string{"claude-code", "codex-cli"}
@@ -66,6 +67,15 @@ const (
 
 // modeLabel names a mode. A mode this client does not know keeps the controller's word.
 func modeLabel(mode string) string { return plain(cmp.Or(permissionModes[mode].label, mode)) }
+
+// warningWait bounds the read of the host warning before a restart question offers its answers.
+const warningWait = 3 * time.Second
+
+// warningRead is the host warning for one restart question. The ticket drops an answer for an earlier one.
+type warningRead struct {
+	ticket uint64
+	words  string
+}
 
 // launchForm holds the choices of the Launch form. Model and effort 0 mean the harness default.
 // Mode 0 is the first mode the controller lists, its default.
@@ -117,6 +127,10 @@ type supervisorPanel struct {
 	target  int64                      // the console the prompt is about
 	retry   factory.SupervisorLaunch   // the launch the external question would send again
 	form    *launchForm
+
+	warning    string // the host warning of the open restart or launch question
+	warnTicket uint64
+	warnWait   bool // the restart question waits for the warning
 }
 
 type supervisorResult struct {
@@ -131,6 +145,7 @@ type supervisorResult struct {
 	last        *factory.SupervisorSession
 	outcome     *supervisorOutcome
 	choices     *launchChoices
+	warned      *warningRead
 }
 
 func (m *model) openSupervisor(team factory.Team) tea.Cmd {
@@ -199,6 +214,11 @@ func readConsoles(ctx context.Context, c supervisorConsoles, team int64) (runnin
 func (m *model) receiveSupervisor(msg supervisorResult, now time.Time) {
 	a := m.supervisor
 	switch {
+	case msg.warned != nil:
+		if a != nil && a == msg.panel && a.prompt == "restart" && a.warnWait && a.warnTicket == msg.warned.ticket {
+			a.warning, a.warnWait = msg.warned.words, false
+		}
+		return
 	case msg.detached:
 		if a != nil && a == msg.panel {
 			m.supervisorDetached(msg.err, now)
@@ -402,14 +422,16 @@ func (m *model) supervisorActionKey(key string) tea.Cmd {
 		return nil
 	case "X", "R":
 		if old := a.restartable(); key == "R" && old != nil {
-			a.prompt, a.target = "restart", old.ID
-			return nil
+			return m.askRestart(*old)
 		}
 		own := m.ownConsole(map[string]string{"X": "stop it", "R": "restart it"}[key])
 		if own == nil {
 			return nil
 		}
-		a.prompt, a.target = map[string]string{"X": "stop", "R": "restart"}[key], own.ID
+		if key == "R" {
+			return m.askRestart(*own)
+		}
+		a.prompt, a.target = "stop", own.ID
 	case "c":
 		if a.dial == nil {
 			return nil
@@ -424,10 +446,31 @@ func (m *model) supervisorActionKey(key string) tea.Cmd {
 	return nil
 }
 
+// askRestart opens the restart question. It first reads the host warning, so that a person sees it
+// before an answer. A slow, refused or failed read asks without one.
+func (m *model) askRestart(s factory.SupervisorSession) tea.Cmd {
+	a := m.supervisor
+	do, ok := m.supervisorDo()
+	if !ok {
+		return nil
+	}
+	a.prompt, a.target, a.warning, a.warnWait = "restart", s.ID, "", true
+	a.warnTicket++
+	ticket := a.warnTicket
+	ctx, cancel := context.WithTimeout(m.ctx, warningWait)
+	return func() tea.Msg {
+		defer cancel()
+		return supervisorResult{panel: a, warned: &warningRead{ticket, do.SupervisorHostWarning(ctx, s.PresetID, s.Provider)}}
+	}
+}
+
 func (m *model) supervisorPromptKey(key string) tea.Cmd {
 	a := m.supervisor
 	kind, target := a.prompt, a.target
-	a.prompt = ""
+	if kind == "restart" && a.warnWait && (key == "r" || key == "p") {
+		return nil
+	}
+	a.prompt, a.warnWait = "", false
 	if _, ok := m.supervisorDo(); !ok {
 		return nil
 	}
@@ -623,7 +666,7 @@ func (m *model) launchFormKey(key string) tea.Cmd {
 		if modes := f.choices().Modes; len(modes) > 0 {
 			req.PermissionMode = modes[f.mode]
 		}
-		a.form = nil
+		a.form, a.warning = nil, f.choices().HostWarning // a second question of this launch shows it again
 		return m.supervisorAct(supervisorOutcome{kind: "launch", req: req})
 	}
 	return nil
@@ -701,6 +744,9 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 		add(quiet, "Working…")
 	}
 	if a.prompt != "" {
+		if a.warning != "" && a.prompt != "stop" {
+			add(alert, plain(a.warning))
+		}
 		add(alert, promptText[a.prompt]+" ("+a.promptTarget()+")")
 	}
 	if frozen {
@@ -810,6 +856,9 @@ var promptText = map[string]string{
 
 // promptTarget is how the open question is answered.
 func (a *supervisorPanel) promptTarget() string {
+	if a.prompt == "restart" && a.warnWait {
+		return "reading the host warning… · other key cancels"
+	}
 	if a.prompt == "restart" {
 		return "r resume the last conversation · p start fresh · other key cancels"
 	}
@@ -818,6 +867,11 @@ func (a *supervisorPanel) promptTarget() string {
 
 func (f *launchForm) rows(a *supervisorPanel, add func(lipgloss.Style, string)) {
 	add(accent, "Launch your Supervisor · "+plain(teamLabel(a.team)))
+	if !f.reading && len(f.repos) > 0 {
+		if warning := f.choices().HostWarning; warning != "" {
+			add(alert, plain(warning)) // at the top, so that a short screen shows it before Enter
+		}
+	}
 	switch {
 	case f.reading:
 		add(quiet, "Reading the repositories…")
@@ -892,8 +946,10 @@ func renderSupervisor(s screen, p ink) string {
 		if len(rows) > page { // second, so that a narrow terminal still shows it
 			hints = "Esc cancel  PgUp/PgDn page  ↑/↓ field  ←/→ change  Enter launch"
 		}
-	case a.prompt == "restart":
+	case a.prompt == "restart" && !a.warnWait:
 		hints = "r resume  p fresh  Esc cancel"
+	case a.prompt == "restart":
+		hints = "Esc cancel"
 	case a.prompt != "":
 		hints = "y yes  Esc cancel"
 	}

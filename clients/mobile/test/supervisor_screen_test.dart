@@ -1266,6 +1266,9 @@ class _Owned implements FactoryTransport {
   Completer<void>? hold; // A POST waits for it.
   int changed = 0, signIns = 0;
   SupervisorSession? _read; // The session of the last read.
+  (int, Map<String, Object?>) options = (200, _choices); // Read at a restart.
+  Completer<void>? slow; // That read waits for it.
+  final reads = <String>[];
 
   @override
   Future<FactoryResponse> request(
@@ -1273,6 +1276,12 @@ class _Owned implements FactoryTransport {
     String? session,
     Map<String, Object?>? post,
   }) async {
+    if (uri.path.endsWith('/launch-options')) {
+      reads.add('${uri.queryParameters}');
+      final (status, body) = options; // As it was when the read started.
+      await slow?.future;
+      return FactoryResponse(status, utf8.encode(jsonEncode(body)));
+    }
     if (post == null)
       return FactoryResponse(200, utf8.encode(jsonEncode([row])));
     posts.add('${uri.pathSegments.last} ${post['mode'] ?? ''}'.trim());
@@ -1339,6 +1348,19 @@ class _Owned implements FactoryTransport {
 
 const _stop = 'Stop Supervisor', _restart = 'Restart Supervisor';
 const _startAgain = 'Start again';
+
+const _choices = <String, Object?>{
+  'team_models': <Object?>[],
+  'permission_modes': ['unattended'],
+  'efforts': <Object?>[],
+};
+const _words =
+    'The host is low on memory. New work waits until this ends. You can '
+    'start anyway.';
+const _warned = (200, <String, Object?>{..._choices, 'host_warning': _words});
+const _reading = 'Reading the host warning…';
+
+_Owned _running() => _Owned()..row['provider'] = 'claude-code';
 
 Future<void> _choose(WidgetTester tester, String action, String answer) async {
   await _tap(tester, find.text(action));
@@ -1597,6 +1619,108 @@ void _actionTests() {
     expect(find.textContaining('not_team_director'), findsOneWidget);
     expect(find.text('Sign in again to control it'), findsNothing);
   });
+
+  testWidgets('restart shows the host warning, and the person can go on', (
+    tester,
+  ) async {
+    final owned = _running()..options = _warned;
+    await owned.show(tester);
+    await _choose(tester, _stop, 'Cancel');
+    expect(owned.reads, isEmpty); // A stop has no warning.
+
+    await _tap(tester, find.text(_restart));
+    await tester.pumpAndSettle();
+    expect(find.text(_words), findsOneWidget);
+    expect(owned.reads, ['{preset_id: 2, provider: claude-code}']);
+    await _tap(tester, find.text('Start fresh'));
+    await tester.pumpAndSettle();
+    expect(owned.posts, ['restart plain']);
+  });
+
+  for (final (name, answer) in [
+    ('a factory without the field', (200, _choices)),
+    ('an older factory', (404, <String, Object?>{})),
+    ('a refused read', (403, <String, Object?>{'detail': 'not_team_director'})),
+  ]) {
+    testWidgets('$name asks to restart without a warning', (tester) async {
+      final owned = _running()..options = answer;
+      await owned.show(tester);
+      await _tap(tester, find.text(_restart));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.warning_amber_outlined), findsNothing);
+      expect(find.text(_reading), findsNothing);
+      await _tap(tester, find.text('Start fresh'));
+      await tester.pumpAndSettle();
+      expect(owned.posts, ['restart plain']);
+    });
+  }
+
+  testWidgets('a slow read offers only Cancel, and no more after 3 seconds', (
+    tester,
+  ) async {
+    final owned = _running()
+      ..options = _warned
+      ..slow = Completer<void>();
+    await owned.show(tester);
+    await _tap(tester, find.text(_restart));
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text(_reading), findsOneWidget);
+    expect(find.text('Cancel'), findsOneWidget);
+    expect(find.text('Start fresh'), findsNothing);
+    expect(find.text('Resume the last conversation'), findsNothing);
+
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.text('Start fresh'), findsOneWidget);
+    // The answer that comes now changes nothing in the open question.
+    owned.slow!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text(_words), findsNothing);
+  });
+
+  testWidgets('cancel during the read sends nothing and drops its answer', (
+    tester,
+  ) async {
+    final late = Completer<void>();
+    final owned = _running()
+      ..options = _warned
+      ..slow = late;
+    await owned.show(tester);
+    await _tap(tester, find.text(_restart));
+    await tester.pump(const Duration(seconds: 1));
+    await _tap(tester, find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    owned
+      ..options = (200, _choices)
+      ..slow = null;
+    await _tap(tester, find.text(_restart));
+    late.complete();
+    await tester.pumpAndSettle();
+    expect(find.text(_words), findsNothing);
+    expect(owned.posts, isEmpty);
+    await tester.pump(const Duration(seconds: 3)); // Ends the first limit.
+  });
+
+  for (final mode in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('restart warning golden, ${scale}x text in ${mode.name}', (
+        tester,
+      ) async {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final owned = _running()..options = _warned;
+        await owned.show(tester, mode: mode);
+        await _tap(tester, find.text(_restart));
+        await tester.pumpAndSettle();
+        final suffix = scale == 1.0 ? '' : '_200pct';
+        await expectLater(
+          find.byType(MaterialApp),
+          matchesGoldenFile('goldens/restart_warning_${mode.name}$suffix.png'),
+        );
+      });
+    }
+  }
 
   for (final mode in Brightness.values) {
     for (final scale in [1.0, 2.0]) {
