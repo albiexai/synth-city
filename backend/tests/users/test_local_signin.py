@@ -287,3 +287,18 @@ async def test_malformed_body_says_nothing_and_leaves_the_code_usable(factory):
         ("device", False), ("browser", False), ("browser", True)]
     async with factory() as db:
         assert await db.scalar(select(func.count()).select_from(SigninAttempt)) == 1  # each code replaced the last one
+
+
+@pytest.mark.parametrize("max_hours", [None, 1])
+async def test_unremembered_device_has_shortest_session_expiry(factory, monkeypatch, max_hours):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "user_session_max_hours", max_hours)
+    code = await issue(factory)
+    # The answer can be lost. The session still has an end time from creation.
+    with callers.gated_app(factory) as app:
+        async with here(app) as terminal:
+            assert (await terminal.post(COMPLETE, json={"code": code, "client": "device", "remember": False})).status_code == 200
+    row, = await sessions(factory)
+    assert not row.remembered
+    assert row.expires_at - row.created_at == timedelta(hours=max_hours or 24)

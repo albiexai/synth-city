@@ -169,3 +169,38 @@ async def test_commit_detects_missing_supervisor_identity(scope, monkeypatch):
     monkeypatch.setattr(service, "_configure_supervisor_identity", omit_identity)
     with pytest.raises(AssertionError, match="worktree commit must use the managed author"):
         await _commit_as_supervisor(service, scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["branch", "worktree", "origin", "origin spelling", "existing head", "existing removed", "base ref"])
+async def test_setup_checkout_obeys_approved_worktree_and_commit(scope, tmp_path, monkeypatch, change):
+    from app.services.factory_setup import preflight, supervisor as setup
+
+    monkeypatch.setattr(preflight, "factory_home", lambda: tmp_path)
+    service = GithubWorkspaceService()
+    commit = git(scope.repo_path, "rev-parse", "HEAD")
+    if change in ("existing head", "existing removed"):
+        path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Fixture")
+    expected = await setup.observe_worktree(scope.repo_path, scope.repo_owner, scope.repo_name, 7)
+    if change == "branch":
+        git(scope.repo_path, "branch", "supervisor/7")
+    elif change == "worktree":
+        await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Fixture")
+    elif change == "origin":
+        git(scope.repo_path, "remote", "set-url", "origin", "https://github.com/acme/other.git")
+    elif change == "origin spelling":
+        git(scope.repo_path, "remote", "set-url", "origin", "https://github.com/acme/widget.git ")
+    elif change == "existing head":
+        git(path, "commit", "--allow-empty", "-m", "New work")
+    elif change == "existing removed":
+        git(scope.repo_path, "worktree", "remove", str(path))
+    else:
+        git(scope.repo_path, "commit", "--allow-empty", "-m", "Base moved")
+    if change == "base ref":
+        path = await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Fixture",
+                                                         setup_expected=expected, setup_base_commit=commit)
+        assert git(path, "rev-parse", "HEAD") == commit
+    else:
+        with pytest.raises((GithubWorkspaceError, setup.SetupSupervisorError)):
+            await service.prepare_supervisor_checkout(scope, 7, actor_display_name="Fixture",
+                                                      setup_expected=expected, setup_base_commit=commit)

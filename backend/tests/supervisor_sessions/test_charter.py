@@ -49,6 +49,8 @@ def _reserved(text):
 async def test_charter_reaches_claude_and_codex_commands(env, monkeypatch, provider, mode):
     command, _ = await _command(env, monkeypatch, provider, mode)
     assert _given(command, provider) == charter.charter(provider, mode, API_COMMAND)
+    # tmux refuses a command of 16 KiB. Reserve space for longer paths and names.
+    assert len(shlex.join(command).encode()) < 12 * 1024
 
 
 @each_launch

@@ -12,6 +12,7 @@ import pwd
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL
@@ -134,30 +135,60 @@ async def _end_all(db, user_id: int) -> int:
     return ended
 
 
-async def _run(args: argparse.Namespace) -> None:
-    settings = _settings()
+async def _guarded_database(settings) -> tuple[str | URL, int]:
+    """Check the installation without importing the writable database."""
     try:
         url = _read_only_url(settings)
         _check_no_move_is_pending(settings)
     except (OSError, RuntimeError) as exc:
         raise _Refused(f"The files of this installation cannot be checked ({type(exc).__name__}). {_START_FIRST} "
                        "Use the user that runs the controller.") from None
-    user_id = await _first_admin(url)
+    return url, await _first_admin(url)
+
+
+async def _instance_id(connection) -> UUID:
+    value = await connection.scalar(text("SELECT instance_id FROM factory_instance WHERE id = 1"))
+    return UUID(str(value))
+
+
+async def issue_code(settings, *, expected_instance_id: UUID | None = None) -> str:
+    """Issue a code after the same checks as sign-in, without printing it."""
+    await _guarded_database(settings)
 
     # From here on the application may be imported: it has no file to move.
     from app import database
     from app.services.local_signin import issue_local_code
 
     try:
-        async with database.AsyncSessionLocal() as db:
-            if args.end_all:
+        if expected_instance_id is None:
+            async with database.AsyncSessionLocal() as db:
+                return await issue_local_code(db)
+        # Verify the writable connection itself. The session joins this transaction;
+        # the outer commit publishes the code only after the checked write succeeds.
+        async with database.engine.begin() as connection:
+            if await _instance_id(connection) != expected_instance_id:
+                raise _Refused("The local factory's database has changed.")
+            async with database.AsyncSessionLocal(bind=connection) as db:
+                return await issue_local_code(db)
+    finally:
+        await database.engine.dispose()
+
+
+async def _run(args: argparse.Namespace) -> None:
+    settings = _settings()
+    if args.end_all:
+        _, user_id = await _guarded_database(settings)
+        from app import database
+
+        try:
+            async with database.AsyncSessionLocal() as db:
                 ended = await _end_all(db, user_id)
                 print(f"Ended sessions of the first admin: {ended}. Unused sign-in codes no longer work.")
                 print("The running controller closes live terminals within 10 seconds.")
                 return
-            code = await issue_local_code(db)
-    finally:
-        await database.engine.dispose()
+        finally:
+            await database.engine.dispose()
+    code = await issue_code(settings)
     print("Open this link on this computer within 10 minutes:")
     print(f"http://localhost:{args.port or settings.port}/sign-in#code={code}")
     print("Or type this code in the terminal client:")

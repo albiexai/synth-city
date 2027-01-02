@@ -221,8 +221,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if !ok || !term.IsTerminal(int(f.Fd())) || !term.IsTerminal(int(os.Stdin.Fd())) {
 			return errors.New("watch needs an interactive terminal; use synth work list --json for a snapshot")
 		}
-		return tui.Watch(ctx, c, q, o.id, o.interval, o.serverName, version, o.explicitServer,
-			tea.WithInput(os.Stdin), tea.WithOutput(out))
+		return tui.Watch(ctx, c, q, o.id, o.interval, o.serverName, version, o.explicitServer, out,
+			tea.WithInput(os.Stdin))
 	case "list":
 		page, err := c.List(ctx, q)
 		if err = checkVersion(err); err != nil {

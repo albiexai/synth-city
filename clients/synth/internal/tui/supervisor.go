@@ -131,6 +131,8 @@ type supervisorPanel struct {
 	warning    string // the host warning of the open restart or launch question
 	warnTicket uint64
 	warnWait   bool // the restart question waits for the warning
+	offer      *factory.SetupProposal
+	proposal   *proposalView
 }
 
 type supervisorResult struct {
@@ -146,6 +148,7 @@ type supervisorResult struct {
 	outcome     *supervisorOutcome
 	choices     *launchChoices
 	warned      *warningRead
+	offer       *factory.SetupProposal
 }
 
 func (m *model) openSupervisor(team factory.Team) tea.Cmd {
@@ -168,11 +171,22 @@ func (m *model) readSupervisor() tea.Cmd {
 	a.ticket++
 	client, team, ticket := m.client, a.team.ID, a.ticket
 	consoles, _ := m.client.(supervisorConsoles)
+	proposals, _ := m.client.(setupProposals)
 	return func() tea.Msg {
 		o, err := client.Supervisor(ctx, team)
 		msg := supervisorResult{panel: a, ticket: ticket, observation: o, err: err}
 		if consoles != nil {
 			msg.sessions, msg.last, msg.listed, msg.sessionsErr = readConsoles(ctx, consoles, team)
+		}
+		if proposals != nil && err == nil && o.ActorID > 0 {
+			if rows, readErr := proposals.SetupProposals(ctx); readErr == nil {
+				for _, row := range rows {
+					if row.ActorID == o.ActorID && row.TeamID == team {
+						msg.offer = &row
+						break
+					}
+				}
+			}
 		}
 		return msg
 	}
@@ -242,6 +256,7 @@ func (m *model) receiveSupervisor(msg supervisorResult, now time.Time) {
 	a.err = msg.err
 	a.sessions, a.sessionsErr = msg.sessions, msg.sessionsErr // a stale role is never kept
 	a.last, a.listed = msg.last, msg.listed
+	a.offer = msg.offer
 	if msg.err == nil {
 		a.observation, a.lastGood = msg.observation, now
 	}
@@ -335,8 +350,12 @@ func (m *model) supervisorKey(key string) tea.Cmd {
 		return m.launchFormKey(key)
 	case a.prompt != "":
 		return m.supervisorPromptKey(key)
+	case a.proposal != nil:
+		return m.proposalKey(key)
 	}
 	switch key {
+	case "P":
+		return m.openProposal()
 	case "w", "t":
 		return m.attachSupervisor(key == "t")
 	case "L", "X", "R", "c":
@@ -742,6 +761,8 @@ func (a *supervisorPanel) rows(p ink, width int, now time.Time, frozen bool) []s
 	}
 	if a.busy {
 		add(quiet, "Working…")
+	} else if a.offer != nil && a.prompt == "" {
+		rows = append(rows, p.apply(alert, clip("P review proposal · "+plain(a.offer.Repository), width)))
 	}
 	if a.prompt != "" {
 		if a.warning != "" && a.prompt != "stop" {
@@ -917,6 +938,9 @@ func (f *launchForm) rows(a *supervisorPanel, add func(lipgloss.Style, string)) 
 
 func renderSupervisor(s screen, p ink) string {
 	a, w, h := s.supervisor, s.Width, s.Height
+	if a.proposal != nil && a.form == nil && a.prompt == "" {
+		return renderSetupProposal(s, p)
+	}
 	if w < 1 || h < 1 {
 		return ""
 	}

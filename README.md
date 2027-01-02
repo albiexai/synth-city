@@ -78,7 +78,34 @@ chmod 600 backend/.env
 
 Then open `backend/.env` in an editor and add `GITHUB_TOKEN=<a token with access to your repository>`. A private repository needs a [classic token](docs/guide/configure-the-factory.md#which-token).
 
-Restart with `./scripts/dev.sh restart`. Then:
+Restart with `./scripts/dev.sh restart`.
+
+#### Set up a repository from the factory terminal
+
+In Quick start mode, sign in to GitHub with `gh auth login` as the factory account. Sign in to your chosen harness. Set up its Agent Mail connection if the setup check asks for it.
+
+Run the following command from the Synth City checkout, as the user that runs the controller. Replace `OWNER/NAME` with your repository.
+
+```bash
+bash scripts/synth-city setup --repo OWNER/NAME --harness codex-cli
+```
+
+Use `claude-code` to choose Claude Code. Use `--builders N` for one to four builders (default two). Use `--path DIR` for an existing primary checkout in the factory account's home. Use `--team NAME` for a team name. The command can ask for the repository and harness. The default checkout is in the factory's setup repository folder.
+
+1. Read the checks and the complete plan. Type `yes` to confirm that plan. Correct any blocked or unknown check before approval.
+2. When setup completes, review the separate member launch plan. Type `yes` to start the agents if you want to proceed.
+3. Open **Supervisor** in the web app. Review **Teams → Autonomy**, including the merge policy and limits. Team autonomy and the repository scope both start off.
+4. Enable automatic work when ready. Label an issue as ready, then follow it on **Overview** and **Work**.
+
+Use `--dry-run` to see the plan without starting setup or agents. The command makes a one-time local sign-in code, also in a dry run. Making it cancels an older unused local sign-in code. The command ends its own session on exit.
+
+Quick start trusts every process of the factory account. The confirmation protects against mistakes by the user. It cannot protect against another process of that account. If setup is interrupted, review its state and confirm a new preview. If member launch has an unclear result, check **Teams** before another launch.
+
+To add another repository, ask your managed Supervisor for a setup proposal. Sign in as an admin owner and review it on the **Supervisor** page. Chat answers never approve setup. See the [Supervisor guide](docs/guide/supervisor-guide.md#propose-a-setup-for-another-repository).
+
+#### Set up in the web app
+
+Use the manual flow in Dedicated mode, or when you prefer to set up the repository through the web app.
 
 1. **Harnesses**: check that your agent CLIs are found and configured.
 2. **Repositories → Add a repository**: connect a GitHub repository and its labels, and name the team that works on it. It starts switched off.
