@@ -536,8 +536,9 @@ async def assert_setup_codex_expiry(monkeypatch, ctx, state, expected_status):
     request = SetupRequest(repo_owner="example", repo_name="project", harness="codex-cli")
     checks = await preflight.harness_checks(request, ctx.layout)
     check = checks["harness.codex_login_expiry"]
+    remedy = "No action required." if expected_status == "ready" else "Run codex login."
     assert (check.status, check.code, check.remedy) == (
-        expected_status, f"harness_codex_login_expiry_{state}", "Run codex login.")
+        expected_status, f"harness_codex_login_expiry_{state}", remedy)
 
 
 @pytest.mark.asyncio

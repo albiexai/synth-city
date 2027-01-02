@@ -313,4 +313,8 @@ async def test_selected_harness_is_checked_without_an_enabled_team(tmp_path, mon
     assert selected == [provider]
     assert checks["harness.binary"].status == checks["harness.login"].status == "ready"
     assert checks["harness.agent_mail"].status == status
-    assert f"synth-city agent-mail apply {provider} --url {mail.synth_city_base_url()}" in checks["harness.agent_mail"].remedy
+    for check in checks.values():
+        if check.status == "ready":
+            assert check.remedy == "No action required."
+    if status != "ready":
+        assert f"synth-city agent-mail apply {provider} --url {mail.synth_city_base_url()}" in checks["harness.agent_mail"].remedy
