@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -39,6 +39,7 @@ async def factory(env, scope, tmp_path, monkeypatch, request):  # noqa: F811 (sh
     native_home = tmp_path / "native-home"
     native_home.mkdir()
     native = trust.NativeUser(native_home, os.geteuid(), {})
+    monkeypatch.setattr(trust, "native_user", lambda *args: native)
     monkeypatch.setattr(setup, "native_user", lambda command: native)
     monkeypatch.setattr(preflight, "native_user", lambda command: native)
     monkeypatch.setattr(preflight, "factory_home", lambda: tmp_path)
@@ -267,12 +268,14 @@ async def test_open_trust_question_keeps_supervisor_for_owner_then_allows_new_pr
 
 @pytest.mark.parametrize("proved", [True, False])
 async def test_unknown_setup_screen_cannot_record_success(factory, monkeypatch, proved):
-    monkeypatch.setattr(setup, "_SETUP_SCREEN_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(setup, "_SETUP_SCREEN_WAIT_SECONDS", 0.5)
     probe = startup_probe(factory, factory.plan.harness, "Starting…" if proved else None)
+    probe.capture_chat = Mock(wraps=probe.capture_chat)
     if not proved:
         probe.process_matches = lambda *_: False
     with pytest.raises(setup.SetupSupervisorError, match="setup_supervisor_unready"):
         await start(factory, probe=probe)
+    assert probe.capture_chat.called is proved
     async with factory.env.sessions() as db:
         record = await db.scalar(select(SupervisorSession))
         assert record.state == "running"

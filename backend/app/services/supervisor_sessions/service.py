@@ -551,6 +551,8 @@ async def launch(
             step = "trust"
             trust_prepared = await prepare_setup_trust(plan, record.actor_id, str(checkout))
             step = "recheck"
+            if trust_prepared is not None:
+                await check_launch_after_reserve(db, principal, setup_expectations, record, version, reserved_actor_id)
         options = await _launch_options(db, record, str(checkout))
         step = "spawn"
         spawned = await asyncio.to_thread(
