@@ -21,6 +21,7 @@ from app.services.user_sessions import live_session_method
 from .contracts import BindSupervisor, ExistingCheckout, SetupRequest
 from .plan import SetupPlan, build_plan, plan_hash
 from .preflight import (
+    PROVENANCE_CONFLICT_REMEDY,
     Check,
     SupervisorResolver,
     check_checkout,
@@ -124,8 +125,9 @@ class SetupRunner:
             plan = build_plan(request, result.facts)
             await _check_target(db, plan)
         except SetupTeamError as exc:
-            return SetupPreview("blocked", checks | {"provenance": Check("blocked", exc.code,
-                                "Review setup history and preview again.")}, deferred)
+            remedy = (PROVENANCE_CONFLICT_REMEDY if exc.code == "setup_provenance_conflict"
+                      else "Review setup history and preview again.")
+            return SetupPreview("blocked", checks | {"provenance": Check("blocked", exc.code, remedy)}, deferred)
         except Exception:  # noqa: BLE001 - an unknown check must block acceptance
             return SetupPreview("unknown", checks | {"preflight": Check("unknown", "setup_preflight_failed",
                                 "Review setup checks and preview again.")}, deferred)

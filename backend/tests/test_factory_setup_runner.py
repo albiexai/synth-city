@@ -199,7 +199,8 @@ async def test_two_starts_accept_only_one_run(environment):
         assert refused.json()["detail"] == "setup_busy"
 
 
-async def test_restart_after_team_reports_interrupted_without_resuming(environment, monkeypatch):
+@pytest.mark.parametrize("delete_team", [False, True])
+async def test_restart_after_team_reports_interrupted_without_resuming(environment, monkeypatch, delete_team):
     real_step = runner.apply_team_step
     after_team = asyncio.Event()
 
@@ -224,8 +225,26 @@ async def test_restart_after_team_reports_interrupted_without_resuming(environme
         assert result.json()["completed_steps"] == ["accepted", "prepare", "team"]
         assert await db.scalar(select(func.count(AgentTeamPreset.id))) == 1
         assert await db.scalar(select(func.count(TeamGithubScope.id))) == 0
-        preview = (await caller.post(f"{URL}/preview", json=REQUEST)).json()
-        assert [record["step"] for record in preview["plan"]["reused_records"]] == ["accepted", "prepare", "team"]
+        if delete_team:
+            team_id = await db.scalar(select(AgentTeamPreset.id))
+            recheck = runner._check_target
+
+            async def recheck_after_deletion(preview_db, plan):
+                await agent_team_service.delete_preset(preview_db, team_id)
+                await recheck(preview_db, plan)
+
+            monkeypatch.setattr(runner, "_check_target", recheck_after_deletion)
+        response = await caller.post(f"{URL}/preview", json=REQUEST)
+        assert response.status_code == 200
+        preview = response.json()
+        if delete_team:
+            assert preview["status"] == "blocked"
+            assert preview["checks"]["provenance"] == {
+                "status": "blocked", "code": "setup_provenance_conflict", "remedy": "Select a new team name."}
+            assert preview["plan"] is None and preview["plan_hash"] is None
+            assert await db.scalar(select(func.count(AgentTeamPreset.id))) == 0
+        else:
+            assert [record["step"] for record in preview["plan"]["reused_records"]] == ["accepted", "prepare", "team"]
 
 
 async def test_state_only_readable_by_starting_owner(environment):

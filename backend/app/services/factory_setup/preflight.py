@@ -83,6 +83,7 @@ async def observe_github(
 
 Status = Literal["ready", "repairable", "blocked", "unknown"]
 SETUP_UNSUPPORTED = "setup_dedicated_unsupported"
+PROVENANCE_CONFLICT_REMEDY = "Select a new team name."
 DEFERRED_CHECKS = ("checkout_identity", "fetch_origin", "push_origin", "local_base")
 
 
@@ -386,11 +387,20 @@ async def inspect_setup(
     checks["tmux"] = Check("blocked", "setup_tmux_unavailable", "Run tmux -V and check the installation.") if tmux_problem else Check("ready", "setup_tmux_ready")
     if any(check.status in {"blocked", "unknown"} for check in checks.values()):
         return PreflightResult(checks, deferred)
+    # The team module imports the API that uses these preflight checks.
+    from .team import SetupTeamError
+
     with db.no_autoflush:
         team_name = request.team_name or repo
         try:
-            records = await provenance_lookup(owner_user_id=owner_user_id, repository_id=repository_id,
-                                              team_name=team_name, checkout_path=str(path))
+            try:
+                records = await provenance_lookup(owner_user_id=owner_user_id, repository_id=repository_id,
+                                                  team_name=team_name, checkout_path=str(path))
+            except SetupTeamError as exc:
+                if exc.code != "setup_provenance_conflict":
+                    raise
+                checks["provenance"] = Check("blocked", exc.code, PROVENANCE_CONFLICT_REMEDY)
+                return PreflightResult(checks, deferred)
             team = await db.scalar(select(AgentTeamPreset).where(AgentTeamPreset.name == team_name))
             factory_binding = await read_factory_supervisor(db)
             if factory_binding["actor_id"] is not None or (team and team.supervisor_binding_source == "factory"):
