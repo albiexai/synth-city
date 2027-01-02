@@ -184,6 +184,8 @@ type model struct {
 	account              string
 	inbox                *inboxPanel
 	supervisor           *supervisorPanel
+	proposalAttempts     map[string]proposalAttempt
+	proposalOutput       *proposalOutput
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
 	teamName             string
 	host                 string
@@ -904,6 +906,9 @@ func (m *model) schedule(now time.Time) tea.Cmd {
 	earliest(m.agentRefreshDue())
 	if m.supervisor != nil {
 		earliest(m.supervisor.due)
+		if p := m.supervisor.proposal; p != nil {
+			earliest(p.due)
+		}
 	} else if m.inbox != nil && !m.overlayHidden && m.agents == nil {
 		earliest(m.inbox.due)
 	}
@@ -955,6 +960,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case factory.Versions:
 		m.versions = msg
 	case tea.WindowSizeMsg:
+		if a := m.supervisor; a != nil && a.proposal != nil && (m.width != msg.Width || m.height != msg.Height) {
+			a.proposal.page, a.proposal.frame = 0, nil
+		}
 		m.width, m.height = msg.Width, msg.Height
 		if m.issue != nil {
 			m.issue.layout(m.width, m.height)
@@ -1026,6 +1034,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case supervisorResult:
 		m.receiveSupervisor(msg, now)
+	case proposalResult:
+		cmd = m.receiveProposal(msg)
 	case inboxResult:
 		m.receiveInbox(msg, now)
 	case previewResult:
@@ -1096,11 +1106,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if t := m.agentRefreshDue(); !t.IsZero() && !now.Before(t) {
 			agents = m.refreshAgents()
 		}
-		var supervisor tea.Cmd
+		var supervisor, proposal tea.Cmd
 		if p := m.supervisor; p != nil && !p.due.IsZero() && !now.Before(p.due) {
 			supervisor = m.readSupervisor()
 		}
-		cmd = tea.Batch(a, b, campaigns, inbox, agents, supervisor)
+		if a := m.supervisor; a != nil && a.proposal != nil && !a.proposal.due.IsZero() && !now.Before(a.proposal.due) {
+			proposal = m.proposalCall("progress")
+		}
+		cmd = tea.Batch(a, b, campaigns, inbox, agents, supervisor, proposal)
 	}
 	return m, tea.Batch(cmd, m.schedule(now))
 }
@@ -1242,10 +1255,13 @@ func (m *model) screen(now time.Time) screen {
 func (m *model) View() tea.View {
 	v := tea.NewView(m.view())
 	v.AltScreen = true
+	v.WindowTitle = m.proposalTitle()
 	return v
 }
 
-func (m *model) view() string { return render(m.screen(time.Now())) }
+func (m *model) view() string {
+	return render(m.screen(time.Now()))
+}
 
 // helpKey handles a key while the help is open. Esc closes it, and the scroll keys move it when it is cut off.
 func (m *model) helpKey(key string, now time.Time) tea.Cmd {

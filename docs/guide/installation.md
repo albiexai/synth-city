@@ -157,6 +157,8 @@ Records written after the upgrade are not in the copy. They are lost when you re
 
 The dashboard and native pages start with the code defaults in `backend/app/config.py`. Settings can also come from environment variables or `backend/.env` (restrict permissions with `chmod 600 backend/.env` once you add secrets). Factory polling needs the host setting `github_token`; see [Configure the factory](/guide/configure-the-factory). Sign-in on the factory's own computer needs no setting. GitHub sign-in needs [three settings](/guide/users-and-team-directors#upgrading-or-turning-on-sign-in). The emergency key (`operator_token`, which some pages call the **Director key**) is optional. The SQLite database is created automatically on first run at `backend/synth_city.db`. To see which values the running controller loaded and which `backend/.env` edits need a restart, open **Settings in force** on the **Installation** page ([Installation health](/guide/installation-health#settings-in-force-tab)).
 
+`SETUP_CHECKOUT_ROOT` sets the folder for new Quick start checkouts. It defaults to `~/synth-city-repositories`. The folder must be in the factory account’s home.
+
 For deployment hardening and authentication rules, see [Security model](/guide/security). If installation, startup, or runtime checks fail, see [Troubleshooting](/guide/troubleshooting).
 
 ## Remote Use
