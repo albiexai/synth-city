@@ -59,6 +59,21 @@ The playbook is the process reference. Load the relevant linked API or maintenan
 
 A Supervisor that the factory started has a charter in its instructions. It covers the owner's chat, the reserved actions and the limits of the permission mode. This skill does not replace it. When the two differ, follow the charter. The [Supervisor guide](../../docs/guide/supervisor-guide.md#reserved-actions) has the same list of reserved actions. Each needs a claimed confirmation of the owner first.
 
+## Propose setup for another repository
+
+A managed Supervisor in Quick start mode can propose a repository, team and scope for its owner. Use the exact factory script command in your charter from your own pane.
+
+1. Prepare `setup-proposal.json` in your checkout. Use the fields and example in the [Supervisor guide](../../docs/guide/supervisor-guide.md#propose-a-setup-for-another-repository).
+2. Append `POST /api/v1/factory/setup-proposals --json setup-proposal.json` to the script command. Use the actual request file path.
+3. Give your owner the proposal ID. Tell the owner to open **Setup proposals** on the Supervisor page. The `synth` Supervisor screen can also offer proposal review when available.
+4. The original owner must sign in as an admin. The owner reviews the resolved plan and confirms its full hash there.
+
+Submission checks the form and records a proposal. It grants no permission to set up the repository or change the roster. A chat answer never approves setup. Do not ask for a chat confirmation to approve a proposal. Do not call the setup or approval routes yourself.
+
+The proposal lasts 30 minutes. A newer proposal for the same Supervisor replaces its open proposal. A controller restart loses it. After an unclear reply, ask the owner to check the proposal list. Report refusals and preserve the permission limits. In Dedicated mode, tell the owner to use **Add a repository**.
+
+After approval, the factory performs the setup. The owner reviews member launch separately. The team autonomy and repository scope switches stay off. The reserved actions and their confirmation rules still apply.
+
 ## Select the work
 
 - **Prepare:** Reconcile existing issues. Record completion conditions, branches, dependencies, permissions and limits. Provision the smallest useful roster and isolated writing workspaces. Check actual native startup, authenticated Mail, database and durable supervision before authorized activation. Confirm Synth City's Claude team prompt block and launch trust results. Check first-turn Claude identity and the Codex restart condition. Give each member a supervisor channel and an escalation order before activation.

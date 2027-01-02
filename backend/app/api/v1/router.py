@@ -29,6 +29,8 @@ from .operations import router as operations_router
 from .installation import router as installation_router
 from .factory import router as factory_router
 from .factory_maintainer import router as factory_maintainer_router
+from .factory_setup import router as factory_setup_router
+from .factory_setup_proposals import router as setup_proposals_router
 from .factory_supervisor import router as factory_supervisor_router
 from .maintainer_messages import router as maintainer_messages_router
 from . import supervisor_sessions
@@ -114,6 +116,8 @@ router.include_router(campaign_asks_router, prefix="/agent-teams", tags=["Agent 
 router.include_router(operations_router)
 router.include_router(installation_router, dependencies=ROUTE_GUARD)
 router.include_router(factory_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
+router.include_router(factory_setup_router, dependencies=ROUTE_GUARD)
+router.include_router(setup_proposals_router, dependencies=ROUTE_GUARD)
 router.include_router(factory_supervisor_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(factory_maintainer_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(maintainer_messages_router, tags=["Maintainer Messages"], dependencies=ROUTE_GUARD)

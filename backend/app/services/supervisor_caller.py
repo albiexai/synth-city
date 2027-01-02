@@ -49,6 +49,7 @@ _CONVERSATION_ROUTES = frozenset(
     ("POST", settings.api_v1_prefix + "/conversation" + path)
     for path in ("/replies", "/confirmations/{reference}/claim")
 )
+_SETUP_PROPOSAL_ROUTES = frozenset({("POST", settings.api_v1_prefix + "/factory/setup-proposals")})
 OTHER_CREDENTIALS = ("authorization", "x-synth-city-operator-token", USER_SESSION_HEADER,
                       "x-synth-city-session-token", "x-synth-city-proposed-session-token")
 
@@ -78,7 +79,7 @@ async def supervisor_header_gate(connection: HTTPConnection) -> None:
     if not isinstance(connection, Request):
         raise WebSocketException(1008, reason="supervisor_route_not_allowed")
     method, path = key = supervisor_route_key(connection)
-    if key in SUPERVISOR_WRITES or key in SUPERVISOR_READS or key in _MAIL_ROUTES or key in _CONVERSATION_ROUTES:
+    if key in SUPERVISOR_WRITES or key in SUPERVISOR_READS or key in _MAIL_ROUTES or key in _CONVERSATION_ROUTES or key in _SETUP_PROPOSAL_ROUTES:
         return
     if method in {"GET", "HEAD"} and (
         path in _EXTERNAL_ACTOR_READS or path in _MOUNTED_SHIM_TARGETS and path != _AGENT_BRIDGE_TICKET_PATH

@@ -128,6 +128,21 @@ After a restart of the controller, the Supervisor must ask again, also when you 
 The factory refuses its own Director-only actions, but it cannot stop a Supervisor from using GitHub directly. Anyone who holds your unlocked phone can also send a yes.
 :::
 
+## Ask for a new repository setup
+
+You can ask your managed Supervisor to propose setup for another repository in Quick start mode. Give the GitHub owner and repository names. Give the harness and the number of builders you want. The Supervisor sends a setup proposal with the factory's script. It tells you where to review the proposal.
+
+1. Sign in as an admin with the account that owns the Supervisor.
+2. Open **Supervisor → Setup proposals**. Select the proposal and read the complete resolved plan and its hash. Use the `synth` Supervisor screen if it offers proposal review.
+3. Select **Approve** and then **Confirm approval** for the displayed plan. To refuse the proposal, select **Decline** instead.
+4. After setup completes, open **Teams** to review agent launch separately. Both automatic-work switches stay off until you enable them.
+
+A chat answer never approves a setup. Even `yes` leaves the proposal waiting for an owner decision in the review interface. The ordinary [reserved-action confirmations](#confirm-a-reserved-action) still follow their own rules.
+
+The proposal expires after 30 minutes. A newer one from the same Supervisor replaces an open one. A controller restart loses it. If the decision's result is unclear, read the original proposal result again. Do not repeat the decision. For Dedicated mode, use **Add a repository** instead.
+
+See the [Supervisor guide](/guide/supervisor-guide#propose-a-setup-for-another-repository) for the request, checks and review details.
+
 ## Who can read a conversation
 
 The factory keeps its copy of your messages, the replies and the confirmation requests for **30 days**. No page or route of the factory shows that text to another user. Admins can see that messages were sent and when. The factory writes no message text to its logs, its audit trail or Agent Mail.
