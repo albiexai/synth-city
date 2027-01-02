@@ -25,7 +25,7 @@ from app.services.conversation.slack.client import (
     _NOT_ACCEPTED, _UNCLEAR, TOKEN_REFUSED, SlackClient, SlackError, SlackIdentity,
 )
 from app.services.conversation.slack.socket import SlackSocket, _utc_now
-from app.services.conversation.store import OutboundPart
+from app.services.conversation.store import OutboundPart, RequestView
 
 _STOP_LIMIT = 10  # seconds
 # An image waits also when Slack refuses the bot token: a restart with the right one can still load it.
@@ -99,6 +99,8 @@ class SlackChannel:
             return obstacle
         if part.image:
             return await self._client.share_file(link.chat_key, part.image.external_file_id)
+        if part.request:
+            return await self._client.post_request(link.chat_key, part.request, part_key=_part_key(part))
         return await self._client.post_message(link.chat_key, part.text, part_key=_part_key(part), notice=part.notice)
 
     async def find_sent(self, link: ConversationLink, part: OutboundPart) -> Sent | Retry | None:
@@ -120,6 +122,14 @@ class SlackChannel:
         if not self.is_proved(link):
             return NotShown("account_not_proved", again=self.socket.account_key in (None, link.account_key))
         return await self._client.react(link.chat_key, external_message_id, on=on)
+
+    async def show_request(
+        self, link: ConversationLink, external_message_id: str, request: RequestView,
+    ) -> NotShown | None:
+        """Like the eyes, it never asks Slack for the proof."""
+        if not self.is_proved(link):
+            return NotShown("account_not_proved", again=self.socket.account_key in (None, link.account_key))
+        return await self._client.update_request(link.chat_key, external_message_id, request)
 
     async def history(self, link: ConversationLink, **window) -> tuple[list, str] | Retry | Refused:
         """One page of the chat's messages without their content, or why it cannot be read now."""

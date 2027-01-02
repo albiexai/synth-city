@@ -33,9 +33,9 @@ def connection(monkeypatch):
 
 
 async def ask(db, link_id=1, *, sent=(ASKED,), now=NOW, **columns) -> ConversationMessage:
-    """Send a request. Its parts arrive at these times."""
+    """Send a request. The parts of its text arrive at these times, and the last part with the latest one."""
     message = await create_request(db, await db.get_one(ConversationLink, link_id), **{**ASK, **columns}, now=now)
-    await arrive(db, message, *sent, now=now)
+    await arrive(db, message, *sent, max(sent), now=now)
     return message
 
 
@@ -193,7 +193,7 @@ async def test_yes_in_the_thread_of_another_message(sessions, parent):
         await check(db, request, yes)
 
 
-@pytest.mark.parametrize("number", [0, 1])
+@pytest.mark.parametrize("number", [0, 1, 2], ids=["text", "more text", "action and target"])
 async def test_yes_in_the_thread_of_the_request(sessions, number):
     """Each part of the request is right, when it was sent."""
     async with sessions.begin() as db:
@@ -262,12 +262,11 @@ async def test_repeated_key_cancels_nothing(sessions):
         stored = await db.scalar(select(ConversationConfirmation))
         message = await db.get_one(ConversationMessage, stored.message_id)
     assert (stored.action, stored.target, message.kind) == (ASK["action"], ASK["target"], "confirmation_request")
-    assert message.request_sha256 == "0" * 64 and message.body == (
-        'The checks passed.\n\nReply "yes" within 10 minutes to confirm: publish the release — v1.2.3 at abc1234')
+    assert message.request_sha256 == "0" * 64 and message.body == "The checks passed."
 
 
 @pytest.mark.parametrize("columns, code", [
-    ({"body": " \n"}, "conversation_body_empty"), ({"body": "b" * 20_000}, "conversation_body_too_long"),
+    ({"body": " \n"}, "conversation_body_empty"), ({"body": "b" * 20_001}, "conversation_body_too_long"),
     ({"action": " "}, "conversation_action_invalid"), ({"action": "a" * 201}, "conversation_action_invalid"),
     ({"target": ""}, "conversation_target_invalid"), ({"target": "t" * 301}, "conversation_target_invalid"),
     ({"action": "one\ntwo"}, "conversation_action_invalid"), ({"target": "\u202eabc"}, "conversation_target_invalid"),

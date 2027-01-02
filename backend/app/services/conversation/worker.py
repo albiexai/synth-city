@@ -32,6 +32,7 @@ from app.services.conversation.loader import ImageLoader
 from app.services.conversation.notices import notify
 from app.services.conversation.outbound import lock_transaction
 from app.services.conversation.prompt_watch import PromptWatch
+from app.services.conversation.request_line import RequestLines
 from app.services.conversation.seen_sign import SeenSigns
 from app.services.conversation.sender import ConversationSender
 from app.services.conversation.states import end_delivery, move
@@ -481,9 +482,10 @@ async def conversation_lifespan(
     working, sending = asyncio.create_task(worker.run()), asyncio.create_task(sender.run())
     loading, showing = asyncio.create_task(loader.run()), asyncio.create_task(signs.run())
     watching = asyncio.create_task(PromptWatch(session_factory).run())
+    updating = asyncio.create_task(RequestLines(session_factory, adapters).run())
     try:
         yield
     finally:
         signals.unregister()
         await worker.stop(working)
-        await _cancel({sending, loading, showing, watching})
+        await _cancel({sending, loading, showing, watching, updating})

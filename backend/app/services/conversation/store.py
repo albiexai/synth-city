@@ -3,14 +3,17 @@ import re
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import TypeVar
+from datetime import datetime, timedelta
+from typing import Literal, TypeVar
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import and_, func, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
-from app.models.database import ConversationImage, ConversationLink, ConversationMessage, ConversationPart
+from app.models.database import (
+    ConversationConfirmation, ConversationImage, ConversationLink, ConversationMessage, ConversationPart,
+)
+from app.services.conversation import limits
 from app.services.conversation.split import part_text
 from app.services.team_directors_service import serialize_policy_write
 
@@ -30,6 +33,24 @@ class MessageExists(MessageNotStored):
     """This external id or reply key is stored already."""
 
 
+# What the line of a request says. Only "open" takes a "yes".
+RequestStatus = Literal["open", "received", "confirmed", "claimed", "closed"]
+_STATUS: dict[str, RequestStatus] = {
+    "sending": "open", "open": "open", "reserved": "received", "confirmed": "confirmed", "claimed": "claimed",
+    "cancelled": "closed"}
+
+
+@dataclass(frozen=True)
+class RequestView:
+    """The last part of a confirmation request, from stored values."""
+
+    reference: str
+    action: str = field(repr=False)
+    target: str = field(repr=False)
+    status: RequestStatus
+    at: datetime | None = None  # when the "yes" was sent
+
+
 @dataclass(frozen=True)
 class OutboundPart:
     """What a channel gets to send."""
@@ -42,6 +63,7 @@ class OutboundPart:
     created_at: datetime  # of the message
     image: ConversationImage | None = field(default=None, repr=False)  # then there is no text
     notice: bool = False  # a factory-authored notice, never a Supervisor reply
+    request: RequestView | None = None  # the channel can show this in place of the text
 
 
 def storable_text(text: str) -> str:
@@ -133,13 +155,31 @@ async def next_waiting(db: AsyncSession, actor_id: int) -> ConversationMessage |
     ).order_by(ConversationMessage.id).limit(1))
 
 
+async def request_view(db: AsyncSession, message: ConversationMessage) -> RequestView:
+    row = ConversationConfirmation
+    state, action, target, answer_id, confirmed_at = (await db.execute(select(
+        row.state, row.action, row.target, row.answer_message_id, row.confirmed_at,
+    ).where(row.message_id == message.id))).one()
+    status, at = _STATUS[state], confirmed_at
+    if status == "received":
+        at = await db.scalar(select(ConversationMessage.sent_at).where(ConversationMessage.id == answer_id))
+    return RequestView(message.reference, action, target, status, None if status in ("open", "closed") else at)
+
+
 async def outbound_part(db: AsyncSession, part: ConversationPart) -> OutboundPart:
     """The part with its text. The text comes only from stored values, so it is the same after a restart."""
     message, image = await db.get_one(ConversationMessage, part.message_id), ConversationImage
     images = (await db.scalars(select(image).where(image.message_id == message.id))).all()
-    total = await db.scalar(select(func.count()).where(ConversationPart.message_id == message.id)) - len(images)
+    # Of the text. An image and the part of a request have an empty span.
+    total = await db.scalar(select(func.count()).where(
+        ConversationPart.message_id == message.id, ConversationPart.end > ConversationPart.start))
     if own := next((each for each in images if each.part_id == part.id), None):
         return OutboundPart(part.id, message.id, part.part_no, total, "", message.created_at, own)
+    if message.kind == "confirmation_request" and part.start == part.end:
+        view = await request_view(db, message)
+        minutes = limits.CONFIRMATION_MAX_AGE // timedelta(minutes=1)
+        words = f'Reply "yes" within {minutes} minutes to confirm: {view.action} — {view.target}'
+        return OutboundPart(part.id, message.id, part.part_no, total, words, message.created_at, request=view)
     text = message.body or ""
     if total > 1:
         text = part_text(text, part.start, part.end, f"({part.part_no}/{total})")

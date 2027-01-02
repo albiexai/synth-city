@@ -62,10 +62,11 @@ async def reply(desk, key="synthetic-key", kind="confirmation_request", *, at=AS
     asks = {"action": "publish the release", "target": "v1.2.3 at abc1234"} if kind == "confirmation_request" else {}
     async with desk.sessions.begin() as db:
         sent = await replies.send_reply(db, CALLER, replies.Reply(kind, key, "The checks passed.", **asks), now=at)
-        part = await db.scalar(select(ConversationPart.id).join(
+        waiting = await db.scalars(select(ConversationPart.id).join(
             ConversationMessage, ConversationMessage.id == ConversationPart.message_id).where(
-            ConversationMessage.reference == sent.reply_reference, ConversationPart.state == "waiting"))
-        if part is not None:
+            ConversationMessage.reference == sent.reply_reference, ConversationPart.state == "waiting",
+        ).order_by(ConversationPart.part_no))
+        for part in waiting.all():
             await db.execute(update(ConversationPart).where(ConversationPart.id == part).values(state="sending"))
             assert await sender.record_sent(db, part, channels.Sent(f"part-{part}", at), now=at)
     return sent.reply_reference
@@ -183,7 +184,7 @@ async def test_yes_in_a_thread(desk):  # noqa: F811
     reference = await reply(desk, "synthetic-key-2", at=NOW + timedelta(seconds=1))
     later = NOW + timedelta(seconds=30)
     desk.now = later
-    await say(desk, sent=later, now=later, thread_id="part-3")
+    await say(desk, sent=later, now=later, thread_id="part-5")
     await desk.tick()
     assert notes(desk)[2:] == [CONFIRMED.format(reference)]
 

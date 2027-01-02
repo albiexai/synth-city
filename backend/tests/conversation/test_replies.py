@@ -300,6 +300,9 @@ async def test_more_than_twenty_parts_are_refused(pane, sessions):
     async with sessions() as db:
         assert await db.scalar(select(func.count(ConversationPart.id))) == 0
     assert await sent(sessions) == []
+    # The part of a request counts.
+    assert said(await pane.post(REPLIES, json=call(reference, body=body_of(20), **ASK))) == (
+        422, "conversation_body_too_long")
     answer = await pane.post(REPLIES, json=call(reference, body=body_of(20)))  # the refused call stored no key
     assert (answer.status_code, answer.json()["parts_total"]) == (200, 20)
 
