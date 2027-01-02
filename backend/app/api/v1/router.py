@@ -18,6 +18,7 @@ from .sessions import router as sessions_router
 from .usage import router as usage_router
 from .memory import router as memory_router
 from .context import router as context_router
+from .phone_notifications import router as phone_notifications_router
 from .plans import router as plans_router
 from .agent_mail import router as agent_mail_router
 from .agent_teams import router as agent_teams_router
@@ -135,4 +136,5 @@ router.include_router(agent_bridge_router, prefix="/agent-bridge", tags=["Agent 
 router.include_router(providers_router, tags=["Providers"], dependencies=ROUTE_GUARD)
 router.include_router(codex_config_router, tags=["Codex Config"], dependencies=ROUTE_GUARD)
 router.include_router(status_router, tags=["Status"])
+router.include_router(phone_notifications_router, dependencies=ROUTE_GUARD)
 router.include_router(factory_maintenance_router, prefix="/agent-teams", tags=["Agent Teams"], dependencies=ROUTE_GUARD)
