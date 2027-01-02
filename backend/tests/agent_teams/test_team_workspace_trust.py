@@ -51,8 +51,8 @@ def test_trust_preserves_other_entries_and_is_idempotent(monkeypatch, tmp_path, 
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("approved_target", [False, True])
-def test_claude_trust_uses_primary_checkout(monkeypatch, tmp_path, approved_target):
+@pytest.mark.parametrize("provider,approved_target", [("claude-code", False), ("claude-code", True), ("codex-cli", True)])
+def test_trust_uses_primary_checkout(monkeypatch, tmp_path, provider, approved_target):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     primary = tmp_path / "primary"
     primary.mkdir()
@@ -60,15 +60,18 @@ def test_claude_trust_uses_primary_checkout(monkeypatch, tmp_path, approved_targ
         assert args[:3] == ["git", "-C", str(repo)]
         return SimpleNamespace(returncode=0, stdout=f"worktree {primary}\0HEAD abc\0branch refs/heads/main\0\0worktree {repo}\0HEAD abc\0\0", stderr="")
     monkeypatch.setattr(trust.subprocess, "run", git)
+    config = home / (".claude.json" if provider == "claude-code" else ".codex/config.toml")
     if approved_target:
         with pytest.raises(ValueError, match="Workspace trust"):
-            trust.prepare_workspace_trust("claude-code", str(repo), expected_workspace=str(repo))
-        assert not (home / ".claude.json").exists()
-        assert trust.prepare_workspace_trust("claude-code", str(repo), expected_workspace=str(primary)) is True
+            trust.prepare_workspace_trust(provider, str(repo), expected_workspace=str(repo))
+        assert not config.exists()
+        assert trust.prepare_workspace_trust(provider, str(repo), expected_workspace=str(primary)) is True
     else:
-        assert trust.prepare_workspace_trust("claude-code", str(repo)) is True
-    assert json.loads((home / ".claude.json").read_text())["projects"] == {
-        str(primary): {"hasTrustDialogAccepted": True}}
+        assert trust.prepare_workspace_trust(provider, str(repo)) is True
+    if provider == "claude-code":
+        assert json.loads(config.read_text())["projects"] == {str(primary): {"hasTrustDialogAccepted": True}}
+    else:
+        assert tomlkit.parse(config.read_text())["projects"] == {str(primary): {"trust_level": "trusted"}}
 
 
 @pytest.mark.parametrize("provider,relative_path,variants", [

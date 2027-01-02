@@ -3,6 +3,7 @@
 from datetime import datetime
 import json
 import os
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -35,7 +36,8 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 @pytest_asyncio.fixture
 async def factory(env, scope, tmp_path, monkeypatch, request):  # noqa: F811 (shared pytest fixtures)
-    provider = getattr(request, "param", "codex-cli")
+    selection = getattr(request, "param", "codex-cli")
+    provider, clone = selection if isinstance(selection, tuple) else (selection, selection == "claude-code")
     native_home = tmp_path / "native-home"
     native_home.mkdir()
     native = trust.NativeUser(native_home, os.geteuid(), {})
@@ -51,7 +53,7 @@ async def factory(env, scope, tmp_path, monkeypatch, request):  # noqa: F811 (sh
     setup_request = SetupRequest(repo_owner=scope.repo_owner, repo_name=scope.repo_name, harness=provider)
     _, identity = await preflight.check_checkout(Path(scope.repo_path), scope.repo_owner, scope.repo_name, "release", commit)
     worktree_path = str(Path(scope.repo_path).parent / "supervisors" / "{actor_id}")
-    clone = provider == "claude-code"  # a checkout already prepared by the preceding setup step
+    # For a clone plan, the checkout was prepared by the preceding setup step.
     facts = PreflightFacts(
         owner_user_id=2, repo_owner=scope.repo_owner, repo_name=scope.repo_name, repository_id=1234,
         checkout=CheckoutPlan(path=scope.repo_path, clone=clone, existing=None if clone else identity), base_branch="release", base_commit=commit,
@@ -62,7 +64,7 @@ async def factory(env, scope, tmp_path, monkeypatch, request):  # noqa: F811 (sh
                                    worktree=SupervisorWorktree(path=worktree_path,
                                                                branch="supervisor/{actor_id}", existing=False)),
         reused_records=(), computer_changes=(ComputerChange(kind="folder_trust",
-            path=scope.repo_path if provider == "claude-code" else worktree_path),),
+            path=scope.repo_path),),
     )
     plan = build_plan(setup_request, facts)
     async with env.sessions() as db:
@@ -176,34 +178,55 @@ async def assert_success_event(factory, plan, actor_id):
         assert rows[-1] == scope_step(factory, plan).model_copy(update={"step": "supervisor", "actor_id": actor_id})
 
 
-@pytest.mark.parametrize("factory", ["claude-code"], indirect=True)
+@pytest.mark.parametrize("factory", [("claude-code", True), ("codex-cli", True), ("codex-cli", False)], indirect=True)
 @pytest.mark.parametrize("already_trusted", [False, True])
 async def test_approved_primary_checkout_is_trusted_before_setup_spawn(factory, monkeypatch, already_trusted):
     primary = factory.plan.checkout.path
-    config = factory.native_home / ".claude.json"
+    claude = factory.plan.harness == "claude-code"
+    config = factory.native_home / (".claude.json" if claude else ".codex/config.toml")
+    config.parent.mkdir(exist_ok=True)
+    if claude:
+        read_config = json.loads
+        expected_trust = {"hasTrustDialogAccepted": True}
+        existing = json.dumps({"projects": {primary: {**expected_trust, "allowedTools": ["Read"]}}})
+    else:
+        read_config = tomllib.loads
+        expected_trust = {"trust_level": "trusted"}
+        existing = f'# Existing trust\n[projects."{primary}"]\ntrust_level = "trusted"\n'
+        monkeypatch.setattr(setup, "codex_folder_trusted", preflight.codex_folder_trusted)
     if already_trusted:
-        config.write_text(json.dumps({"projects": {primary: {"hasTrustDialogAccepted": True, "allowedTools": ["Read"]}}}))
+        config.write_text(existing)
         original = config.read_bytes(), config.stat().st_mtime_ns
     async with factory.env.sessions() as db:
         resolution = await setup.resolve_first_supervisor(db, request=factory.request, owner_user_id=2,
             checkout=factory.plan.checkout, base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit,
             reused_records=await history(db, factory.plan))
     assert [change.path for change in resolution.computer_changes if change.kind == "folder_trust"] == [primary]
+    mode = "unattended" if claude or (already_trusted and not factory.plan.checkout.clone) else "ask"
+    assert resolution.supervisor.permission_mode == mode
+    plan = await fresh_scope(factory, factory.plan.model_copy(update={"supervisor": resolution.supervisor,
+                                                                      "computer_changes": resolution.computer_changes}))
     actual_spawn = factory.env.spawner.spawn_session
 
     def spawn_after_trust(provider, options, **kwargs):
-        projects = json.loads(config.read_text())["projects"]
-        assert projects[primary]["hasTrustDialogAccepted"] is True
+        projects = read_config(config.read_text())["projects"]
+        for key, value in expected_trust.items():
+            assert projects[primary][key] == value
         assert options.directory != primary and options.directory not in projects
         assert kwargs["workspace_trust_prepared"] is (not already_trusted)
         if already_trusted:
             assert (config.read_bytes(), config.stat().st_mtime_ns) == original
+        if not claude:
+            assert preflight.codex_folder_trusted(options.directory)
+            assert options.ask_permissions is (mode == "ask")
+            assert bool(options.unattended) is (mode == "unattended")
+            assert not options.dangerously_bypass_approvals_and_sandbox
         return actual_spawn(provider, options, **kwargs)
 
     monkeypatch.setattr(factory.env.spawner, "spawn_session", spawn_after_trust)
-    record = await start(factory)
-    assert record.permission_mode == factory.plan.supervisor.permission_mode
-    await assert_success_event(factory, factory.plan, record.actor_id)
+    record = await start(factory, plan)
+    assert record.permission_mode == mode
+    await assert_success_event(factory, plan, record.actor_id)
 
 
 @pytest.mark.parametrize("factory", ["claude-code"], indirect=True)
@@ -315,6 +338,9 @@ async def test_live_matching_session_is_success(factory, monkeypatch, trusted):
     options = factory.env.spawner.calls[0][1]
     assert options.ask_permissions and not options.unattended and not options.dangerously_bypass_approvals_and_sandbox
     assert preflight.codex_folder_trusted(record.checkout_path)
+    config = factory.native_home / ".codex/config.toml"
+    config.write_text(f'[projects."{record.checkout_path}"]\ntrust_level = "trusted"\n')
+    assert not preflight.codex_folder_trusted(record.checkout_path)
     monkeypatch.setattr(setup, "codex_folder_trusted", lambda path: trusted)
     async with factory.env.sessions() as db:
         result = await setup.resolve_first_supervisor(db, request=factory.request, owner_user_id=2,

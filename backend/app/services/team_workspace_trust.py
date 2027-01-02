@@ -362,8 +362,9 @@ def prepare_workspace_trust(
         )
         if not workspace.is_dir():
             raise ValueError(_ERROR)
-        if provider == "claude-code":
+        if provider == "claude-code" or (provider == "codex-cli" and expected_workspace is not None):
             workspace = _primary_checkout(workspace, work_root=work_root)
+        if provider == "claude-code":
             configured = None if restricted else user.environment.get("CLAUDE_CONFIG_DIR")
             path = Path(configured) / ".claude.json" if configured else user.home / ".claude.json"
         elif provider == "antigravity-cli":

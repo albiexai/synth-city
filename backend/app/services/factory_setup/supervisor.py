@@ -24,7 +24,7 @@ from app.services.team_directors_service import serialize_policy_write
 from app.services.providers.codex_cli import get_codex_home
 from app.utils.path_utils import get_claude_user_config_file
 from .contracts import (
-    BindSupervisor, ComputerChange, DirectoryIdentity, ExistingCheckout, FirstSupervisor, SetupAuditRecord, SupervisorWorktree,
+    BindSupervisor, CheckoutPlan, ComputerChange, DirectoryIdentity, ExistingCheckout, FirstSupervisor, SetupAuditRecord, SupervisorWorktree,
 )
 from .plan import SetupPlan, plan_hash
 from .team import SetupTeamError, _check_scope, _require_admin, _roster, record_setup_event
@@ -130,17 +130,16 @@ async def prepare_setup_trust(plan: SetupPlan, actor_id: int, checkout: str) -> 
     first = plan.supervisor
     if not isinstance(first, FirstSupervisor):
         raise SetupSupervisorError(_CHANGED)
-    expected = plan.checkout.path if plan.harness == "claude-code" else first.worktree.path
+    expected = plan.checkout.path
     worktree = materialize_worktree(first, actor_id)
     if paths != [expected] or checkout != worktree.path:
         raise SetupSupervisorError(_WORKTREE)
-    directory = plan.checkout.path if plan.harness == "claude-code" else checkout
     try:
         user = await asyncio.to_thread(native_user, supervisor_tmux_command())
         if user.uid != os.geteuid():
             raise ValueError
-        return await asyncio.to_thread(prepare_workspace_trust, plan.harness, directory,
-                                       user=user, expected_workspace=directory)
+        return await asyncio.to_thread(prepare_workspace_trust, plan.harness, checkout,
+                                       user=user, expected_workspace=expected)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SetupSupervisorError("setup_supervisor_trust_failed") from None
 
@@ -155,8 +154,8 @@ async def check_worktree(scope, actor_id: int, expected: SupervisorWorktree, bas
         raise SetupSupervisorError(_WORKTREE)
 
 
-def _mode(provider: str, worktree: SupervisorWorktree, live_mode: str | None = None) -> str:
-    trusted = provider != "codex-cli" or (worktree.existing and codex_folder_trusted(worktree.path))
+async def _mode(provider: str, checkout: CheckoutPlan, live_mode: str | None = None) -> str:
+    trusted = provider != "codex-cli" or (not checkout.clone and await asyncio.to_thread(codex_folder_trusted, checkout.path))
     mode = approved_permission_mode(provider, trusted, live_mode)
     if mode is None:
         if not trusted and "ask" not in listed_permission_modes(settings.supervisor_permission_modes):
@@ -280,7 +279,7 @@ async def resolve_first_supervisor(db, *, request, owner_user_id, checkout, base
         worktree = await observe_worktree(checkout.path, request.repo_owner, request.repo_name, actor_id)
         if not worktree.existing and worktree.branch_exists and worktree.branch_commit != base_commit:
             raise SetupSupervisorError(_WORKTREE)
-        mode = _mode(request.harness, worktree)
+        mode = await _mode(request.harness, checkout)
         record = None
         if live:
             scope_id = next((item.scope_id for item in reversed(reused_records) if item.scope_id is not None), None)
@@ -288,7 +287,7 @@ async def resolve_first_supervisor(db, *, request, owner_user_id, checkout, base
                     or latest.provider != request.harness or latest.permission_mode is None or not worktree.existing
                     or latest.checkout_path != worktree.path):
                 raise SetupSupervisorError(_CHANGED)
-            mode = _mode(request.harness, worktree, latest.permission_mode)
+            mode = await _mode(request.harness, checkout, latest.permission_mode)
             await _require_setup_screen(latest, probe)
             record = latest
         key = await audit.current_context_key(db, "team", team_id) if team_id else None
@@ -298,7 +297,7 @@ async def resolve_first_supervisor(db, *, request, owner_user_id, checkout, base
             expected_team_context_key=key, permission_mode=mode, model=record.model if record else None,
             effort=record.effort if record else None, session_id=record.id if record else None, worktree=worktree)
         changes = () if record else (ComputerChange(kind="worktree", path=worktree.path),
-            ComputerChange(kind="folder_trust", path=checkout.path if request.harness == "claude-code" else worktree.path),
+            ComputerChange(kind="folder_trust", path=checkout.path),
             ComputerChange(kind="mail_configuration", path=str(
                 get_codex_home() / "config.toml" if request.harness == "codex-cli" else get_claude_user_config_file())))
         return SupervisorResolution(supervisor, changes)
@@ -357,7 +356,7 @@ async def _first_selection(db, plan, step, team, scope, probe):
     if not isinstance(first, FirstSupervisor) or (first.expected_team_context_key is not None
             and first.expected_team_context_key != step.team_context_key) or team.supervisor_binding_version != first.expected_binding_version:
         raise SetupSupervisorError(_CHANGED)
-    if first.permission_mode != _mode(plan.harness, first.worktree, first.permission_mode if first.session_id is not None else None):
+    if first.permission_mode != await _mode(plan.harness, plan.checkout, first.permission_mode if first.session_id is not None else None):
         raise SetupSupervisorError("setup_supervisor_mode_changed")
     actor = await service._select_owned_actor(db, plan.owner_user_id, team.id)
     if (actor.id if actor else None) != first.actor_id:
@@ -401,7 +400,7 @@ async def check_launch_after_reserve(db, principal, expectations: SetupExpectati
             or team.supervisor_actor_id != record.actor_id or team.supervisor_binding_source != "team"
             or team.supervisor_binding_version != (version if version is not None else first.expected_binding_version)
             or record.provider != plan.harness or record.permission_mode != first.permission_mode
-            or first.permission_mode != _mode(plan.harness, first.worktree, first.permission_mode)):
+            or first.permission_mode != await _mode(plan.harness, plan.checkout, first.permission_mode)):
         raise SetupSupervisorError(_CHANGED)
     await check_worktree(scope, record.actor_id, materialize_worktree(first, record.actor_id), plan.base_commit, prepared=True)
 
