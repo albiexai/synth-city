@@ -143,6 +143,7 @@ _V1_READS: dict[ReadAuthority, tuple[str, ...]] = {
         "/factory/work-items/{item_id}",
         "/health",
         "/health/findings",
+        "/phone-notifications/key",
         "/providers",
         "/providers/{provider_id}/operations",
         "/status",

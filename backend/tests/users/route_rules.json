@@ -361,6 +361,7 @@
   "PUT /api/v1/permissions/settings": "settings",
   "DELETE /api/v1/permissions/{rule_id}": "settings",
   "PUT /api/v1/permissions/{rule_id}": "settings",
+  "GET /api/v1/phone-notifications/key": "read=user",
   "GET /api/v1/plans": "read=admin",
   "GET /api/v1/plans/search": "read=admin",
   "GET /api/v1/plans/stats": "read=admin",
