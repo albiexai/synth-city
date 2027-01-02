@@ -14,7 +14,9 @@ import pytest_asyncio
 from sqlalchemy import func, select
 
 from app.models.database import ConversationLink, ConversationMessage, SupervisorSession
-from app.services.conversation import channels, claims, links, outbound, replies, seen_sign, sender, signals, worker
+from app.services.conversation import (
+    channels, claims, limits, links, outbound, replies, request_line, seen_sign, sender, signals, worker,
+)
 from app.services.conversation.slack.adapter import SlackChannel
 from app.services.conversation.slack.client import SlackClient
 from tests.conversation.conftest import ACTOR
@@ -37,6 +39,7 @@ class Office:
         monkeypatch.setattr(signals, "_wake", {})
         monkeypatch.setattr(worker, "ConversationWorker", lambda sessions: self.desk.worker)
         monkeypatch.setattr(worker, "ConversationSender", partial(sender.ConversationSender, clock=lambda: desk.now))
+        monkeypatch.setattr(worker, "RequestLines", partial(request_line.RequestLines, clock=lambda: desk.now))
 
     @asynccontextmanager
     async def controller(self):
@@ -146,19 +149,24 @@ async def test_unlinked_user_gets_no_answer(office, text, chat_key):
     assert await office.messages() == [] and texts(office.desk) == [] and office.chats.calls == []
 
 
-async def test_confirm_and_claim(office):
+async def test_confirm_and_claim(office, monkeypatch):
+    monkeypatch.setattr(limits, "REQUEST_LINE_EVERY", timedelta(milliseconds=20))
     desk, asks = office.desk, {"action": "publish the release", "target": "v1.2.3 at abc1234"}
     async with office.controller():
         await office.owner_writes(WORDS)
         await desk.finish()
         reference = await office.supervisor_answers(desk.terminal.pasted[0], "confirmation_request", **asks)
-        assert 'Reply "yes" within' in office.chats.posts[0]["text"]
+        text, request = office.chats.posts
+        assert "publish the release" not in text["text"] + request["text"]
+        assert request["blocks"][0]["text"]["text"] == "publish the release — v1.2.3 at abc1234"
         await office.owner_writes("yes")
         await desk.finish()
         assert notes(desk) == [None, CONFIRMED.format(reference)]
         async with desk.sessions.begin() as db:
             claim = await claims.claim(db, CALLER, reference, clock=lambda: desk.now)
         assert (claim.action, claim.target) == tuple(asks.values())
+        while "Confirmed at" not in (await office.chats.updated.get())["blocks"][1]["elements"][0]["text"]:
+            pass
 
 
 OLD_WORDS, NEW_WORDS = "synthetic old words", "synthetic new words"

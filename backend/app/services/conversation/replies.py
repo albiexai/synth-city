@@ -101,7 +101,7 @@ def _check_form(reply: Reply) -> str | None:
     except RequestRefused as refusal:
         return str(refusal)
     # Long marks of a code fence are repeated in each part, so a short text can need thousands of parts.
-    parts = len(split(text)) + len(reply.images)
+    parts = len(split(text)) + len(reply.images) + asks  # a request has one part for its action and target
     return "conversation_body_too_long" if parts > limits.REPLY_MAX_PARTS else None
 
 

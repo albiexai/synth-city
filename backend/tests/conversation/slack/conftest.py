@@ -128,9 +128,11 @@ class Chats:
     def __init__(self, slack: FakeSlack, now, **bots: str):
         self.slack, self.now, self.bots, self.posts = slack, now, {"D1": "B1", "D2": "B1", **bots}, []
         self.lose_answers, self.posted = False, asyncio.Queue()
+        self.updated: asyncio.Queue = asyncio.Queue()  # each message that got new blocks
         self.eyes: set[tuple[str, str]] = set()  # the chats and messages that have them now
         self.page = None  # fewer messages in a page of the history than a caller asks for
-        slack.answers |= {"chat.postMessage": self._post, "conversations.history": self._history,
+        slack.answers |= {"chat.postMessage": self._post, "chat.update": self._update,
+                          "conversations.history": self._history,
                           "conversations.replies": self._replies, "reactions.add": self.add,
                           "reactions.remove": self.remove}
 
@@ -145,11 +147,19 @@ class Chats:
     def _post(self, form):
         if not self._is_in(form):
             return {"ok": False, "error": "channel_not_found"}
+        blocks = {"blocks": json.loads(form["blocks"])} if "blocks" in form else {}
         self.posts.append({"channel": form["channel"], "text": form["text"], "metadata": json.loads(form["metadata"]),
+                           **blocks,
                            "bot_id": self.bots[form["channel"]],
                            "ts": ts(self.now() + timedelta(microseconds=len(self.posts) + 1))})
         self.posted.put_nowait(form["channel"])
         return None if self.lose_answers else {"ok": True, "ts": self.posts[-1]["ts"]}
+
+    def _update(self, form):
+        [post] = [post for post in self.posts if post["channel"] == form["channel"] and post["ts"] == form["ts"]]
+        post |= {"text": form["text"], "blocks": json.loads(form["blocks"])}
+        self.updated.put_nowait(post)
+        return {"ok": True}
 
     def add(self, form):
         return self._react(form, "already_reacted", self.eyes.add, (form["channel"], form["timestamp"]) in self.eyes)

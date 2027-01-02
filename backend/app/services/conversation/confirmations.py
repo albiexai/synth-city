@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import ConversationConfirmation, ConversationLink, ConversationMessage, ConversationPart
@@ -110,7 +110,8 @@ async def cancel_open(db: AsyncSession, link_id: int, *, reason: str, now: datet
 
 
 def request_text(body: str, action: str, target: str) -> str:
-    """The Supervisor's text and the line that the owner answers. The owner sees exactly what is stored."""
+    """The Supervisor's text of a request that can be shown. The action and the target follow it in a part of their own.
+    """
     if not body.strip():
         raise RequestRefused("conversation_body_empty")
     for value, most, code in ((action, limits.ACTION_MAX_CHARS, "conversation_action_invalid"),
@@ -118,11 +119,9 @@ def request_text(body: str, action: str, target: str) -> str:
         # A line break or a hidden character could show the owner something else.
         if not value.strip() or len(value) > most or not value.isprintable():
             raise RequestRefused(code)
-    minutes = limits.CONFIRMATION_MAX_AGE // timedelta(minutes=1)
-    text = f'{body}\n\nReply "yes" within {minutes} minutes to confirm: {action} — {target}'
-    if len(text) > limits.REPLY_MAX_CHARS:
+    if len(body) > limits.REPLY_MAX_CHARS:
         raise RequestRefused("conversation_body_too_long")
-    return text
+    return body
 
 
 async def create_request(
@@ -139,4 +138,9 @@ async def create_request(
     await _cancel(db, link.id, NOT_CLAIMED, reason="newer_request", now=now)
     await guarded_write(db, lambda connection: connection.execute(insert(ConversationConfirmation).values(
         message_id=message.id, state="sending", action=action, target=target, created_at=now)))
+    # The last part shows the action and the target. Its span of the text is empty.
+    part, end = ConversationPart, len(message.body)
+    number = await db.scalar(select(func.max(part.part_no)).where(part.message_id == message.id)) + 1
+    await guarded_write(db, lambda connection: connection.execute(insert(part).values(
+        message_id=message.id, part_no=number, start=end, end=end, state="waiting", created_at=now)))
     return message

@@ -77,5 +77,10 @@ ACCEPTED_YES_PATTERN = r"\s*[Yy][Ee][Ss][.!]?\s*"  # the whole message
 ACTION_MAX_CHARS = 200
 TARGET_MAX_CHARS = 300
 CONFIRMATION_MAX_AGE = timedelta(minutes=10)
+CONFIRMATION_BUTTONS_ON = False  # until the factory reads a click (#3524)
+# The line of a request in the chat follows its stored state, on a best-effort basis.
+REQUEST_LINE_EVERY = timedelta(seconds=5)
+REQUEST_LINE_MAX_AGE = timedelta(days=1)  # an older request keeps its line
+REQUEST_LINE_TRIES = 3
 CLAIM_DEADLINE = timedelta(minutes=30)  # after the "yes"
 RETENTION = timedelta(days=30)  # from the creation of the row

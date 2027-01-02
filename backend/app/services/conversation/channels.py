@@ -6,7 +6,7 @@ from typing import BinaryIO, Literal, Protocol, runtime_checkable
 
 from app.models.database import ConversationLink
 from app.services.conversation.file_types import FileKind
-from app.services.conversation.store import OutboundPart
+from app.services.conversation.store import OutboundPart, RequestView
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,16 @@ class ShowsSeen(Protocol):
 
     async def show_seen(self, link: ConversationLink, external_message_id: str, *, on: bool) -> NotShown | None:
         """Put the sign on this message of the owner, or take it away. None: it is as asked, also from before."""
+
+
+@runtime_checkable
+class ShowsRequest(Protocol):
+    """What an adapter can also have. Without it, a request keeps the words that it was sent with."""
+
+    async def show_request(
+        self, link: ConversationLink, external_message_id: str, request: RequestView,
+    ) -> NotShown | None:
+        """Change the last message of a request to what ``request`` says. None: it says that now."""
 
 
 @dataclass(frozen=True)

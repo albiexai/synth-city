@@ -16,8 +16,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import settings
+from app.services.conversation import limits
 from app.services.conversation.channels import NotShown, Prepared, Refused, Retry, Sent, Unclear
 from app.services.conversation.file_types import FileKind, declared_kind
+from app.services.conversation.store import RequestView
 
 # These libraries write addresses and headers to the log at lower levels.
 for _library in ("httpx", "httpcore"):
@@ -36,6 +38,10 @@ HISTORY_PAGE = 100  # messages
 # The subtypes of a message that a person writes. Each one has the id of its own time.
 _WRITTEN = (None, "file_share", "thread_broadcast", "me_message")
 PART_EVENT = "synth_city_part"
+# A phone shows this text in its notification, and changes it there. So it never has the action or the target (#3524).
+_ASKS = "The Supervisor asks for your decision. Open Slack to read it and to answer."
+_BUTTONS = {"synth_city_confirm": "Confirm", "synth_city_decline": "Do not do it"}
+_OFFERED = {"open": tuple(_BUTTONS), "received": ("synth_city_decline",), "confirmed": ("synth_city_decline",)}
 TOKEN_REFUSED = frozenset({"invalid_auth", "account_inactive", "token_revoked", "not_allowed_token_type"})
 _NOT_ACCEPTED = frozenset({"no_connection", "ratelimited", "rate_limited"})  # Slack has two names for it
 # At an internal or fatal error, a part of the work can be done. An unavailable service does not say what it did.
@@ -98,6 +104,36 @@ def _ts(at: datetime) -> str:
 def _rate_limited(answer: httpx.Response) -> SlackError:
     seconds = answer.headers.get("Retry-After", "")
     return SlackError("ratelimited", float(seconds) if re.fullmatch(r"[0-9]{1,6}", seconds) else None)
+
+
+def _line(request: RequestView, *, buttons: bool) -> str:
+    """What is true now. Only the factory's own words, so Slack can show the time in the owner's zone."""
+    at = request.at and request.at.replace(tzinfo=timezone.utc)
+    time = at and f"<!date^{int(at.timestamp())}^{{time}}|{at:%H:%M} UTC>"
+    if request.status == "open":
+        minutes = limits.CONFIRMATION_MAX_AGE // timedelta(minutes=1)
+        if buttons:
+            return f'Or reply "yes" within {minutes} minutes.'
+        return f'Reply "yes" within {minutes} minutes to confirm.'
+    if request.status == "received":
+        return f"Received at {time}, waiting for your Supervisor"
+    return "No longer open" if request.status == "closed" else f"Confirmed at {time}"
+
+
+def _request_message(request: RequestView) -> dict[str, str]:
+    """The fields of the last message of a request, as it is posted and as it is changed."""
+    buttons = limits.CONFIRMATION_BUTTONS_ON
+    blocks = [
+        # ``plain_text`` without emoji names: no formatting, link or mention changes how these words look.
+        {"type": "section", "text": {
+            "type": "plain_text", "text": f"{request.action} — {request.target}", "emoji": False}},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": _line(request, buttons=buttons)}]},
+    ]
+    if offered := _OFFERED.get(request.status, ()) if buttons else ():
+        blocks.append({"type": "actions", "elements": [
+            {"type": "button", "action_id": action, "value": request.reference,
+             "text": {"type": "plain_text", "text": _BUTTONS[action]}} for action in offered]})
+    return {"text": _ASKS, "blocks": json.dumps(blocks)}
 
 
 def _utc_now() -> datetime:
@@ -189,15 +225,28 @@ class SlackClient:
     async def post_message(self, channel: str, text: str, *, part_key: str,
                            notice: bool = False) -> Sent | Retry | Unclear | Refused:
         """Allow a localized date in a factory notice. Ordinary chat text stays literal."""
-        metadata = {"event_type": PART_EVENT, "event_payload": {"part_key": part_key}}
         plain = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         dates = 0
         if notice:
             plain, dates = _NOTICE_DATE.subn(r"<\1>", plain)
+        return await self._post(channel, part_key, text=plain, mrkdwn="true" if dates else "false")
+
+    async def post_request(self, channel: str, request: RequestView, *, part_key: str) -> Sent | Retry | Unclear | Refused:
+        return await self._post(channel, part_key, **_request_message(request))
+
+    async def update_request(self, channel: str, ts: str, request: RequestView) -> NotShown | None:
+        try:
+            await self._call("chat.update", self._bot_token, channel=channel, ts=ts, **_request_message(request))
+        except SlackError as error:
+            return NotShown(error.code, error.code in _NOT_ACCEPTED | _UNCLEAR, error.after_seconds)
+        return None
+
+    async def _post(self, channel: str, part_key: str, **fields: str) -> Sent | Retry | Unclear | Refused:
+        metadata = {"event_type": PART_EVENT, "event_payload": {"part_key": part_key}}
         try:
             body = await self._call(
-                "chat.postMessage", self._bot_token, channel=channel, text=plain, metadata=json.dumps(metadata),
-                mrkdwn="true" if dates else "false", unfurl_links="false", unfurl_media="false")
+                "chat.postMessage", self._bot_token, channel=channel, metadata=json.dumps(metadata),
+                unfurl_links="false", unfurl_media="false", **fields)
         except SlackError as error:
             return _meaning(error)
         sent_at = _time_of(body.get("ts"))
