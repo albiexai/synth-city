@@ -29,6 +29,7 @@ from .operations import router as operations_router
 from .installation import router as installation_router
 from .factory import router as factory_router
 from .factory_setup import router as factory_setup_router
+from .factory_setup_proposals import router as setup_proposals_router
 from .factory_supervisor import router as factory_supervisor_router
 from . import supervisor_sessions
 from .github_coordination import router as github_coordination_router
@@ -114,6 +115,7 @@ router.include_router(operations_router)
 router.include_router(installation_router, dependencies=ROUTE_GUARD)
 router.include_router(factory_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(factory_setup_router, dependencies=ROUTE_GUARD)
+router.include_router(setup_proposals_router, dependencies=ROUTE_GUARD)
 router.include_router(factory_supervisor_router, prefix="/factory", tags=["Factory"], dependencies=ROUTE_GUARD)
 router.include_router(
     supervisor_sessions.router, prefix="/supervisor-sessions", tags=["Supervisor Sessions"],
