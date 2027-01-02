@@ -28,15 +28,62 @@ _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 _TIMEOUT = 10
 _TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 _ANSWER_LIMIT = 4 * 1024 * 1024
+_ERROR_LIMIT = 64 * 1024
 _UNPROVED = "The listener is not a proved controller of this installation. Check the controller and its port."
+
+# Only fixed protocol codes can leave a refusal body. Other text can contain credentials.
+SAFE_ERROR_MESSAGES = {
+    "admin_required": "Sign in as an admin.",
+    "signin_required": "Sign in to continue.",
+    "user_session_invalid": "The signing-in session ended.",
+    "local_session_requires_local_request": "Run this command on the factory's computer.",
+    "setup_admin_session_required": "Setup needs a live admin session.",
+    "setup_busy": "Another setup is running. Wait for it to finish.",
+    "setup_not_found": "This setup is unavailable.",
+    "setup_plan_changed": "The setup plan changed. Preview it again.",
+    "setup_accept_failed": "Setup could not record acceptance. Check its state and preview again.",
+    "setup_preflight_blocked": "A setup check is blocked or unknown. Preview again.",
+    "setup_preflight_failed": "Setup checks could not finish. Preview again.",
+    "setup_dedicated_unsupported": "Use Add a repository in the factory instead.",
+    "setup_checkout_changed": "The checkout changed. Preview again.",
+    "setup_repository_changed": "The repository or branch changed. Preview again.",
+    "setup_labels_changed": "The repository labels changed. Preview again.",
+    "setup_offline": "Run setup on the online factory.",
+    "setup_prepare_failed": "Preparation could not finish. Check the checkout and preview again.",
+    "setup_factory_supervisor_present": "Review the inherited Supervisor binding before setup.",
+    "setup_inherited_supervisor": "Review the inherited Supervisor binding before setup.",
+    "setup_provenance_changed": "Setup history changed. Preview again.",
+    "setup_provenance_conflict": "Setup history conflicts with the current records. Review it before setup.",
+    "setup_team_conflict": "The team conflicts with the approved plan. Review the team and preview again.",
+    "setup_scope_conflict": "The repository scope conflicts with the approved plan. Review it before setup.",
+    "setup_other_supervisor": "The team has another Supervisor. Review its binding.",
+    "team_has_other_supervisor": "The team has another Supervisor. Review its binding.",
+    "setup_team_step_failed": "The team setup step could not finish. Preview again.",
+    "setup_owner_changed": "The approving session or owner changed. Sign in and preview again.",
+    "setup_codex_trust_required": "Review Codex folder trust and the Supervisor permission mode.",
+    "setup_supervisor_changed": "The Supervisor changed. Preview again.",
+    "setup_supervisor_mode_changed": "The Supervisor permission mode changed. Preview again.",
+    "setup_supervisor_worktree_changed": "The Supervisor worktree changed. Preview again.",
+    "setup_supervisor_provenance_failed": "The Supervisor record could not be verified. Review setup history.",
+    "setup_supervisor_starting": "The Supervisor is starting. Review its state.",
+    "setup_supervisor_stopping": "The Supervisor is stopping. Review its state.",
+    "setup_supervisor_lost": "The Supervisor session is lost. Review its state.",
+    "setup_supervisor_uncertain": "The Supervisor state is uncertain. Review its state.",
+    "setup_supervisor_failed": "The Supervisor step could not finish. Review its state.",
+    "setup_run_failed": "Setup stopped. Review its state and preview again.",
+    "plan_conflict": "The launch plan changed. Review it before starting agents.",
+}
 
 
 class LocalSessionError(Exception):
     """A safe message for the terminal. Never includes a response body or credential."""
 
-    def __init__(self, message: str, *, status: int | None = None):
+    def __init__(self, message: str, *, status: int | None = None, code: str | None = None,
+                 proven_non_write: bool = False):
         super().__init__(message)
         self.status = status
+        self.code = code
+        self.proven_non_write = proven_non_write
 
 
 async def _local_instance(settings) -> UUID:
@@ -138,6 +185,20 @@ def _prove_peer(connection: http.client.HTTPConnection) -> None:
     _prove_sockets(row for row in _socket_rows() if row[2] == "01" and row[0] in peers and row[1] in own)
 
 
+def _refusal_code(response: http.client.HTTPResponse) -> tuple[str | None, bool]:
+    try:
+        data = response.read(_ERROR_LIMIT + 1)
+        answer = json.loads(data) if len(data) <= _ERROR_LIMIT else None
+        detail = answer.get("detail") if isinstance(answer, dict) else None
+        code = detail.get("code") if isinstance(detail, dict) else detail
+        if isinstance(code, str) and code in SAFE_ERROR_MESSAGES:
+            non_write = code == "plan_conflict" and isinstance(detail, dict) and detail.get("proven_non_write") is True
+            return code, non_write
+    except (OSError, http.client.HTTPException, ValueError, RecursionError, TypeError):
+        pass
+    return None, False
+
+
 def _exchange(connection: http.client.HTTPConnection, method: str, path: str, *, body=None, token=None):
     headers = {"Accept": "application/json"}
     if token is not None:
@@ -150,8 +211,10 @@ def _exchange(connection: http.client.HTTPConnection, method: str, path: str, *,
         connection.request(method, path, body=data, headers=headers)
         with connection.getresponse() as response:
             if not 200 <= response.status < 300:
-                raise LocalSessionError(f"The controller refused the request (HTTP {response.status}).",
-                                        status=response.status)
+                code, non_write = _refusal_code(response)
+                message = SAFE_ERROR_MESSAGES[code] if code else "The controller refused the request."
+                raise LocalSessionError(f"{message} (HTTP {response.status})", status=response.status,
+                                        code=code, proven_non_write=non_write)
             answer = response.read(_ANSWER_LIMIT + 1)
             if len(answer) > _ANSWER_LIMIT:
                 raise LocalSessionError("The controller's answer is too large.")
@@ -200,13 +263,20 @@ class LocalSession:
         finally:
             connection.close()
 
-    def request(self, method: str, path: str, *, json=None):
+    def request(self, method: str, path: str, *, json=None, timeout: float = _TIMEOUT):
         """Send a request to an API path (without the API prefix). Return its decoded JSON."""
         if self._token is None:
             raise LocalSessionError("The local session has ended.")
         if not path.startswith("/") or path.startswith("//"):
             raise LocalSessionError("The request needs a local API path.")
         with self._checked_connection() as connection:
+            # Keep the short proof limit. Only the authenticated exchange gets the longer limit.
+            if connection.sock is None:
+                raise LocalSessionError(_UNPROVED)
+            try:
+                connection.sock.settimeout(timeout)
+            except (OSError, ValueError):
+                raise LocalSessionError(_UNPROVED) from None
             return _exchange(connection, method, self._prefix + path, body=json, token=self._token)
 
     def _sign_in(self, settings) -> None:
@@ -241,7 +311,8 @@ def _check_layout() -> None:
 
     found = load_layout()
     if found.layout.mode == "dedicated":
-        raise LocalSessionError("The setup command is unavailable in Dedicated mode. Use Add a repository on the web page.")
+        raise LocalSessionError("The setup command is unavailable in Dedicated mode. Use Add a repository on the web page.",
+                                code="setup_dedicated_unsupported")
     if found.errors:
         raise LocalSessionError("The factory's installation layout cannot be checked. Check it before continuing.")
 

@@ -18,6 +18,12 @@ case "${1:-}" in
     cd "$ROOT/backend"
     exec "$ROOT/backend/venv/bin/python" -m app.cli.sign_in "$@"
     ;;
+  setup)
+    shift
+    export SYNTH_CITY_SETUP_WORKDIR="$PWD"
+    cd "$ROOT/backend"
+    exec "$ROOT/backend/venv/bin/python" -m app.cli.setup "$@"
+    ;;
   agent-mail)
     shift
     # The agent user runs this; outside backend/ it never reads the controller's protected .env (--url is required).
@@ -34,6 +40,7 @@ case "${1:-}" in
   -h|--help)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
       '       synth-city sign-in [--port N | --end-all]' \
+      '       synth-city setup [--repo OWNER/NAME] [--harness HARNESS] [--builders N] [--path DIR] [--team NAME] [--dry-run]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
       '       synth-city dependencies before-upgrade [--json]' \
@@ -42,6 +49,7 @@ case "${1:-}" in
   *)
     printf '%s\n' 'Usage: synth-city doctor [--json] [--scope N]' \
       '       synth-city sign-in [--port N | --end-all]' \
+      '       synth-city setup [--repo OWNER/NAME] [--harness HARNESS] [--builders N] [--path DIR] [--team NAME] [--dry-run]' \
       '       synth-city agent-mail apply <harness> --url URL' \
       '       synth-city upgrade-check [--json] [--database PATH] [--env-file PATH]' \
       '       synth-city dependencies before-upgrade [--json]' \

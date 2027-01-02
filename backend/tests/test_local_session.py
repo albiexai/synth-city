@@ -47,7 +47,7 @@ def listener(monkeypatch):
                 value = {"session_token": TOKEN, "detail": CODE}
                 self.answer(state["complete_status"], value, malformed=state["malformed"])
             elif self.path.endswith("/example") and state["request_status"] != 204:
-                self.answer(state["request_status"], {"detail": TOKEN, "code": CODE})
+                self.answer(state["request_status"], {"detail": state.get("request_detail", TOKEN), "code": CODE})
             else:
                 self.answer(204, None)
 
@@ -198,6 +198,7 @@ def test_no_secret_in_output_failure_args_or_environment(listener, monkeypatch, 
 
     def safe_error(error):
         assert all(secret not in str(error) and secret not in repr(error) for secret in (CODE, TOKEN))
+        assert error.code is None
         assert error.__context__ is None
 
     if status == "active":
@@ -220,6 +221,33 @@ def test_no_secret_in_output_failure_args_or_environment(listener, monkeypatch, 
         safe_error(error.value)
         assert len(calls) == 2  # no second redemption, and no redirect
     no_disclosure()
+
+
+@pytest.mark.parametrize(("detail", "code", "non_write"), [
+    ("setup_plan_changed", "setup_plan_changed", False),
+    ({"code": "setup_plan_changed", "message": TOKEN}, "setup_plan_changed", False),
+    ({"code": "plan_conflict", "proven_non_write": True, "message": TOKEN}, "plan_conflict", True),
+    ({"code": "plan_conflict", "proven_non_write": False}, "plan_conflict", False),
+])
+def test_safe_refusal_code_and_long_request_limit(listener, monkeypatch, detail, code, non_write):
+    calls, state, _ = listener
+    state.update(request_status=409, request_detail=detail)
+    monkeypatch.setattr(local, "_controller_process", lambda pid: pid == os.getpid())
+    timeouts = []
+    exchange = local._exchange
+
+    def observe(connection, method, path, **options):
+        timeouts.append((path, connection.sock.gettimeout()))
+        return exchange(connection, method, path, **options)
+
+    monkeypatch.setattr(local, "_exchange", observe)
+    with local.local_session() as session, pytest.raises(local.LocalSessionError) as error:
+        session.request("POST", "/example", json={}, timeout=120)
+    assert error.value.code == code and error.value.status == 409
+    assert error.value.proven_non_write is non_write
+    assert TOKEN not in str(error.value) and CODE not in str(error.value)
+    assert [timeout for _, timeout in timeouts] == [10, 10, 10, 120, 10, 10]
+    assert calls[-1][0].endswith("/auth/sign-out")
 
 
 @pytest.mark.parametrize("cause", ["another listener", "instance mismatch", "database changed"])
