@@ -3,6 +3,8 @@
 
 import json
 import subprocess
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -10,10 +12,18 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.config import settings
-from app.services.factory_setup import preflight as service
+from app.main import app
+from app.models.database import AgentTeamPreset
+from app.services.agent_team_service import agent_team_service
+from app.services.factory_setup import preflight as service, team
 from app.services.factory_setup.contracts import FirstSupervisor, SetupRequest, SupervisorWorktree
+from app.services.factory_setup.plan import build_plan
 from app.services.installation.layout import load_layout
+from app.services.principal import Principal
+from app.services.user_sessions import USER_SESSION_HEADER, resolve_session_identity
 from tests.agent_teams.test_github_verification_service import db as db
+from tests.auth_clients import admin
+from tests.test_factory_setup_team import accept_and_prepare
 
 
 LABELS = ["Albiex-Synth-City-Ready", "ALBIEX-SYNTH-CITY-DESIGN"]
@@ -64,10 +74,10 @@ def scenario(tmp_path, monkeypatch):
     return root, layout, remote, lookup, resolve
 
 
-async def inspect(db, scenario, **changes):
+async def inspect(db, scenario, *, owner_user_id=1, **changes):
     _, _, client, lookup, resolver = scenario
     request = SetupRequest(repo_owner="example", repo_name="project", harness="codex-cli", **changes)
-    return await service.inspect_setup(db, request, owner_user_id=1, provenance_lookup=lookup,
+    return await service.inspect_setup(db, request, owner_user_id=owner_user_id, provenance_lookup=lookup,
                                        supervisor_resolver=resolver, client=client)
 
 
@@ -137,9 +147,23 @@ async def test_missing_explicit_path_blocks(db, scenario):
 
 
 @pytest.mark.asyncio
-async def test_existing_labels_and_checkout_resolve_exact_facts(db, scenario):
+@pytest.mark.parametrize("delete_team", [False, True])
+async def test_existing_labels_and_checkout_resolve_exact_facts(db, scenario, monkeypatch, tmp_path, delete_team):
+    async with admin(app, db) as caller:
+        resolved = await resolve_session_identity(db, caller.headers[USER_SESSION_HEADER], datetime.now(timezone.utc), touch=False)
+        principal = Principal(resolved.user.id, "admin", "session", "api", session_id=resolved.session_id,
+                              sign_in_method=resolved.method)
+        await db.commit()
+    if delete_team:
+        home = Path.home()
+        root = home / tmp_path.name
+        root.mkdir()
+        monkeypatch.setattr(settings, "setup_checkout_root", str(root))
+        monkeypatch.setattr(service, "factory_home", lambda: home)
+        monkeypatch.setattr(agent_team_service, "_provision_slot_workspace_trust", AsyncMock())
+        scenario = (root, *scenario[1:])
     path = checkout(scenario)
-    result = await inspect(db, scenario)
+    result = await inspect(db, scenario, owner_user_id=principal.user_id)
     assert result.status == "ready"
     facts = result.facts
     assert (facts.repo_owner, facts.repo_name, facts.repository_id) == ("Example", "Project", 134)
@@ -149,7 +173,26 @@ async def test_existing_labels_and_checkout_resolve_exact_facts(db, scenario):
     assert facts.dispatch_label.name == LABELS[0]
     assert facts.design_label.name == LABELS[1]
     assert not facts.dispatch_label.create and not facts.design_label.create
-    scenario[3].assert_awaited_once_with(owner_user_id=1, repository_id=134, team_name="Project", checkout_path=str(path))
+    scenario[3].assert_awaited_once_with(owner_user_id=principal.user_id, repository_id=134,
+                                         team_name="Project", checkout_path=str(path))
+    if delete_team:
+        request = SetupRequest(repo_owner="example", repo_name="project", harness="codex-cli")
+        plan = build_plan(request, facts)
+        setup_id = await accept_and_prepare(db, plan, principal)
+        record = await team.apply_team_step(db, plan, setup_id, principal, "team", client=scenario[2])
+        await agent_team_service.delete_preset(db, record.team_id)
+        assert await db.get(AgentTeamPreset, record.team_id) is None
+
+        real_lookup = (*scenario[:3], partial(team.lookup_provenance, db), scenario[4])
+        conflict = await inspect(db, real_lookup, owner_user_id=principal.user_id)
+        assert conflict.status == "blocked"
+        assert conflict.checks["provenance"] == service.Check(
+            "blocked", "setup_provenance_conflict", "Select a new team name.")
+        assert conflict.facts is None
+        renamed = await inspect(db, real_lookup, owner_user_id=principal.user_id, team_name="New Project")
+        assert renamed.status == "ready"
+        assert renamed.facts.reused_records == ()
+        assert await db.get(AgentTeamPreset, record.team_id) is None
 
 
 @pytest.mark.asyncio
@@ -175,18 +218,25 @@ async def test_live_supervisor_mode_stays_within_current_limit(db, scenario, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("probe,check", [("label_timeout", "dispatch_label"), ("label_none", "dispatch_label"),
-                                         ("repository_none", "repository")])
+                                         ("repository_none", "repository"), ("lookup_timeout", "provenance"),
+                                         ("other_team_error", "provenance")])
 async def test_unknown_observation_never_produces_facts(db, scenario, probe, check):
     checkout(scenario)
     if probe == "label_timeout":
         scenario[2].list_repo_labels.side_effect = TimeoutError
     elif probe == "label_none":
         scenario[2].list_repo_labels.return_value = None
-    else:
+    elif probe == "repository_none":
         scenario[2].get_repository.return_value = None
+    elif probe == "lookup_timeout":
+        scenario[3].side_effect = TimeoutError
+    else:
+        scenario[3].side_effect = team.SetupTeamError("setup_team_conflict")
     result = await inspect(db, scenario)
     assert result.status == "unknown"
     assert result.checks[check].status == "unknown"
+    if check == "provenance":
+        assert result.checks[check] == service.Check("unknown", "setup_provenance_unknown", "Review setup history and preview again.")
     assert result.facts is None
 
 
