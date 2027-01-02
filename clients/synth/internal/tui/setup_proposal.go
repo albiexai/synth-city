@@ -1,13 +1,17 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"sync/atomic"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/term"
 	"synth.local/client/internal/factory"
 )
 
@@ -24,7 +28,8 @@ type proposalView struct {
 	row                              factory.SetupProposal
 	preview                          factory.SetupProposalPreview
 	busy, message, setupID, progress string
-	page, seen, width, height        int
+	page                             int
+	frame                            *proposalFrame
 }
 
 type proposalResult struct {
@@ -38,10 +43,7 @@ type proposalResult struct {
 
 func (m *model) openProposal() tea.Cmd {
 	a := m.supervisor
-	if a.offer == nil || a.busy {
-		return nil
-	}
-	if _, ok := m.client.(setupProposals); !ok {
+	if _, ok := m.client.(setupProposals); !ok || a.offer == nil || a.busy {
 		return nil
 	}
 	a.proposal = &proposalView{row: *a.offer}
@@ -57,7 +59,13 @@ func (m *model) proposalCall(kind string) tea.Cmd {
 	if !ok || p.busy != "" {
 		return nil
 	}
-	p.busy = kind
+	p.busy, p.frame = kind, nil
+	if kind == "approve" || kind == "decline" {
+		if m.proposalAttempts == nil {
+			m.proposalAttempts = map[string]bool{}
+		}
+		m.proposalAttempts[p.row.ID] = true
+	}
 	row, hash, setupID, ctx := p.row, p.preview.Hash, p.setupID, m.ctx
 	return func() tea.Msg {
 		msg := proposalResult{panel: a, view: p, kind: kind}
@@ -102,20 +110,24 @@ func (m *model) receiveProposal(msg proposalResult) tea.Cmd {
 		return nil
 	}
 	p := a.proposal
-	p.busy = ""
+	p.busy, p.page, p.frame = "", 0, nil
 	switch msg.kind {
 	case "preview":
-		p.preview, p.page, p.seen = msg.preview, 0, 0
+		p.preview = msg.preview
 		if msg.err != nil {
 			p.message = proposalFailure(msg.err)
 		}
-	case "approve", "recover":
+	case "approve", "decline", "recover":
 		p.preview.Ready = false
+		if msg.kind == "decline" && msg.err == nil {
+			p.message = "Proposal declined."
+			return nil
+		}
 		if msg.err == nil && msg.id != "" {
 			p.setupID = msg.id
 			return m.proposalCall("progress")
 		}
-		if msg.kind == "approve" {
+		if msg.kind != "recover" {
 			if definiteProposalRefusal(msg.err) {
 				delete(m.proposalAttempts, p.row.ID)
 				p.message = proposalFailure(msg.err)
@@ -123,7 +135,7 @@ func (m *model) receiveProposal(msg proposalResult) tea.Cmd {
 			}
 			return m.proposalCall("recover")
 		}
-		p.message = "Approval outcome unclear · r reads the accepted ID. Do not approve again."
+		p.message = "Decision outcome unclear · r reads the accepted ID. Do not decide again."
 	case "progress":
 		p.message = "Setup accepted · start members separately after it completes."
 		if msg.err != nil {
@@ -131,18 +143,10 @@ func (m *model) receiveProposal(msg proposalResult) tea.Cmd {
 		} else {
 			p.progress = msg.progress
 		}
-		p.page = 0
-	case "decline":
-		p.preview.Ready = false
-		p.message = "Proposal declined."
-		if msg.err != nil {
-			p.message = proposalFailure(msg.err)
-		}
 	}
 	return nil
 }
 
-// A page is counted only by View, with the same geometry used to draw it.
 func (p *proposalView) lines(width int) []string {
 	text := "Proposal ID: " + p.row.ID
 	switch {
@@ -175,26 +179,70 @@ func (p *proposalView) geometry(width, height int) ([]string, int, bool) {
 	return lines, pages, safe
 }
 
-func (p *proposalView) displayed(width, height int) {
-	if p.width != width || p.height != height {
-		p.page, p.seen = 0, 0
-		p.width, p.height = width, height
-	}
-	_, pages, safe := p.geometry(width, height)
-	p.page = min(p.page, pages-1)
-	if safe && p.preview.Ready && p.busy == "" && p.message == "" && p.setupID == "" && p.page == p.seen {
-		p.seen++
-	}
+// The renderer writes the unique title marker and page in the same output buffer.
+// Acknowledge only a complete successful write at the current terminal size.
+type proposalFrame struct {
+	title         string
+	width, height int
+	shown         atomic.Bool
 }
 
-func (p *proposalView) canApprove(width, height int) bool {
-	_, pages, safe := p.geometry(width, height)
-	return safe && p.width == width && p.height == height && p.preview.Ready && len(p.preview.Hash) == 64 && p.preview.Text != "" && p.busy == "" && p.message == "" && p.setupID == "" && p.page == pages-1 && p.seen == pages
+type proposalOutput struct {
+	io.Writer
+	next    uint64
+	pending atomic.Pointer[proposalFrame]
+}
+
+func (o *proposalOutput) sameSize(w, h int) bool {
+	if file, ok := o.Writer.(term.File); ok {
+		width, height, err := term.GetSize(file.Fd())
+		return err == nil && width == w && height == h
+	}
+	return true
+}
+
+func (o *proposalOutput) Write(b []byte) (int, error) {
+	f := o.pending.Load()
+	n, err := o.Writer.Write(b)
+	if f != nil && err == nil && n == len(b) && bytes.Contains(b, []byte(ansi.SetWindowTitle(f.title))) && o.sameSize(f.width, f.height) {
+		f.shown.Store(true)
+	}
+	return n, err
+}
+
+// Keep the terminal file interface for Bubble Tea's resize and tty handling.
+type proposalTerminal struct {
+	term.File
+	output *proposalOutput
+}
+
+func (t proposalTerminal) Write(b []byte) (int, error) { return t.output.Write(b) }
+
+func (m *model) proposalTitle() string {
+	a, out := m.supervisor, m.proposalOutput
+	if a == nil || a.proposal == nil || out == nil {
+		return ""
+	}
+	p := a.proposal
+	if a.form != nil || a.prompt != "" || m.quitAsk || m.signIn != nil || p.busy != "" {
+		p.frame = nil
+		return ""
+	}
+	if p.frame == nil {
+		out.next++
+		p.frame = &proposalFrame{title: fmt.Sprintf("Synth · setup proposal · %d", out.next), width: m.width, height: m.height}
+		out.pending.Store(p.frame)
+	}
+	return p.frame.title
+}
+
+func (p *proposalView) canApprove(pages int) bool {
+	return p.preview.Ready && len(p.preview.Hash) == 64 && p.preview.Text != "" && p.busy == "" && p.message == "" && p.setupID == "" && p.page == pages-1
 }
 
 func (m *model) proposalKey(key string) tea.Cmd {
 	p := m.supervisor.proposal
-	if key == "esc" && p.busy != "approve" && p.busy != "recover" {
+	if key == "esc" && p.busy != "approve" && p.busy != "decline" && p.busy != "recover" {
 		m.supervisor.proposal = nil
 		return nil
 	}
@@ -202,19 +250,17 @@ func (m *model) proposalKey(key string) tea.Cmd {
 		return nil
 	}
 	_, pages, safe := p.geometry(m.width, m.height)
+	f := p.frame
+	shown := safe && f != nil && f.shown.Load() && f.width == m.width && f.height == m.height && m.proposalOutput.sameSize(m.width, m.height)
 	switch key {
-	case "pgdown":
-		if safe && (!p.preview.Ready || p.page < p.seen) {
-			p.page = min(p.page+1, pages-1)
+	case "pgdown", "pgup":
+		if shown && key == "pgdown" && p.page < pages-1 {
+			p.page, p.frame = p.page+1, nil
+		} else if shown && key == "pgup" && p.page > 0 {
+			p.page, p.frame = p.page-1, nil
 		}
-	case "pgup":
-		p.page = max(0, p.page-1)
 	case "A":
-		if m.supervisor.cancel == nil && !m.supervisor.busy && !m.proposalAttempts[p.row.ID] && p.canApprove(m.width, m.height) {
-			if m.proposalAttempts == nil {
-				m.proposalAttempts = map[string]bool{}
-			}
-			m.proposalAttempts[p.row.ID] = true
+		if shown && m.supervisor.cancel == nil && !m.supervisor.busy && !m.proposalAttempts[p.row.ID] && p.canApprove(pages) {
 			return m.proposalCall("approve")
 		}
 	case "D":
@@ -250,17 +296,15 @@ func renderSetupProposal(s screen, p ink) string {
 	for len(lines) < h-1 {
 		lines = append(lines, "")
 	}
-	hints := "PgUp/PgDn pages  Esc back"
-	if v.busy == "approve" || v.busy == "recover" {
+	hints := "PgDn next  PgUp back  D decline  Esc close"
+	if v.busy == "approve" || v.busy == "decline" || v.busy == "recover" {
 		hints = "Wait for the result"
 	} else if v.busy != "" {
 		hints = "Esc back"
 	} else if v.setupID != "" || v.message != "" {
 		hints = "r read again  Esc back"
-	} else if s.supervisor.cancel == nil && !s.supervisor.busy && v.canApprove(w, h) {
+	} else if safe && s.supervisor.cancel == nil && !s.supervisor.busy && v.canApprove(pages) {
 		hints = "A approve  D decline  PgUp back  Esc close"
-	} else if v.preview.Text != "" {
-		hints = "PgDn next  PgUp back  D decline  Esc close"
 	}
 	return strings.Join(append(lines, commandBar(p, hints, w)), "\n")
 }

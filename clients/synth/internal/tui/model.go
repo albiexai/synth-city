@@ -184,6 +184,7 @@ type model struct {
 	inbox                *inboxPanel
 	supervisor           *supervisorPanel
 	proposalAttempts     map[string]bool
+	proposalOutput       *proposalOutput
 	openTerminal         func(context.Context, factory.AgentPane, bool) (agentterm.Stream, error)
 	teamName             string
 	host                 string
@@ -948,7 +949,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.versions = msg
 	case tea.WindowSizeMsg:
 		if a := m.supervisor; a != nil && a.proposal != nil && (m.width != msg.Width || m.height != msg.Height) {
-			a.proposal.page, a.proposal.seen = 0, 0
+			a.proposal.page, a.proposal.frame = 0, nil
 		}
 		m.width, m.height = msg.Width, msg.Height
 		if m.issue != nil {
@@ -1237,13 +1238,11 @@ func (m *model) screen(now time.Time) screen {
 func (m *model) View() tea.View {
 	v := tea.NewView(m.view())
 	v.AltScreen = true
+	v.WindowTitle = m.proposalTitle()
 	return v
 }
 
 func (m *model) view() string {
-	if a := m.supervisor; a != nil && a.proposal != nil && a.form == nil && a.prompt == "" && !m.quitAsk && m.signIn == nil {
-		a.proposal.displayed(m.width, m.height)
-	}
 	return render(m.screen(time.Now()))
 }
 

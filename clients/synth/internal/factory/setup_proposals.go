@@ -29,6 +29,13 @@ func (c *Client) setupCall(ctx context.Context, method, path string, body []byte
 	return c.send(ctx, call{method: method, path: path, body: body, sessionOnly: true})
 }
 
+func (c *Client) proposalCall(ctx context.Context, method, id, suffix string, body []byte) (json.RawMessage, int, error) {
+	if !setupID.MatchString(id) {
+		return nil, 0, schema("proposal ID")
+	}
+	return c.setupCall(ctx, method, setupProposalsPath+"/"+id+suffix, body)
+}
+
 func (c *Client) SetupProposals(ctx context.Context) ([]SetupProposal, error) {
 	raw, _, err := c.setupCall(ctx, http.MethodGet, setupProposalsPath, nil)
 	if err != nil {
@@ -100,10 +107,7 @@ func checkProposalPlan(p map[string]any, row SetupProposal) {
 	binding := asObject(p["supervisor"])
 	setupFields(binding, "purpose actor_id session_id source_team_id expected_binding_version expected_team_context_key")
 	count(binding["expected_binding_version"])
-	if requiredString(binding["expected_team_context_key"]) == "" {
-		reject()
-	}
-	if binding["purpose"] != "bind_supervisor" || positiveID(binding["actor_id"]) != row.ActorID || positiveID(binding["session_id"]) != row.SessionID || positiveID(binding["source_team_id"]) != row.TeamID {
+	if requiredString(binding["expected_team_context_key"]) == "" || binding["purpose"] != "bind_supervisor" || positiveID(binding["actor_id"]) != row.ActorID || positiveID(binding["session_id"]) != row.SessionID || positiveID(binding["source_team_id"]) != row.TeamID {
 		reject()
 	}
 	scope := asObject(p["scope"])
@@ -142,10 +146,7 @@ func setupText(value any) string {
 }
 
 func (c *Client) PreviewSetupProposal(ctx context.Context, row SetupProposal) (v SetupProposalPreview, err error) {
-	if !setupID.MatchString(row.ID) {
-		return v, schema("proposal ID")
-	}
-	raw, _, err := c.setupCall(ctx, http.MethodPost, setupProposalsPath+"/"+row.ID+"/preview", nil)
+	raw, _, err := c.proposalCall(ctx, http.MethodPost, row.ID, "/preview", nil)
 	if err != nil {
 		return v, err
 	}
@@ -185,22 +186,19 @@ func (c *Client) PreviewSetupProposal(ctx context.Context, row SetupProposal) (v
 }
 
 func (c *Client) ApproveSetupProposal(ctx context.Context, id, hash string) (string, error) {
-	if !setupID.MatchString(id) || !setupHash.MatchString(hash) {
+	if !setupHash.MatchString(hash) {
 		return "", schema("setup approval")
 	}
 	body, _ := json.Marshal(map[string]string{"plan_hash": hash})
-	raw, status, err := c.setupCall(ctx, http.MethodPost, setupProposalsPath+"/"+id+"/approve", body)
+	raw, status, err := c.proposalCall(ctx, http.MethodPost, id, "/approve", body)
 	if err != nil {
 		return "", err
 	}
-	var result struct {
-		ID     string `json:"setup_id"`
-		Status string `json:"status"`
-	}
-	if status != http.StatusAccepted || json.Unmarshal(raw, &result) != nil || result.Status != "running" || !setupID.MatchString(result.ID) {
+	var result proposalState
+	if status != http.StatusAccepted || json.Unmarshal(raw, &result) != nil || result.Status != "running" || !setupID.MatchString(result.SetupID) {
 		return "", schema("setup acceptance")
 	}
-	return result.ID, nil
+	return result.SetupID, nil
 }
 
 type proposalState struct {
@@ -210,10 +208,7 @@ type proposalState struct {
 }
 
 func (c *Client) AcceptedSetup(ctx context.Context, id string) (string, error) {
-	if !setupID.MatchString(id) {
-		return "", schema("proposal ID")
-	}
-	raw, _, err := c.setupCall(ctx, http.MethodGet, setupProposalsPath+"/"+id, nil)
+	raw, _, err := c.proposalCall(ctx, http.MethodGet, id, "", nil)
 	if err != nil {
 		return "", err
 	}
@@ -231,10 +226,7 @@ func (c *Client) AcceptedSetup(ctx context.Context, id string) (string, error) {
 }
 
 func (c *Client) DeclineSetupProposal(ctx context.Context, id string) error {
-	if !setupID.MatchString(id) {
-		return schema("proposal ID")
-	}
-	raw, _, err := c.setupCall(ctx, http.MethodPost, setupProposalsPath+"/"+id+"/decline", nil)
+	raw, _, err := c.proposalCall(ctx, http.MethodPost, id, "/decline", nil)
 	if err != nil {
 		return err
 	}

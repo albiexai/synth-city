@@ -16,9 +16,7 @@ const proposalFixtureHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const proposalFixture = `{"status":"ready","checks":{"repository":{"status":"ready","code":"repository_ready","remedy":"No action required."}},"deferred":[],"plan_hash":"` + proposalFixtureHash + `","plan":{"format_version":1,"owner_user_id":3,"repo_owner":"Example","repo_name":"Project","repository_id":10,"checkout":{"path":"/home/fixture/\u001b[2J\u202eproject","clone":true,"existing":null},"base_branch":"main","base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dispatch_label":{"name":"ready","create":true},"design_label":{"name":"design","create":false},"supervisor":{"purpose":"bind_supervisor","actor_id":7,"session_id":8,"source_team_id":9,"expected_binding_version":0,"expected_team_context_key":"team-key"},"reused_records":[],"computer_changes":[],"team_name":"New team","harness":"codex-cli","roster":[{"display_name":"Leader","role":"Leader"},{"display_name":"Builder 1","role":"Worker"},{"display_name":"Reviewer","role":"verifier"}],"autonomy_enabled":false,"scope":{"merge_policy":"human","enabled":false,"github_auth_mode":"ambient","max_approval_rounds":3,"max_concurrent_dispatched":1,"max_verification_retries":1,"max_auto_merges_per_day":0,"max_build_parallelism":1,"builds_out_of_tree":false,"dispatch_label":"ready","design_label":"design"}}}`
 
 func TestSetupProposalSessionOnlyAndExactContract(t *testing.T) {
-	calls := 0
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		calls++
 		if r.Header.Get(sessionHeader) != "fake-session" || r.Header.Get(operatorHeader) != "" {
 			t.Error("proposal request did not use only the stored user session")
 		}
@@ -47,8 +45,8 @@ func TestSetupProposalSessionOnlyAndExactContract(t *testing.T) {
 	})
 	c.sessions = FileSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
 	c.credential = fixedCredential(operatorHeader, "fake-operator")
-	if _, err := c.SetupProposals(t.Context()); !errors.Is(err, ErrSignInNeeded) || calls != 0 {
-		t.Fatalf("no-session proposal request: %v, %d calls", err, calls)
+	if _, err := c.SetupProposals(t.Context()); !errors.Is(err, ErrSignInNeeded) {
+		t.Fatalf("no-session proposal request: %v", err)
 	}
 	signedIn(t, c)
 	c.credential = fixedCredential(operatorHeader, "fake-operator")

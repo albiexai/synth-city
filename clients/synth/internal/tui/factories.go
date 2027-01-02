@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -10,16 +11,25 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/term"
 
 	"synth.local/client/internal/factory"
 )
 
 // Watch gives each board its own lifetime, including all pending reads.
-func Watch(ctx context.Context, c *factory.Client, q factory.Query, follow int64, interval time.Duration, name, version string, explicit bool, opts ...tea.ProgramOption) error {
+func Watch(ctx context.Context, c *factory.Client, q factory.Query, follow int64, interval time.Duration, name, version string, explicit bool, out io.Writer, opts ...tea.ProgramOption) error {
 	pick := !explicit && follow == 0
 	first := true
 	run := func(ctx context.Context, m tea.Model) error {
-		_, err := tea.NewProgram(m, append(opts, tea.WithContext(ctx))...).Run()
+		writer := out
+		if board, ok := m.(*model); ok {
+			observer := &proposalOutput{Writer: out}
+			board.proposalOutput, writer = observer, observer
+			if file, ok := out.(term.File); ok {
+				writer = proposalTerminal{file, observer}
+			}
+		}
+		_, err := tea.NewProgram(m, append(opts, tea.WithContext(ctx), tea.WithOutput(writer))...).Run()
 		return err
 	}
 	for {
