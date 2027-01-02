@@ -58,7 +58,7 @@ def disks(tmp_path, monkeypatch):
     monkeypatch.setattr(host_disks, "agent_account", lambda *_: "agent")
     monkeypatch.setattr(host_disks, "watched_folders", lambda *_, **__: list(fake.folders))
     monkeypatch.setattr(host_disks, "read_mounts", lambda _: list(fake.mounts))
-    monkeypatch.setattr(host_disks, "agent_views", lambda _: [list(fake.mounts)])
+    monkeypatch.setattr(host_disks, "agent_views", lambda *_: [list(fake.mounts)])
     monkeypatch.setattr(os, "lstat", hang("lstat", os.lstat))
     monkeypatch.setattr(os, "statvfs", hang("statvfs", statvfs))
     fake.disk, fake.folder, fake.read, fake.reader = disk, folder, read, host_reader_process.Reader()
@@ -166,6 +166,14 @@ def test_only_proven_values_are_given(disks, monkeypatch):
         "behind": ("mount_changed", None)}  # the link to it was on a mount that is gone
 
 
+def test_fallback_requires_the_readers_mount_table(disks, monkeypatch):
+    disks.folder(disks.base / "data", "data")
+    monkeypatch.setattr(host_disks, "agent_views", lambda *_: [])
+    assert disks.read()["data"][0] is None
+    monkeypatch.setattr(host_disks, "read_mounts", lambda _: None)
+    assert disks.read()["data"] == ("not_visible", None)
+
+
 # The real process, with a fake disk that hangs at `hangs`. In its first life it can fail as `failure` says.
 CHILD = """
 import os, sys, time
@@ -177,7 +185,7 @@ from app.services import host_disks, host_reader_process as child
 from app.services.host_disks import Folder, Mount
 mounts = [Mount(1, 1, "8:1", "/", "/", "ext4"), Mount(2, 1, "0:9", "/", base + "/hangs", "ext4")]
 host_disks.read_mounts = lambda process: mounts
-host_disks.agent_views = lambda user: [mounts]
+host_disks.agent_views = lambda *args: [mounts]
 host_disks.agent_account = lambda *_: "agent"
 host_disks.watched_folders = lambda found, workspaces, added=(), **_: [Folder("added", Path(path)) for path in [*workspaces, *added]]
 child.load_layout, child.READ_SECONDS, real = lambda: None, 1.0, os.statvfs
@@ -503,6 +511,19 @@ def test_only_wsl_has_a_row_for_the_windows_drive(disks, monkeypatch, wsl, chose
              row.space and row.space.free_files) for row in read] == rows
     # No level of the drive comes from its counts of files, so hold_windows alone decides its holds.
     assert not any(levels_of(row.space) for row in read if str(row.disk.device).startswith("windows:"))
+
+
+def test_windows_drive_is_read_when_the_agent_view_is_unknown(disks, monkeypatch):
+    drive = disks.base / "d"
+    drive.mkdir()
+    disks.mounts.append(Mount(9, 1, "0:50", "/", str(drive), "9p", "D:\\"))
+    disks.folder(disks.base / "data", "data")
+    monkeypatch.setattr(host_reader_process, "load_layout", lambda: SimpleNamespace(layout=SimpleNamespace(wsl=True)))
+    monkeypatch.setattr(host_disks, "agent_views", lambda *_: None)
+
+    linux, windows = disks.reader.read([], windows_drive="D")
+    assert linux.disk.folders[0].reason == "agents_view_unknown" and linux.space is None
+    assert windows.disk.device == "windows:D" and windows.space is not None
 
 
 def test_a_windows_that_does_not_answer_does_not_hold_the_round(disks, monkeypatch):

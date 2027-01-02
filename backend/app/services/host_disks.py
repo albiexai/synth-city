@@ -122,10 +122,18 @@ def _tmux_processes(command: Sequence[str]) -> set[int] | None:
     try:
         answer, rows = run("list-panes", "-a", "-F", "#{pid} #{pane_pid}"), r"(?:[1-9][0-9]* [1-9][0-9]*\n)+"
         if answer.returncode:
+            if answer.returncode != 1 or answer.stdout:
+                return None
             errors = _tmux_errors(answer)  # without the warning that sudo can write first (#3575)
             error = errors[0] if len(errors) == 1 else ""
-            if error.startswith("no server running on ") or (
-                    error.startswith("error connecting to ") and error.endswith("(No such file or directory)")):
+            absent = (re.fullmatch(r"no server running on (/.+)", error)
+                      or re.fullmatch(r"error connecting to (/.+) \(No such file or directory\)", error))
+            if absent:
+                path = absent[1]
+                # A trailing diagnostic or incomplete socket path does not prove absence.
+                if (path.endswith("/") or path != path.rstrip()
+                        or re.search(r"[\x00-\x1f\x7f]| \([^()]*\)(?: |$)", path)):
+                    return None
                 return set()
             if error != "no current target":
                 return None
@@ -142,13 +150,21 @@ def _tmux_processes(command: Sequence[str]) -> set[int] | None:
         return None
 
 
-def agent_views(agent_user: str) -> list[list[Mount]] | None:
-    """The mount tables of the agents, or None when their view is not proven."""
-    teams, supervisors = _tmux_processes(("tmux",)), _tmux_processes(supervisor_tmux_command())
+def agent_views(agent_user: str, found: LayoutResult | None = None) -> list[list[Mount]] | None:
+    """Agent mount tables, None when unproven, or [] when the reader's own view may be used."""
+    teams, supervisors = _tmux_processes(("tmux",)), _tmux_processes(supervisor_tmux_command(found))
     if teams is None or supervisors is None:
         return None
     try:
         uid = pwd.getpwnam(agent_user).pw_uid
+        if not teams and not supervisors:
+            # Native Quick start launches both servers as the controller account. No live view exists yet.
+            if (found is not None and not found.errors and found.layout.mode == "quick_start"
+                    and not found.layout.wsl and uid == os.geteuid()
+                    and pwd.getpwnam(found.layout.controller_user).pw_uid == uid
+                    and pwd.getpwnam(found.layout.agent_user).pw_uid == uid):
+                return []
+            return None
         # A process of another user is not an agent, so its view proves nothing.
         processes = [pid for pid in teams | supervisors if os.stat(Path(_PROC, str(pid))).st_uid == uid]
     except (KeyError, OSError):
