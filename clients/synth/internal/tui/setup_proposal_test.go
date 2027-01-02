@@ -25,6 +25,8 @@ type proposalScript struct {
 	approvedID, approvedHash, recoveredID           string
 	approvals, declines, recoveryReads              int
 	accepted                                        string
+	progress                                        factory.SetupProgress
+	progressReads                                   int
 }
 
 func (r *proposalScript) SetupProposals(context.Context) ([]factory.SetupProposal, error) {
@@ -47,15 +49,17 @@ func (r *proposalScript) AcceptedSetup(_ context.Context, id string) (string, er
 	r.recoveredID = id
 	return r.accepted, r.recoveryErr
 }
-func (r *proposalScript) SetupProgress(context.Context, string) (string, error) {
-	return "Setup completed. Start agents separately.", nil
+func (r *proposalScript) SetupProgress(context.Context, string) (factory.SetupProgress, error) {
+	r.progressReads++
+	return r.progress, nil
 }
 
 func setupProposalModel(t *testing.T) (*model, *proposalScript) {
 	m, base := supervisorModel(t)
 	base.observation = factory.SupervisorObservation{Status: "healthy", ActorID: 7}
 	r := &proposalScript{supervisorScript: base, list: []factory.SetupProposal{{ID: testProposalID, ActorID: 7, SessionID: 8, TeamID: 9, Repository: "Example/Project"}},
-		preview: factory.SetupProposalPreview{Ready: true, Hash: testPlanHash, Text: strings.Repeat("Repository Example/Project · full facts\n", 25) + "last-plan-fact"}}
+		preview:  factory.SetupProposalPreview{Ready: true, Hash: testPlanHash, Summary: "Setup summary: Example/Project", Text: strings.Repeat("Repository Example/Project · full facts\n", 25) + "last-plan-fact"},
+		progress: factory.SetupProgress{Hash: testPlanHash, Status: "completed", Steps: 6, Text: "Setup completed. Start members on Teams. Teams → Autonomy."}}
 	m.client = r
 	m.proposalOutput = &proposalOutput{Writer: io.Discard}
 	m.width, m.height = 80, 9
@@ -90,11 +94,16 @@ func showProposalPages(t *testing.T, m *model) {
 
 func TestProposalApprovalNeedsDifferentKeyAndEveryRenderedPage(t *testing.T) {
 	m, r := setupProposalModel(t)
+	r.preview.Summary += strings.Repeat("\nSummary detail", 8)
 	load := m.key("P", epoch)
 	if load == nil || m.key("A", epoch) != nil {
 		t.Fatal("approved while loading")
 	}
 	m.receiveProposal(load().(proposalResult))
+	first := m.View().Content
+	if !strings.Contains(first, testProposalID) || !strings.Contains(first, testPlanHash) || !strings.Contains(first, "Setup summary") || strings.Contains(first, "full facts") || m.key("A", epoch) != nil {
+		t.Fatal("summary page did not preserve the full review gate")
+	}
 	marker := []byte(ansi.SetWindowTitle(m.View().WindowTitle))
 	for _, writer := range []incompleteOutput{{0, nil}, {len(marker) - 1, nil}, {len(marker), io.ErrShortWrite}} {
 		m.proposalOutput.Writer = writer
@@ -210,9 +219,16 @@ func TestProposalDecisionReadsAcceptedIDWithoutRepeat(t *testing.T) {
 			}
 			reads := r.recoveryReads
 			m.key("esc", epoch)
-			m.receiveProposal(m.key("P", epoch)().(proposalResult))
+			progress := m.receiveProposal(m.key("P", epoch)().(proposalResult))
 			if m.key("A", epoch) != nil || m.key("D", epoch) != nil || r.approvals+r.declines != 1 || reads == 0 || r.recoveryReads != reads+1 || r.recoveredID != testProposalID {
 				t.Fatal("reopened proposal repeated decision or lost its identity")
+			}
+			if key == "A" {
+				r.progress.Hash = strings.Repeat("b", 64)
+				m.receiveProposal(progress().(proposalResult))
+				if !strings.Contains(m.view(), "Cannot read setup progress") || strings.Contains(m.view(), "Setup completed") {
+					t.Fatal("reopened acceptance lost its approved hash")
+				}
 			}
 		})
 	}
@@ -220,7 +236,7 @@ func TestProposalDecisionReadsAcceptedIDWithoutRepeat(t *testing.T) {
 
 func TestProposalRendererDisplaysEveryPageBeforeApproval(t *testing.T) {
 	m, r := setupProposalModel(t)
-	r.preview.Text = strings.Repeat("first-fact\n", 5) + strings.Repeat("second-fact\n", 7) + "FINAL-UNIQUE"
+	r.preview.Text = strings.Repeat("first-fact\n", 6) + strings.Repeat("second-fact\n", 7) + "FINAL-UNIQUE"
 	m.frozen = true
 	m.receiveProposal(m.key("P", epoch)().(proposalResult))
 	screen := &output{}
@@ -229,6 +245,9 @@ func TestProposalRendererDisplaysEveryPageBeforeApproval(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := program.Run(); done <- err }()
 	t.Cleanup(program.Kill)
+	screen.waitFor(t, "Setup summary")
+	time.Sleep(20 * time.Millisecond)
+	program.Send(tea.KeyPressMsg{Code: tea.KeyPgDown})
 	screen.waitFor(t, "first-fact")
 	time.Sleep(20 * time.Millisecond)
 	for range 3 {
@@ -257,11 +276,13 @@ func TestProposalRendererDisplaysEveryPageBeforeApproval(t *testing.T) {
 
 func TestProposalEscapingAndExpiredRefusedStates(t *testing.T) {
 	m, r := setupProposalModel(t)
-	r.preview.Text = "Full plan \x1b]52;c;private\a\u202e" + strings.Repeat("界x", 70) + "last-fact"
+	r.preview.Text = "Full plan \x1b]52;c;private\a\u202e" + strings.Repeat("界x", 70) + "last-fact\n\"future_field\": 9007199254740997"
 	m.receiveProposal(m.key("P", epoch)().(proposalResult))
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	drawProposal(m)
+	m.key("pgdown", epoch)
 	view := drawProposal(m)
-	if strings.ContainsAny(view, "\x1b\u202e\a") || strings.Contains(view, "private") || !strings.Contains(view, "last-fact") {
+	if strings.ContainsAny(view, "\x1b\u202e\a") || strings.Contains(view, "private") || !strings.Contains(view, "last-fact") || !strings.Contains(view, `"future_field": 9007199254740997`) {
 		t.Fatal("untrusted terminal controls or truncated facts")
 	}
 	for _, line := range strings.Split(view, "\n") {
@@ -282,4 +303,72 @@ func TestProposalEscapingAndExpiredRefusedStates(t *testing.T) {
 	if m.key("P", epoch) != nil || m.supervisor.proposal != nil {
 		t.Fatal("proposal escaped restart prompt")
 	}
+}
+
+func TestProposalProgressPollsUntilTerminalWithoutRepeatingDecision(t *testing.T) {
+	for _, status := range []string{"completed", "failed", "interrupted"} {
+		t.Run(status, func(t *testing.T) {
+			m, r := setupProposalModel(t)
+			m.frozen = true
+			m.supervisor.due = time.Time{}
+			r.progress = factory.SetupProgress{Hash: testPlanHash, Status: "running", Steps: 2, Text: "Setup running\nApproval recorded\nRepository prepared"}
+			m.receiveProposal(m.key("P", epoch)().(proposalResult))
+			showProposalPages(t, m)
+			read := m.receiveProposal(m.key("A", epoch)().(proposalResult))
+			m.receiveProposal(read().(proposalResult))
+			p := m.supervisor.proposal
+			if p.due.IsZero() || r.progressReads != 1 || r.approvals != 1 || !strings.Contains(m.view(), "Repository prepared") {
+				t.Fatal("running progress did not schedule a read")
+			}
+			p.due = time.Now().Add(-time.Second)
+			m.schedule(time.Now())
+			if m.wakeAt != p.due {
+				t.Fatal("scheduler does not include accepted setup deadline")
+			}
+			r.progress = factory.SetupProgress{Hash: testPlanHash, Status: status, Steps: 2, Text: "Setup " + status}
+			if status == "completed" {
+				r.progress.Steps = 6
+			}
+			_, cmd := m.Update(m.wakeTicket)
+			if cmd == nil || p.busy != "progress" || m.key("r", epoch) != nil || m.key("A", epoch) != nil {
+				t.Fatal("scheduled read missing or repeated")
+			}
+			m.receiveProposal(cmd().(proposalResult))
+			if !p.due.IsZero() || r.progressReads != 2 || r.approvals != 1 || !strings.Contains(m.view(), "Setup "+status) {
+				t.Fatal("terminal result did not stop polling")
+			}
+		})
+	}
+	t.Run("wrong hash and closure", func(t *testing.T) {
+		m, r := setupProposalModel(t)
+		m.frozen = true
+		m.supervisor.due = time.Time{}
+		r.progress = factory.SetupProgress{Hash: strings.Repeat("b", 64), Status: "completed", Steps: 6, Text: "Setup completed"}
+		m.receiveProposal(m.key("P", epoch)().(proposalResult))
+		showProposalPages(t, m)
+		read := m.receiveProposal(m.key("A", epoch)().(proposalResult))
+		m.receiveProposal(read().(proposalResult))
+		p := m.supervisor.proposal
+		if !p.due.IsZero() || strings.Contains(m.view(), "Setup completed") || !strings.Contains(m.view(), "Cannot read setup progress") {
+			t.Fatal("mismatched hash was treated as completion")
+		}
+		r.progress = factory.SetupProgress{Hash: testPlanHash, Status: "running", Steps: 2, Text: "Setup running\nRepository prepared"}
+		m.receiveProposal(m.key("r", epoch)().(proposalResult))
+		r.progress.Steps, r.progress.Text = 1, "Setup running"
+		m.receiveProposal(m.key("r", epoch)().(proposalResult))
+		if !p.due.IsZero() || !strings.Contains(m.view(), "Last confirmed progress") || !strings.Contains(m.view(), "Repository prepared") {
+			t.Fatal("regressing progress replaced confirmed steps")
+		}
+		r.progress.Steps, r.progress.Text = 3, "Setup running\nTeam created"
+		m.receiveProposal(m.key("r", epoch)().(proposalResult))
+		p.due = time.Now().Add(-time.Second)
+		m.schedule(time.Now())
+		_, cmd := m.Update(m.wakeTicket)
+		m.key("esc", epoch)
+		m.receiveProposal(cmd().(proposalResult))
+		m.schedule(time.Now())
+		if m.supervisor.proposal != nil || !m.wakeAt.IsZero() || r.approvals != 1 {
+			t.Fatal("closed proposal resumed progress reads")
+		}
+	})
 }

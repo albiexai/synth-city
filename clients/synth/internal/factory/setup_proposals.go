@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 )
@@ -21,8 +22,13 @@ type SetupProposal struct {
 }
 
 type SetupProposalPreview struct {
-	Hash, Text string
-	Ready      bool
+	Hash, Summary, Text string
+	Ready               bool
+}
+
+type SetupProgress struct {
+	Hash, Status, Text string
+	Steps              int
 }
 
 func (c *Client) setupCall(ctx context.Context, method, path string, body []byte) (json.RawMessage, int, error) {
@@ -145,6 +151,103 @@ func setupText(value any) string {
 	return b.String()
 }
 
+// Render the summary from the same decoded plan as the complete review text.
+func setupSummary(response map[string]any) string {
+	var b strings.Builder
+	line := func(format string, values ...any) { fmt.Fprintf(&b, format+"\n", values...) }
+	value := func(v any) string { return Plain(requiredString(v)) }
+	if response["status"] == "ready" || response["status"] == "repairable" {
+		plan := asObject(response["plan"])
+		line("Setup summary:")
+		line("Repository: %s/%s", value(plan["repo_owner"]), value(plan["repo_name"]))
+		line("Branch: %s (%s)", value(plan["base_branch"]), value(plan["base_commit"]))
+		checkout := asObject(plan["checkout"])
+		action := "Use existing checkout"
+		if checkout["clone"] == true {
+			action = "New clone"
+		}
+		line("%s: %s", action, value(checkout["path"]))
+		for _, key := range []string{"dispatch_label", "design_label"} {
+			label := asObject(plan[key])
+			action := "Keep label"
+			if *optionalBool(label["create"]) {
+				action = "Create label"
+			}
+			line("%s: %s", action, value(label["name"]))
+		}
+		harness := value(plan["harness"])
+		name := map[string]string{"claude-code": "Claude Code", "codex-cli": "Codex"}[harness]
+		if name == "" {
+			name = harness
+		}
+		line("Team: %s", value(plan["team_name"]))
+		line("Harness: %s (%s)", name, harness)
+		var members []string
+		for _, entry := range asList(plan["roster"]) {
+			slot := asObject(entry)
+			members = append(members, fmt.Sprintf("%s (%s)", value(slot["display_name"]), value(slot["role"])))
+		}
+		line("Members: %s", strings.Join(members, ", "))
+		supervisor := asObject(plan["supervisor"])
+		line("Bind existing Supervisor %d from team %d (session %d)", positiveID(supervisor["actor_id"]), positiveID(supervisor["source_team_id"]), positiveID(supervisor["session_id"]))
+		line("Permission mode: current session")
+		for _, entry := range asList(plan["reused_records"]) {
+			line("Reuse recorded step: %s", value(asObject(entry)["step"]))
+		}
+		line("Changes on this computer:")
+		changes := asList(plan["computer_changes"])
+		if len(changes) == 0 {
+			line("  No additional changes.")
+		}
+		for _, entry := range changes {
+			change := asObject(entry)
+			kind := []rune(strings.ReplaceAll(value(change["kind"]), "_", " "))
+			if len(kind) == 0 {
+				reject()
+			}
+			kind[0] = unicode.ToUpper(kind[0])
+			line("  %s: %s", string(kind), value(change["path"]))
+		}
+		line("Automatic work: team off, repository scope off.")
+		line("Merge policy: a person merges.")
+	} else {
+		line("Setup cannot start. Review these checks.")
+	}
+	checks := asObject(response["checks"])
+	checkNames := map[string]string{
+		"harness.binary":             "Harness installation",
+		"harness.login":              "Harness sign-in",
+		"harness.agent_mail":         "Harness Agent Mail",
+		"harness.codex_login_expiry": "Codex access token expiry",
+	}
+	keys := make([]string, 0, len(checks))
+	for key := range checks {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		check := asObject(checks[key])
+		setupFields(check, "status code remedy")
+		status, remedy := requiredString(check["status"]), value(check["remedy"])
+		switch status {
+		case "ready":
+			continue
+		case "repairable", "blocked", "unknown":
+		default:
+			reject()
+		}
+		name := checkNames[key]
+		if name == "" {
+			name = Plain(strings.ReplaceAll(key, "_", " "))
+		}
+		line("%s: %s. %s", name, status, remedy)
+	}
+	for _, check := range asList(response["deferred"]) {
+		line("Check after cloning: %s", strings.ReplaceAll(value(check), "_", " "))
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
 func (c *Client) PreviewSetupProposal(ctx context.Context, row SetupProposal) (v SetupProposalPreview, err error) {
 	raw, _, err := c.proposalCall(ctx, http.MethodPost, row.ID, "/preview", nil)
 	if err != nil {
@@ -177,6 +280,7 @@ func (c *Client) PreviewSetupProposal(ctx context.Context, row SetupProposal) (v
 		default:
 			reject()
 		}
+		v.Summary = setupSummary(response)
 		v.Text = setupText(response)
 	})
 	if err != nil {
@@ -237,22 +341,76 @@ func (c *Client) DeclineSetupProposal(ctx context.Context, id string) error {
 	return nil
 }
 
-func (c *Client) SetupProgress(ctx context.Context, id string) (string, error) {
+var setupSteps = []string{"accepted", "prepare", "team", "leader", "scope", "supervisor"}
+var setupStepLabels = []string{"Approval recorded", "Repository prepared", "Team created", "Leader set", "Repository scope saved", "Supervisor ready"}
+
+func (c *Client) SetupProgress(ctx context.Context, id string) (v SetupProgress, err error) {
 	if !setupID.MatchString(id) {
-		return "", schema("setup ID")
+		return v, schema("setup ID")
 	}
 	raw, _, err := c.setupCall(ctx, http.MethodGet, "/api/v1/factory/setups/"+id, nil)
 	if err != nil {
-		return "", err
+		return v, err
 	}
-	state, ok := decodeObject(raw)
-	if !ok || !json.Valid(raw) || state["setup_id"] != id {
-		return "", schema("setup state")
+	err = guard("setup state", func() {
+		state, ok := decodeObject(raw)
+		if !ok || !json.Valid(raw) || state["setup_id"] != id {
+			reject()
+		}
+		setupFields(state, "plan_hash status completed_steps last_step error_code? team_id? leader_slot_id? scope_id? actor_id?")
+		v.Hash, v.Status = requiredString(state["plan_hash"]), requiredString(state["status"])
+		if !setupHash.MatchString(v.Hash) {
+			reject()
+		}
+		steps := asList(state["completed_steps"])
+		v.Steps = len(steps)
+		if v.Steps == 0 || v.Steps > len(setupSteps) || requiredString(state["last_step"]) != setupSteps[v.Steps-1] {
+			reject()
+		}
+		for i, step := range steps {
+			if requiredString(step) != setupSteps[i] {
+				reject()
+			}
+		}
+		code, hasError := optionalString(state["error_code"])
+		switch v.Status {
+		case "running", "failed", "interrupted":
+			if v.Steps == len(setupSteps) {
+				reject()
+			}
+		case "completed":
+			if v.Steps != len(setupSteps) || hasError {
+				reject()
+			}
+			for _, field := range []string{"team_id", "leader_slot_id", "scope_id", "actor_id"} {
+				positiveID(state[field])
+			}
+		default:
+			reject()
+		}
+		lines := append([]string{"Setup " + v.Status + "."}, setupStepLabels[:v.Steps]...)
+		switch v.Status {
+		case "completed":
+			lines = append(lines, "Automatic work is off.", "Start members on Teams.", "To turn automatic work on, open Teams → Autonomy. Review and enable the team and its repository scope.")
+		case "failed", "interrupted":
+			remedy := messages[code]
+			switch code {
+			case "setup_supervisor_trust_pending":
+				remedy = "Open the Supervisor terminal and answer the trust question. Preview setup again."
+			case "setup_supervisor_trust_failed":
+				remedy = "Folder trust could not be prepared. Check the factory account's native configuration and preview again."
+			case "setup_supervisor_unready":
+				remedy = "Open the Supervisor terminal. Check its screen and preview setup again."
+			}
+			if remedy == "" {
+				remedy = "Review its state before another preview."
+			}
+			lines = append(lines, remedy)
+		}
+		v.Text = strings.Join(lines, "\n")
+	})
+	if err != nil {
+		return SetupProgress{}, err
 	}
-	switch state["status"] {
-	case "running", "completed", "failed", "interrupted":
-	default:
-		return "", schema("setup state")
-	}
-	return setupText(state), nil
+	return v, nil
 }
