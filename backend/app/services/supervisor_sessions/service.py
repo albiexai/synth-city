@@ -470,6 +470,27 @@ async def _cleanup_spawn(spawner: Spawner, name: str) -> bool:
         return False
 
 
+async def _cleanup_observed_spawn(spawner: Spawner, name: str, identity: tuple[str, int, str, str],
+                                 probe: PaneProbe) -> bool:
+    """After an unlocked observation, signal only the original proved pane."""
+    pane, pid, start, boot = identity
+
+    def observe() -> tuple[bool, bool]:
+        current_boot = probe.boot_id()
+        if current_boot and current_boot != boot:
+            return True, False
+        panes = probe.panes()
+        matches = probe.process_matches(pid, start)
+        return (bool(current_boot) and name not in panes and not matches,
+                current_boot == boot and panes.get(name) == [(pane, pid)] and matches)
+
+    try:
+        ended, proved = await asyncio.to_thread(observe)
+    except OSError:
+        return False
+    return ended or (proved and await _cleanup_spawn(spawner, name))
+
+
 def _failure_code(step: str, exc: Exception) -> str | None:
     if step == "trust":
         return "supervisor_trust_busy" if isinstance(exc, AgentConfigBusy) else "supervisor_trust_refused"
@@ -508,6 +529,8 @@ async def launch(
     session_id, name, reserved_actor_id = record.id, record.tmux_session, record.actor_id
     spawned = None
     setup_failure = None
+    observed_identity = None
+    identity_current = True
     step = "terminal"
     try:
         if (problem := await asyncio.to_thread(supervisor_tmux_problem)) is not None:
@@ -566,18 +589,44 @@ async def launch(
         record.checkout_path = str(checkout)
         record.model = options.model or options.bedrock_model
         record.effort = options.reasoning_effort
-        record.state = "running"
-        record.started_at = record.verified_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        await _audit_launch(db, record, actor, "succeeded")
+        started = datetime.now(timezone.utc).replace(tzinfo=None)
         if setup_expectations is not None:
-            from app.services.factory_setup.supervisor import record_supervisor_success, setup_screen_failure
+            from app.services.factory_setup.supervisor import SetupSupervisorError, record_supervisor_success, setup_screen_failure
 
+            # Keep the starting reservation and exact pane identity durable. No database transaction
+            # stays open while the terminal is observed.
+            observed_identity = (record.pane_id, record.pane_pid, record.pane_proc_start, record.boot_id)
+            identity_current = False
+            await db.commit()
             setup_failure = await setup_screen_failure(record, probe, wait=True)
-            if setup_failure is None:
-                await record_supervisor_success(db, principal, setup_expectations, record.actor_id)
+            await serialize_policy_write(db)
+            await db.refresh(record)
+            identity_current = (
+                (record.pane_id, record.pane_pid, record.pane_proc_start, record.boot_id) == observed_identity
+                and record.tmux_session == name and record.actor_id == reserved_actor_id
+                and (record.owner_user_id, record.preset_id, record.scope_id, record.checkout_path) == (
+                    principal.user_id, request.preset_id, request.scope_id, str(checkout))
+                and (record.provider, record.permission_mode, record.model, record.effort) == (
+                    request.provider, request.permission_mode, options.model or options.bedrock_model, options.reasoning_effort)
+            )
+            if not identity_current or record.state != "starting" or record.ended_at is not None:
+                raise SetupSupervisorError("setup_supervisor_changed")
+            await _recheck_launch_context(db, principal, request, reserved_actor_id, scope_identity)
+            await check_launch_after_reserve(db, principal, setup_expectations, record, version, reserved_actor_id)
+            if not await asyncio.to_thread(_proved_pane, record, probe):
+                raise SetupSupervisorError("setup_supervisor_unready")
+        record.state = "running"
+        record.started_at = started
+        record.verified_at = started if setup_expectations is None else datetime.now(timezone.utc).replace(tzinfo=None)
+        await _audit_launch(db, record, actor, "succeeded")
+        if setup_expectations is not None and setup_failure is None:
+            await record_supervisor_success(db, principal, setup_expectations, record.actor_id)
         await db.commit()
     except Exception as exc:
-        if spawned is not None:
+        if observed_identity is not None:
+            cleaned = await _cleanup_observed_spawn(spawner, name, observed_identity, probe)
+            definite = cleaned and identity_current
+        elif spawned is not None:
             definite = spawned.get("session_name") == name and await _cleanup_spawn(spawner, name)
         else:
             definite = not (isinstance(exc, spawn.SpawnSessionError) and exc.outcome_uncertain)

@@ -1,5 +1,6 @@
 """S5 approval guards with isolated database state and real Git checkouts."""
 
+import asyncio
 from datetime import datetime
 import json
 import os
@@ -124,7 +125,7 @@ def startup_probe(factory, provider, shown=None):
         return {} if (name, True) in spawner.kills else {name: [(spawner.pane_id, 123)]}
 
     return SimpleNamespace(panes=panes, boot_id=lambda: Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                           process_matches=lambda pid, start: (pid, start) == (123, "2222"),
+                           process_matches=lambda pid, start: (pid, start) == (123, "2222") and bool(panes()),
                            capture_chat=lambda _: screen(provider, "idle-80x24") if shown is None else shown)
 
 
@@ -266,8 +267,27 @@ async def test_open_trust_question_keeps_supervisor_for_owner_then_allows_new_pr
     if provider == "claude-code":
         shown = shown.replace("folder?", "repository?")
         assert "repository?" in shown
+    loop = asyncio.get_running_loop()
+
+    async def concurrent_writer():
+        async with factory.env.sessions() as db:
+            async with asyncio.timeout(2):
+                await serialize_policy_write(db)
+                record = await db.scalar(select(SupervisorSession))
+                assert record.state == "starting" and record.ended_at is None
+                assert record.pane_id == factory.env.spawner.pane_id and record.pane_pid == 123
+                assert record.pane_proc_start == "2222" and record.boot_id
+                await db.commit()
+
+    probe = startup_probe(factory, provider, shown)
+
+    def capture_with_writer(_):
+        asyncio.run_coroutine_threadsafe(concurrent_writer(), loop).result(timeout=3)
+        return shown
+
+    probe.capture_chat = capture_with_writer
     with pytest.raises(setup.SetupSupervisorError, match="setup_supervisor_trust_pending"):
-        await start(factory, probe=startup_probe(factory, provider, shown))
+        await start(factory, probe=probe)
     assert not factory.env.spawner.kills
     async with factory.env.sessions() as db:
         record = await db.scalar(select(SupervisorSession))
@@ -296,14 +316,65 @@ async def test_unknown_setup_screen_cannot_record_success(factory, monkeypatch, 
     probe.capture_chat = Mock(wraps=probe.capture_chat)
     if not proved:
         probe.process_matches = lambda *_: False
-    with pytest.raises(setup.SetupSupervisorError, match="setup_supervisor_unready"):
+    code = "setup_supervisor_unready" if proved else "supervisor_launch_unconfirmed"
+    with pytest.raises(service.SupervisorSessionError, match=code):
         await start(factory, probe=probe)
     assert probe.capture_chat.called is proved
     async with factory.env.sessions() as db:
         record = await db.scalar(select(SupervisorSession))
-        assert record.state == "running"
+        assert record.state == ("running" if proved else "starting")
         assert [r.step for r in await history(db, factory.plan)][-1] == "scope"
     assert not factory.env.spawner.kills
+
+
+@pytest.mark.parametrize("change", ["pane identity", "native identity", "binding", "owner stop", "lost"])
+async def test_setup_screen_wait_rechecks_session_and_authority(factory, monkeypatch, change):
+    monkeypatch.setattr(setup, "_SETUP_SCREEN_WAIT_SECONDS", 3.0)
+    loop = asyncio.get_running_loop()
+    probe = startup_probe(factory, factory.plan.harness)
+    screen_after = probe.capture_chat
+    changed = False
+
+    async def change_session():
+        async with factory.env.sessions() as db:
+            async with asyncio.timeout(2):
+                await serialize_policy_write(db)
+                record = await db.scalar(select(SupervisorSession))
+                if change == "pane identity":
+                    record.pane_id = "%99"
+                elif change == "binding":
+                    team = await db.get(AgentTeamPreset, 1)
+                    team.supervisor_binding_version += 1
+                elif change in {"owner stop", "lost"}:
+                    record.state = "stopped" if change == "owner stop" else "lost"
+                    record.ended_at = datetime.utcnow()
+                await db.commit()
+
+    def capture_after_change(pane):
+        nonlocal changed
+        asyncio.run_coroutine_threadsafe(change_session(), loop).result(timeout=3)
+        changed = True
+        name = factory.env.spawner.calls[-1][2]["session_name"]
+        if change == "native identity":
+            probe.panes = lambda: {name: [("%99", 123)]}
+        elif change in {"owner stop", "lost"}:
+            factory.env.spawner.kill_session(name, supervisor=True)
+            probe.process_matches = lambda *_: False
+        return screen_after(pane)
+
+    probe.capture_chat = capture_after_change
+    with pytest.raises(service.SupervisorSessionError):
+        await start(factory, probe=probe)
+    assert changed
+    async with factory.env.sessions() as db:
+        record = await db.scalar(select(SupervisorSession))
+        if change in {"owner stop", "lost"}:
+            assert record.state == ("stopped" if change == "owner stop" else "lost") and record.ended_at is not None
+        else:
+            assert record.state != "running"
+        assert [r.step for r in await history(db, factory.plan)][-1] == "scope"
+    if change == "native identity":
+        assert not factory.env.spawner.kills
 
 
 async def test_running_supervisor_of_another_team_explains_proposal(factory):
