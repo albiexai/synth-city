@@ -1,6 +1,8 @@
 """Resolve and apply the Supervisor facts of an approved factory setup."""
 
 import asyncio
+import os
+import subprocess
 from pathlib import Path
 from typing import TypeAlias
 
@@ -15,7 +17,9 @@ from app.services.github_workspace_service import github_workspace_service
 from app.services.principal import Principal
 from app.services.supervisor_ownership import is_active_team_director
 from app.services.supervisor_sessions import service
-from app.services.supervisor_sessions.tmux import PaneProbe
+from app.services.supervisor_sessions.chat_screen import read_chat_screen
+from app.services.supervisor_sessions.tmux import PaneProbe, supervisor_tmux_command
+from app.services.team_workspace_trust import native_user, prepare_workspace_trust
 from app.services.team_directors_service import serialize_policy_write
 from app.services.providers.codex_cli import get_codex_home
 from app.utils.path_utils import get_claude_user_config_file
@@ -34,6 +38,15 @@ class SetupSupervisorError(service.SupervisorSessionError):
 SetupExpectation: TypeAlias = tuple[SetupPlan, SetupAuditRecord]
 _CHANGED = "setup_supervisor_changed"
 _WORKTREE = "setup_supervisor_worktree_changed"
+_TRUST_PENDING = "setup_supervisor_trust_pending"
+_UNREADY = "setup_supervisor_unready"
+_OTHER_TEAM = "setup_supervisor_other_team"
+_SETUP_SCREEN_WAIT_SECONDS = 8.0
+_SETUP_REMEDIES = {
+    _TRUST_PENDING: "Open the Supervisor terminal and answer the trust question. Preview setup again.",
+    _UNREADY: "Open the Supervisor terminal. Check its screen and preview setup again.",
+    _OTHER_TEAM: "The Supervisor already serves another team. Ask it to propose this repository. Approve on the Supervisor page or in synth.",
+}
 
 
 async def setup_git(args: list[str], *, timeout: int = 5) -> tuple[int, str]:
@@ -109,6 +122,29 @@ def materialize_worktree(first: FirstSupervisor, actor_id: int) -> SupervisorWor
                                        "branch": f"supervisor/{actor_id}"})
 
 
+async def prepare_setup_trust(plan: SetupPlan, actor_id: int, checkout: str) -> bool | None:
+    """Prepare only the folder trust change that the owner approved."""
+    paths = [change.path for change in plan.computer_changes if change.kind == "folder_trust"]
+    if not paths:
+        return None
+    first = plan.supervisor
+    if not isinstance(first, FirstSupervisor):
+        raise SetupSupervisorError(_CHANGED)
+    expected = plan.checkout.path if plan.harness == "claude-code" else first.worktree.path
+    worktree = materialize_worktree(first, actor_id)
+    if paths != [expected] or checkout != worktree.path:
+        raise SetupSupervisorError(_WORKTREE)
+    directory = plan.checkout.path if plan.harness == "claude-code" else checkout
+    try:
+        user = await asyncio.to_thread(native_user, supervisor_tmux_command())
+        if user.uid != os.geteuid():
+            raise ValueError
+        return await asyncio.to_thread(prepare_workspace_trust, plan.harness, directory,
+                                       user=user, expected_workspace=directory)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SetupSupervisorError("setup_supervisor_trust_failed") from None
+
+
 async def check_worktree(scope, actor_id: int, expected: SupervisorWorktree, base_commit: str, *, prepared=False) -> None:
     actual = await observe_worktree(scope.repo_path, scope.repo_owner, scope.repo_name, actor_id)
     if not prepared or expected.existing:
@@ -152,6 +188,49 @@ async def _live(record, probe: PaneProbe) -> None:
         raise SetupSupervisorError("setup_supervisor_uncertain")
 
 
+def _observe_setup_screen(record: SupervisorSession, probe: PaneProbe) -> str | None:
+    # Never read an unproved pane, or use a capture after its identity changes.
+    try:
+        if not service._proved_pane(record, probe):
+            return None
+        screen = probe.capture_chat(record.pane_id)
+        if screen is None or not service._proved_pane(record, probe):
+            return None
+    except OSError:
+        return None
+    shown = read_chat_screen(record.provider, screen)
+    if shown.prompt == "trust":
+        return _TRUST_PENDING
+    if shown.kind in ("empty_input", "unsent_text") and shown.prompt is None:
+        return "ready"
+    if shown.kind == "prompt":
+        return _UNREADY
+    return None
+
+
+async def setup_screen_failure(record: SupervisorSession, probe: PaneProbe, *, wait=False) -> str | None:
+    """Require a proved usable screen. A pending question or unknown capture cannot complete setup."""
+    try:
+        async with asyncio.timeout(_SETUP_SCREEN_WAIT_SECONDS):
+            while True:
+                observed = await asyncio.to_thread(_observe_setup_screen, record, probe)
+                if observed == "ready":
+                    return None
+                if observed is not None:
+                    return observed
+                if not wait:
+                    break
+                await asyncio.sleep(0.25)
+    except TimeoutError:
+        pass
+    return _UNREADY
+
+
+async def _require_setup_screen(record: SupervisorSession, probe: PaneProbe) -> None:
+    if failure := await setup_screen_failure(record, probe):
+        raise SetupSupervisorError(failure)
+
+
 async def _source(db, owner_id, actor_id, session_id, source_team_id, probe):
     team = await db.get(AgentTeamPreset, source_team_id, populate_existing=True)
     actor = await db.get(MailExternalActor, actor_id, populate_existing=True)
@@ -192,20 +271,25 @@ async def resolve_first_supervisor(db, *, request, owner_user_id, checkout, base
         actor_id = actor.id if actor else None
         if team and (team.supervisor_binding_source == "factory" or team.supervisor_actor_id not in (None, actor_id)):
             raise SetupSupervisorError(_CHANGED)
+        latest = await _latest(db, actor_id) if actor_id else None
+        live = latest is not None and (latest.ended_at is None or latest.state == "lost")
+        if live:
+            await _live(latest, probe)
+            if latest.owner_user_id == owner_user_id and latest.preset_id != team_id:
+                raise SetupSupervisorError(_OTHER_TEAM)
         worktree = await observe_worktree(checkout.path, request.repo_owner, request.repo_name, actor_id)
         if not worktree.existing and worktree.branch_exists and worktree.branch_commit != base_commit:
             raise SetupSupervisorError(_WORKTREE)
         mode = _mode(request.harness, worktree)
-        latest = await _latest(db, actor_id) if actor_id else None
         record = None
-        if latest and (latest.ended_at is None or latest.state == "lost"):
-            await _live(latest, probe)
+        if live:
             scope_id = next((item.scope_id for item in reversed(reused_records) if item.scope_id is not None), None)
             if (latest.preset_id != team_id or latest.scope_id != scope_id or latest.owner_user_id != owner_user_id
                     or latest.provider != request.harness or latest.permission_mode is None or not worktree.existing
                     or latest.checkout_path != worktree.path):
                 raise SetupSupervisorError(_CHANGED)
             mode = _mode(request.harness, worktree, latest.permission_mode)
+            await _require_setup_screen(latest, probe)
             record = latest
         key = await audit.current_context_key(db, "team", team_id) if team_id else None
         if team_id and not key:
@@ -214,11 +298,13 @@ async def resolve_first_supervisor(db, *, request, owner_user_id, checkout, base
             expected_team_context_key=key, permission_mode=mode, model=record.model if record else None,
             effort=record.effort if record else None, session_id=record.id if record else None, worktree=worktree)
         changes = () if record else (ComputerChange(kind="worktree", path=worktree.path),
-            ComputerChange(kind="folder_trust", path=worktree.path), ComputerChange(kind="mail_configuration", path=str(
+            ComputerChange(kind="folder_trust", path=checkout.path if request.harness == "claude-code" else worktree.path),
+            ComputerChange(kind="mail_configuration", path=str(
                 get_codex_home() / "config.toml" if request.harness == "codex-cli" else get_claude_user_config_file())))
         return SupervisorResolution(supervisor, changes)
     except SetupSupervisorError as exc:
-        return SupervisorResolution(None, (), Check("blocked", exc.code, "Review the Supervisor and preview again."))
+        remedy = _SETUP_REMEDIES.get(exc.code, "Review the Supervisor and preview again.")
+        return SupervisorResolution(None, (), Check("blocked", exc.code, remedy))
     except (OSError, ValueError, RuntimeError):
         return SupervisorResolution(None, (), Check("unknown", _WORKTREE, "Check the Supervisor checkout."))
 
@@ -285,6 +371,7 @@ async def _first_selection(db, plan, step, team, scope, probe):
                     plan.harness, first.permission_mode, first.model, first.effort, first.worktree.path)):
             raise SetupSupervisorError(_CHANGED)
         await check_worktree(scope, actor.id, first.worktree, plan.base_commit)
+        await _require_setup_screen(record, probe)
         return actor, record
     if first.session_id is not None:
         raise SetupSupervisorError(_CHANGED)
@@ -313,6 +400,7 @@ async def check_launch_after_reserve(db, principal, expectations: SetupExpectati
     if (record.actor_id != reserved_actor_id or not _actor_owned(actor, principal.user_id)
             or team.supervisor_actor_id != record.actor_id or team.supervisor_binding_source != "team"
             or team.supervisor_binding_version != (version if version is not None else first.expected_binding_version)
+            or record.provider != plan.harness or record.permission_mode != first.permission_mode
             or first.permission_mode != _mode(plan.harness, first.worktree, first.permission_mode)):
         raise SetupSupervisorError(_CHANGED)
     await check_worktree(scope, record.actor_id, materialize_worktree(first, record.actor_id), plan.base_commit, prepared=True)

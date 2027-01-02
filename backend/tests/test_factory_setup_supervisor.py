@@ -1,6 +1,8 @@
 """S5 approval guards with isolated database state and real Git checkouts."""
 
 from datetime import datetime
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,10 +14,10 @@ from sqlalchemy import delete, func, select
 
 from app.config import settings
 from app.models.database import AgentTeamPreset, AgentTeamSlot, MailExternalActor, SupervisorSession, TeamDirector, TeamGithubScope, UserSession
-from app.services import agent_team_supervisor_service as binding, factory_audit_service as audit
+from app.services import agent_team_supervisor_service as binding, factory_audit_service as audit, team_workspace_trust as trust
 from app.services.factory_setup import preflight, supervisor as setup, team as setup_team
 from app.services.factory_setup.contracts import (
-    BindSupervisor, CheckoutPlan, FirstSupervisor, LabelPlan, PreflightFacts, SetupAuditRecord, SetupRequest, SupervisorWorktree,
+    BindSupervisor, CheckoutPlan, ComputerChange, FirstSupervisor, LabelPlan, PreflightFacts, SetupAuditRecord, SetupRequest, SupervisorWorktree,
 )
 from app.services.factory_setup.plan import build_plan, plan_hash
 from app.services.github_workspace_service import GithubWorkspaceService
@@ -23,6 +25,7 @@ from app.services.principal import Principal
 from app.services.supervisor_sessions import service
 from app.services.team_directors_service import serialize_policy_write
 from app.services.user_sessions import create_session
+from tests.supervisor_sessions.test_chat_screen import screen
 from tests.supervisor_sessions.test_checkout import git, scope as scope  # noqa: F401
 from tests.supervisor_sessions.test_launch import env as env, NO_PANES  # noqa: F401
 from tests.users.test_user_sessions import signin_config as signin_config  # noqa: F401
@@ -31,27 +34,36 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.invariant]
 
 
 @pytest_asyncio.fixture
-async def factory(env, scope, tmp_path, monkeypatch):  # noqa: F811 (shared pytest fixtures)
+async def factory(env, scope, tmp_path, monkeypatch, request):  # noqa: F811 (shared pytest fixtures)
+    provider = getattr(request, "param", "codex-cli")
+    native_home = tmp_path / "native-home"
+    native_home.mkdir()
+    native = trust.NativeUser(native_home, os.geteuid(), {})
+    monkeypatch.setattr(setup, "native_user", lambda command: native)
+    monkeypatch.setattr(preflight, "native_user", lambda command: native)
     monkeypatch.setattr(preflight, "factory_home", lambda: tmp_path)
     monkeypatch.setattr(setup, "codex_folder_trusted", lambda path: False)
     monkeypatch.setattr(setup, "setup_layout_check", lambda: preflight.Check("ready", "setup_quick_start"))
     monkeypatch.setattr(settings, "supervisor_permission_modes", "unattended,ask,full_access")
     commit = git(scope.repo_path, "rev-parse", "release")
     git(scope.repo_path, "update-ref", "refs/remotes/origin/release", commit)
-    request = SetupRequest(repo_owner=scope.repo_owner, repo_name=scope.repo_name, harness="codex-cli")
+    setup_request = SetupRequest(repo_owner=scope.repo_owner, repo_name=scope.repo_name, harness=provider)
     _, identity = await preflight.check_checkout(Path(scope.repo_path), scope.repo_owner, scope.repo_name, "release", commit)
+    worktree_path = str(Path(scope.repo_path).parent / "supervisors" / "{actor_id}")
+    clone = provider == "claude-code"  # a checkout already prepared by the preceding setup step
     facts = PreflightFacts(
         owner_user_id=2, repo_owner=scope.repo_owner, repo_name=scope.repo_name, repository_id=1234,
-        checkout=CheckoutPlan(path=scope.repo_path, clone=False, existing=identity), base_branch="release", base_commit=commit,
+        checkout=CheckoutPlan(path=scope.repo_path, clone=clone, existing=None if clone else identity), base_branch="release", base_commit=commit,
         dispatch_label=LabelPlan(name="albiex-synth-city-ready", create=False),
         design_label=LabelPlan(name="albiex-synth-city-design", create=False),
         supervisor=FirstSupervisor(actor_id=None, expected_binding_version=0, expected_team_context_key=None,
-                                   permission_mode="ask", model=None, effort=None, session_id=None,
-                                   worktree=SupervisorWorktree(path=str(Path(scope.repo_path).parent / "supervisors" / "{actor_id}"),
+                                   permission_mode="unattended" if provider == "claude-code" else "ask", model=None, effort=None, session_id=None,
+                                   worktree=SupervisorWorktree(path=worktree_path,
                                                                branch="supervisor/{actor_id}", existing=False)),
-        reused_records=(), computer_changes=(),
+        reused_records=(), computer_changes=(ComputerChange(kind="folder_trust",
+            path=scope.repo_path if provider == "claude-code" else worktree_path),),
     )
-    plan = build_plan(request, facts)
+    plan = build_plan(setup_request, facts)
     async with env.sessions() as db:
         await create_session(db, 2, "device", "fixture")
         sid = await db.scalar(select(UserSession.id).where(UserSession.user_id == 2))
@@ -83,7 +95,7 @@ async def factory(env, scope, tmp_path, monkeypatch):  # noqa: F811 (shared pyte
     # Exercise the actual Git implementation, while the existing launch fixture fakes tmux and Mail.
     env.checkout.side_effect = GithubWorkspaceService().prepare_supervisor_checkout
     return SimpleNamespace(env=env, plan=plan, principal=principal, team_key=team_key, scope_key=scope_key,
-                           source_key=source_key, request=request, setup_id=setup_id)
+                           source_key=source_key, request=setup_request, setup_id=setup_id, native_home=native_home)
 
 
 def scope_step(factory, plan):
@@ -93,16 +105,31 @@ def scope_step(factory, plan):
                             scope_context_key=factory.scope_key)
 
 
-def live_probe(record):
+def live_probe(record, shown=None):
     return SimpleNamespace(panes=lambda: {record.tmux_session: [(record.pane_id, record.pane_pid)]},
-                           boot_id=lambda: record.boot_id, process_matches=lambda *_: True)
+                           boot_id=lambda: record.boot_id, process_matches=lambda *_: True,
+                           capture_chat=lambda _: screen(record.provider, "idle-80x24") if shown is None else shown)
 
 
-async def start(factory, plan=None, probe=NO_PANES):
+def startup_probe(factory, provider, shown=None):
+    spawner = factory.env.spawner
+
+    def panes():
+        if not spawner.calls:
+            return {}
+        name = spawner.calls[-1][2]["session_name"]
+        return {} if (name, True) in spawner.kills else {name: [(spawner.pane_id, 123)]}
+
+    return SimpleNamespace(panes=panes, boot_id=lambda: Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                           process_matches=lambda pid, start: (pid, start) == (123, "2222"),
+                           capture_chat=lambda _: screen(provider, "idle-80x24") if shown is None else shown)
+
+
+async def start(factory, plan=None, probe=None):
     plan = plan or factory.plan
     async with factory.env.sessions() as db:
         return await setup.start_first_supervisor(db, plan, factory.principal, scope_step(factory, plan),
-                                                   spawner=factory.env.spawner, probe=probe)
+            spawner=factory.env.spawner, probe=probe or startup_probe(factory, plan.harness))
 
 
 async def bind(factory, plan, probe):
@@ -115,7 +142,7 @@ async def matching_plan(factory, record):
         team = await db.get(AgentTeamPreset, 1)
         worktree = await setup.observe_worktree(factory.plan.checkout.path, factory.plan.repo_owner,
                                                factory.plan.repo_name, record.actor_id)
-        return factory.plan.model_copy(update={"supervisor": FirstSupervisor(
+        return factory.plan.model_copy(update={"computer_changes": (), "supervisor": FirstSupervisor(
             actor_id=record.actor_id, expected_binding_version=team.supervisor_binding_version,
             expected_team_context_key=factory.team_key, permission_mode=record.permission_mode,
             model=record.model, effort=record.effort, session_id=record.id, worktree=worktree,
@@ -148,17 +175,150 @@ async def assert_success_event(factory, plan, actor_id):
         assert rows[-1] == scope_step(factory, plan).model_copy(update={"step": "supervisor", "actor_id": actor_id})
 
 
+@pytest.mark.parametrize("factory", ["claude-code"], indirect=True)
+@pytest.mark.parametrize("already_trusted", [False, True])
+async def test_approved_primary_checkout_is_trusted_before_setup_spawn(factory, monkeypatch, already_trusted):
+    primary = factory.plan.checkout.path
+    config = factory.native_home / ".claude.json"
+    if already_trusted:
+        config.write_text(json.dumps({"projects": {primary: {"hasTrustDialogAccepted": True, "allowedTools": ["Read"]}}}))
+        original = config.read_bytes(), config.stat().st_mtime_ns
+    async with factory.env.sessions() as db:
+        resolution = await setup.resolve_first_supervisor(db, request=factory.request, owner_user_id=2,
+            checkout=factory.plan.checkout, base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit,
+            reused_records=await history(db, factory.plan))
+    assert [change.path for change in resolution.computer_changes if change.kind == "folder_trust"] == [primary]
+    actual_spawn = factory.env.spawner.spawn_session
+
+    def spawn_after_trust(provider, options, **kwargs):
+        projects = json.loads(config.read_text())["projects"]
+        assert projects[primary]["hasTrustDialogAccepted"] is True
+        assert options.directory != primary and options.directory not in projects
+        assert kwargs["workspace_trust_prepared"] is (not already_trusted)
+        if already_trusted:
+            assert (config.read_bytes(), config.stat().st_mtime_ns) == original
+        return actual_spawn(provider, options, **kwargs)
+
+    monkeypatch.setattr(factory.env.spawner, "spawn_session", spawn_after_trust)
+    record = await start(factory)
+    assert record.permission_mode == factory.plan.supervisor.permission_mode
+    await assert_success_event(factory, factory.plan, record.actor_id)
+
+
+@pytest.mark.parametrize("factory", ["claude-code"], indirect=True)
+async def test_failed_setup_trust_write_stops_before_spawn(factory, monkeypatch):
+    config = factory.native_home / ".claude.json"
+    config.write_text('{"projects": {}}')
+    original = config.read_bytes()
+
+    def failed_write(*args, **kwargs):
+        raise PermissionError("fixture native trust write failed")
+
+    monkeypatch.setattr(trust, "_atomic_write", failed_write)
+    with pytest.raises(setup.SetupSupervisorError, match="setup_supervisor_trust_failed"):
+        await start(factory)
+    assert config.read_bytes() == original
+    assert not factory.env.spawner.calls
+    async with factory.env.sessions() as db:
+        record = await db.scalar(select(SupervisorSession))
+        assert record.state == "failed"
+        assert (await db.get(AgentTeamPreset, 1)).supervisor_actor_id is None
+        assert [r.step for r in await history(db, factory.plan)][-1] == "scope"
+
+
+async def test_unapproved_setup_trust_target_refuses_without_write(factory):
+    plan = factory.plan.model_copy(update={"computer_changes": (ComputerChange(
+        kind="folder_trust", path=str(factory.native_home)),)})
+    with pytest.raises(setup.SetupSupervisorError, match="setup_supervisor_worktree_changed"):
+        await start(factory, plan)
+    assert not (factory.native_home / ".codex" / "config.toml").exists()
+    assert not factory.env.spawner.calls
+
+
+@pytest.mark.parametrize("factory", ["claude-code", "codex-cli"], indirect=True)
+async def test_open_trust_question_keeps_supervisor_for_owner_then_allows_new_preview(factory):
+    provider = factory.plan.harness
+    shown = screen(provider, "trust-80x24")
+    if provider == "claude-code":
+        shown = shown.replace("folder?", "repository?")
+        assert "repository?" in shown
+    with pytest.raises(setup.SetupSupervisorError, match="setup_supervisor_trust_pending"):
+        await start(factory, probe=startup_probe(factory, provider, shown))
+    assert not factory.env.spawner.kills
+    async with factory.env.sessions() as db:
+        record = await db.scalar(select(SupervisorSession))
+        assert record.state == "running"
+        assert [r.step for r in await history(db, factory.plan)][-1] == "scope"
+        arguments = dict(request=factory.request, owner_user_id=2, checkout=factory.plan.checkout,
+            base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit,
+            reused_records=await history(db, factory.plan))
+        blocked = await setup.resolve_first_supervisor(db, **arguments, probe=live_probe(record, shown))
+        assert blocked.check.status == "blocked" and blocked.check.code == "setup_supervisor_trust_pending"
+        assert "Supervisor" in blocked.check.remedy and "terminal" in blocked.check.remedy
+        ready = await setup.resolve_first_supervisor(db, **arguments, probe=live_probe(record))
+    assert ready.check.status == "ready"
+    plan = await fresh_scope(factory, factory.plan.model_copy(update={"supervisor": ready.supervisor,
+                                                                      "computer_changes": ready.computer_changes}))
+    assert (await start(factory, plan, live_probe(record))).id == record.id
+    await assert_success_event(factory, plan, record.actor_id)
+    assert len(factory.env.spawner.calls) == 1
+    assert not factory.env.spawner.kills
+
+
+@pytest.mark.parametrize("proved", [True, False])
+async def test_unknown_setup_screen_cannot_record_success(factory, monkeypatch, proved):
+    monkeypatch.setattr(setup, "_SETUP_SCREEN_WAIT_SECONDS", 0.01)
+    probe = startup_probe(factory, factory.plan.harness, "Starting…" if proved else None)
+    if not proved:
+        probe.process_matches = lambda *_: False
+    with pytest.raises(setup.SetupSupervisorError, match="setup_supervisor_unready"):
+        await start(factory, probe=probe)
+    async with factory.env.sessions() as db:
+        record = await db.scalar(select(SupervisorSession))
+        assert record.state == "running"
+        assert [r.step for r in await history(db, factory.plan)][-1] == "scope"
+    assert not factory.env.spawner.kills
+
+
+async def test_running_supervisor_of_another_team_explains_proposal(factory):
+    async with factory.env.sessions() as db:
+        record = await service.launch(db, factory.principal,
+            service.SupervisorLaunch(preset_id=2, scope_id=2, provider="codex-cli", permission_mode="ask"),
+            spawner=factory.env.spawner, probe=NO_PANES)
+        assert not (factory.native_home / ".codex" / "config.toml").exists()
+        assert factory.env.spawner.calls[-1][2]["workspace_trust_prepared"] is None
+        result = await setup.resolve_first_supervisor(db, request=factory.request, owner_user_id=2,
+            checkout=factory.plan.checkout, base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit,
+            reused_records=(), probe=live_probe(record))
+        assert result.check.status == "blocked" and result.check.code == "setup_supervisor_other_team"
+        assert "propose" in result.check.remedy and "Supervisor page" in result.check.remedy and "synth" in result.check.remedy
+        assert (await db.get(AgentTeamPreset, 2)).supervisor_actor_id == record.actor_id
+        assert (await db.get(AgentTeamPreset, 1)).supervisor_actor_id is None
+    assert len(factory.env.spawner.calls) == 1
+
+
 @pytest.mark.parametrize("trusted", [False, True])
 async def test_live_matching_session_is_success(factory, monkeypatch, trusted):
+    monkeypatch.setattr(setup, "codex_folder_trusted", preflight.codex_folder_trusted)
+    async with factory.env.sessions() as db:
+        initial = await setup.resolve_first_supervisor(db, request=factory.request, owner_user_id=2,
+            checkout=factory.plan.checkout, base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit,
+            reused_records=())
+    assert initial.check.status == "ready" and initial.supervisor.permission_mode == "ask"
+    assert not preflight.codex_folder_trusted(initial.supervisor.worktree.path)
     record = await start(factory)
     await assert_success_event(factory, factory.plan, record.actor_id)
+    assert record.permission_mode == "ask"
+    options = factory.env.spawner.calls[0][1]
+    assert options.ask_permissions and not options.unattended and not options.dangerously_bypass_approvals_and_sandbox
+    assert preflight.codex_folder_trusted(record.checkout_path)
     monkeypatch.setattr(setup, "codex_folder_trusted", lambda path: trusted)
     async with factory.env.sessions() as db:
         result = await setup.resolve_first_supervisor(db, request=factory.request, owner_user_id=2,
             checkout=factory.plan.checkout, base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit,
             reused_records=await history(db, factory.plan), probe=live_probe(record))
     assert result.check.status == "ready" and result.supervisor.permission_mode == "ask"
-    plan = await fresh_scope(factory, factory.plan.model_copy(update={"supervisor": result.supervisor}))
+    plan = await fresh_scope(factory, factory.plan.model_copy(update={"supervisor": result.supervisor, "computer_changes": result.computer_changes}))
     assert (await start(factory, plan, live_probe(record))).id == record.id
     await assert_success_event(factory, plan, record.actor_id)
     assert len(factory.env.spawner.calls) == 1
@@ -177,7 +337,7 @@ async def test_audit_failure_compensates_start_and_allows_fresh_approval(factory
             checkout=factory.plan.checkout, base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit,
             reused_records=await history(db, factory.plan))
     assert result.check.status == "ready" and factory.env.spawner.kills
-    plan = await fresh_scope(factory, factory.plan.model_copy(update={"supervisor": result.supervisor}))
+    plan = await fresh_scope(factory, factory.plan.model_copy(update={"supervisor": result.supervisor, "computer_changes": result.computer_changes}))
     record = await start(factory, plan)
     await assert_success_event(factory, plan, record.actor_id)
 
@@ -283,7 +443,7 @@ async def test_bind_proposing_supervisor_checks_live_source_and_keeps_source(fac
             source_team_id=2, owner_user_id=2, request=factory.request, checkout=factory.plan.checkout,
             base_branch=factory.plan.base_branch, base_commit=factory.plan.base_commit, reused_records=(), probe=live_probe(record))
         assert result.check.status == "ready" and isinstance(result.supervisor, BindSupervisor)
-        plan = factory.plan.model_copy(update={"supervisor": result.supervisor})
+        plan = factory.plan.model_copy(update={"supervisor": result.supervisor, "computer_changes": result.computer_changes})
         await serialize_policy_write(db)
         if change == "binding version":
             await binding.apply_binding(db, 2, actor_id=record.actor_id, grace_seconds=None, set_grace=False, recording_actor=None)

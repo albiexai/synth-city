@@ -114,6 +114,12 @@ class PaneProbe:
         result = self._run("capture-pane", "-p", "-t", pane_id)
         return result.stdout if result.returncode == 0 else None
 
+    def capture_chat(self, pane_id: str) -> str | None:
+        result = self._run("display-message", "-p", "-t", pane_id, "#{pane_in_mode}:#{pane_dead}",
+                           ";", "capture-pane", "-p", "-e", "-t", pane_id)
+        state, separator, screen = result.stdout.partition("\n")
+        return screen if result.returncode == 0 and separator and state == "0:0" else None
+
     def boot_id(self) -> str:
         value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         if not value:

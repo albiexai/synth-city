@@ -199,13 +199,18 @@ def test_success_displays_every_launch_action_and_warning(terminal, capsys):
     assert terminal.entered == terminal.exited == 1
 
 
-@pytest.mark.parametrize("status", ["failed", "interrupted"])
-def test_incomplete_setup_does_not_offer_launch(terminal, status):
+@pytest.mark.parametrize("status,code,remedy", [
+    ("failed", "setup_supervisor_failed", "Review its state"),
+    ("interrupted", None, "Review its state"),
+    ("failed", "setup_supervisor_trust_failed", "trust could not be prepared"),
+    ("failed", "setup_supervisor_trust_pending", "answer the trust question"),
+])
+def test_incomplete_setup_does_not_offer_launch(terminal, capsys, status, code, remedy):
     terminal.state.update(status=status, completed_steps=["accepted", "prepare"], last_step="prepare",
-                          error_code="setup_supervisor_failed" if status == "failed" else None,
-                          team_id=None, leader_slot_id=None, scope_id=None, actor_id=None)
+                          error_code=code, team_id=None, leader_slot_id=None, scope_id=None, actor_id=None)
     terminal.answers("yes")
     assert setup.main(ARGS) == 2
+    assert remedy in capsys.readouterr().out
     assert paths(terminal) == [f"{SETUPS}/preview", SETUPS, f"{SETUPS}/{SETUP_ID}"]
     assert terminal.entered == terminal.exited == 1
 

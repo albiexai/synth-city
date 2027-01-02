@@ -51,7 +51,8 @@ def test_trust_preserves_other_entries_and_is_idempotent(monkeypatch, tmp_path, 
     assert path.read_bytes() == before
 
 
-def test_claude_trust_uses_primary_checkout(monkeypatch, tmp_path):
+@pytest.mark.parametrize("approved_target", [False, True])
+def test_claude_trust_uses_primary_checkout(monkeypatch, tmp_path, approved_target):
     trust, home, repo = trust_fixture(monkeypatch, tmp_path)
     primary = tmp_path / "primary"
     primary.mkdir()
@@ -59,7 +60,13 @@ def test_claude_trust_uses_primary_checkout(monkeypatch, tmp_path):
         assert args[:3] == ["git", "-C", str(repo)]
         return SimpleNamespace(returncode=0, stdout=f"worktree {primary}\0HEAD abc\0branch refs/heads/main\0\0worktree {repo}\0HEAD abc\0\0", stderr="")
     monkeypatch.setattr(trust.subprocess, "run", git)
-    assert trust.prepare_workspace_trust("claude-code", str(repo)) is True
+    if approved_target:
+        with pytest.raises(ValueError, match="Workspace trust"):
+            trust.prepare_workspace_trust("claude-code", str(repo), expected_workspace=str(repo))
+        assert not (home / ".claude.json").exists()
+        assert trust.prepare_workspace_trust("claude-code", str(repo), expected_workspace=str(primary)) is True
+    else:
+        assert trust.prepare_workspace_trust("claude-code", str(repo)) is True
     assert json.loads((home / ".claude.json").read_text())["projects"] == {
         str(primary): {"hasTrustDialogAccepted": True}}
 
@@ -97,7 +104,8 @@ def test_atomic_trust_failure_preserves_original(monkeypatch, tmp_path):
 
 
 @pytest.mark.invariant
-def test_native_user_uses_tmux_owner_and_environment(monkeypatch, tmp_path):
+@pytest.mark.parametrize("command", [("tmux",), ("tmux", "-L", "fixture-supervisor")])
+def test_native_user_uses_tmux_owner_and_environment(monkeypatch, tmp_path, command):
     from app.services import team_workspace_trust as trust
     proc = tmp_path / "proc"
     (proc / "123").mkdir(parents=True)
@@ -105,12 +113,12 @@ def test_native_user_uses_tmux_owner_and_environment(monkeypatch, tmp_path):
     home = tmp_path / "native"
     home.mkdir()
     def tmux(args, **kwargs):
-        assert args[0] == "tmux"
-        if args[1] == "display-message":
+        assert tuple(args[:len(command)]) == command
+        if args[len(command)] == "display-message":
             return SimpleNamespace(returncode=0, stdout="123\n", stderr="")
         return SimpleNamespace(returncode=0, stdout=f"HOME={home}\nCODEX_HOME={home}/codex\n", stderr="")
     monkeypatch.setattr(trust.subprocess, "run", tmux)
-    native = trust.native_user()
+    native = trust.native_user(command)
     assert native.home == home
     assert native.uid == (proc / "123").stat().st_uid
     assert native.environment["CODEX_HOME"] == str(home / "codex")

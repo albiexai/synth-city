@@ -507,6 +507,7 @@ async def launch(
 
     session_id, name, reserved_actor_id = record.id, record.tmux_session, record.actor_id
     spawned = None
+    setup_failure = None
     step = "terminal"
     try:
         if (problem := await asyncio.to_thread(supervisor_tmux_problem)) is not None:
@@ -527,7 +528,7 @@ async def launch(
             raise SupervisorSessionError("supervisor_resume_unverified")
         trust_prepared = None
         step = "trust"
-        if uses_agent_config(record.provider):
+        if setup_expectations is None and uses_agent_config(record.provider):
             trust_prepared = await asyncio.to_thread(
                 prepare_workspace_trust_via_helper, record.provider, str(checkout),
             )
@@ -544,9 +545,12 @@ async def launch(
             raise SupervisorSessionError("supervisor_launch_context_changed")
         await _recheck_launch_context(db, principal, request, record.actor_id, scope_identity)
         if setup_expectations is not None:
-            from app.services.factory_setup.supervisor import check_launch_after_reserve
+            from app.services.factory_setup.supervisor import check_launch_after_reserve, prepare_setup_trust
 
             await check_launch_after_reserve(db, principal, setup_expectations, record, version, reserved_actor_id)
+            step = "trust"
+            trust_prepared = await prepare_setup_trust(plan, record.actor_id, str(checkout))
+            step = "recheck"
         options = await _launch_options(db, record, str(checkout))
         step = "spawn"
         spawned = await asyncio.to_thread(
@@ -564,11 +568,12 @@ async def launch(
         record.started_at = record.verified_at = datetime.now(timezone.utc).replace(tzinfo=None)
         await _audit_launch(db, record, actor, "succeeded")
         if setup_expectations is not None:
-            from app.services.factory_setup.supervisor import record_supervisor_success
+            from app.services.factory_setup.supervisor import record_supervisor_success, setup_screen_failure
 
-            await record_supervisor_success(db, principal, setup_expectations, record.actor_id)
+            setup_failure = await setup_screen_failure(record, probe, wait=True)
+            if setup_failure is None:
+                await record_supervisor_success(db, principal, setup_expectations, record.actor_id)
         await db.commit()
-        return record
     except Exception as exc:
         if spawned is not None:
             definite = spawned.get("session_name") == name and await _cleanup_spawn(spawner, name)
@@ -593,6 +598,12 @@ async def launch(
         if isinstance(exc, SupervisorSessionError) and definite:
             raise
         raise SupervisorSessionError(code, failure_code=failure_code) from None
+    if setup_failure is not None:
+        from app.services.factory_setup.supervisor import SetupSupervisorError
+
+        # Keep the proved live pane for the owner's answer. The setup step is incomplete.
+        raise SetupSupervisorError(setup_failure)
+    return record
 
 
 class HarnessRecords:
