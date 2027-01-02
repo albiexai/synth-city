@@ -2,6 +2,8 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -106,11 +108,14 @@ async def test_submit_checks_form_only_and_owner_can_read(world):
     bad = await world.pane.post(URL, json={**REQUEST, "repo_name": "private\nvalue"})
     assert bad.status_code == 422 and bad.json() == {"detail": "setup_request_invalid"}
     assert "private" not in bad.text
-    proposal_id = await submit(world)
+    guide = Path(__file__).resolve().parents[2] / "docs/guide/supervisor-guide.md"
+    section = guide.read_text(encoding="utf-8").split("## Propose a setup for another repository", 1)[1]
+    documented_request = json.loads(section.split("```json\n", 1)[1].split("\n```", 1)[0])
+    proposal_id = await submit(world, documented_request)
     assert not world.inspections
     rows = (await world.owner.get(URL)).json()
     assert [row["proposal_id"] for row in rows] == [proposal_id]
-    assert rows[0]["request"]["repo_name"] == REQUEST["repo_name"]
+    assert rows[0]["request"] == documented_request
     await assert_not_accepted(world)
 
 

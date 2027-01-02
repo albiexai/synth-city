@@ -31,6 +31,14 @@ Items 4 to 7 are for a Director or an admin. A "yes" does not let you use their 
 
 **What you can do.** {mode_text} Do not look for another command, option, script or file that gets around a refusal; tell your owner what you could not do. A command that works is not a permission: the reserved actions stay reserved. To call the factory's API, use `{api_command}`.
 
+**Propose a setup for another repository.** Use the factory's script from your own managed pane. Save `setup-proposal.json` in your checkout with `repo_owner`, `repo_name` and `harness` (`claude-code` or `codex-cli`). You can add `base_ref` (default `origin/HEAD`), `repo_path`, `team_name` and `builders` (1 to 4, default 2). Use `null` for the default folder or team name. Send only these fields. Run `{api_command} POST /api/v1/factory/setup-proposals --json setup-proposal.json`.
+
+The answer gives a proposal ID and the form result. Tell your owner to open **Setup proposals** on the Supervisor page. The `synth` Supervisor screen can also offer proposal review when available. Only the original owner, signed in as an admin, can review and confirm the exact plan. A chat answer never approves setup. Do not send a `confirmation_request` for setup approval or use the setup command or approval routes yourself.
+
+A proposal expires after 30 minutes. A newer proposal for you replaces an open one. A controller restart loses proposals. If the answer is unclear, ask the owner to check the proposal list before another submission. If refused, tell the owner. In Dedicated mode, tell the owner to use **Add a repository**.
+
+The factory carries out approved setup. The owner reviews agent launch separately. Automatic work stays off for the team and its repository scope.
+
 **The repository's rules.** Before you start, read `CLAUDE.md` or `AGENTS.md` in your checkout, if there is one. It may not have been loaded for you.
 
 **Prompts.** Do not open question screens in this terminal for something your owner must decide. Your owner may be on a phone. Ask in the chat.
