@@ -78,7 +78,7 @@ function HostReportView() {
     void fetchAgentTeamPresets().then(({ presets }) => { if (!gone) setNames(new Map(presets.map(preset => [preset.id, preset.name]))) }).catch(() => {})
     return () => { gone = true }
   }, [waiting])
-  return <div className="max-w-6xl space-y-5">
+  return <div className="space-y-5">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div><h1 className="text-2xl font-semibold">Host</h1>
         {view && <p className="text-sm text-muted-foreground">Read {seconds < 60 ? `${seconds} seconds` : `${Math.round(seconds / 60)} minutes`} ago · values of the last 48 hours</p>}
@@ -155,16 +155,16 @@ function DiskRow({ disk, limits, now, step, binned, open, toggle }: {
 }) {
   const { Icon, icon } = tones[disk.chip.tone]
   return <div role="group" aria-label={disk.name} className="space-y-3 p-4">
-    <div className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-1 md:grid-cols-[minmax(140px,1.1fr)_minmax(180px,1.25fr)_230px_130px_80px]">
+    <div className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-1 xl:grid-cols-[minmax(140px,18rem)_minmax(180px,16rem)_minmax(180px,1fr)_130px_80px]">
       <div className="min-w-0"><div className="break-all font-semibold">{disk.name}</div><div className="break-all text-xs text-muted-foreground">{disk.folders}</div></div>
-      <div className="col-span-2 md:col-span-1">
+      <div className="col-span-2 xl:col-span-1">
         <div className="text-lg font-semibold tabular-nums">{disk.space
           ? <>{amount(disk.space.free_bytes / GIB)} GiB <span className="text-sm font-normal text-muted-foreground">free of {amount(disk.space.total_bytes / GIB)} GiB</span></>
           : 'Cannot be read'}</div>
         <div className="text-xs text-muted-foreground">{disk.space?.read_only ? 'Nothing can be written.' : disk.space ? disk.trend : disk.lastKnown}</div>
       </div>
-      <div className="col-span-2 md:col-span-1"><Spark disk={disk} limits={limits} now={now} step={step} /></div>
-      <div data-testid="host-chip" className="col-start-2 row-start-1 flex items-center gap-1 whitespace-nowrap text-sm font-semibold md:col-start-auto md:row-start-auto">
+      <div className="col-span-2 xl:col-span-1"><Spark disk={disk} limits={limits} now={now} step={step} /></div>
+      <div data-testid="host-chip" className="col-start-2 row-start-1 flex items-center gap-1 whitespace-nowrap text-sm font-semibold xl:col-start-auto xl:row-start-auto">
         <Icon aria-hidden="true" className={`h-4 w-4 ${icon}`} />{disk.chip.text}
       </div>
       <Button variant="link" className="h-auto min-h-11 justify-start p-0 md:min-h-9" aria-label={`Details: ${disk.name}`} aria-expanded={open} onClick={toggle}>Details</Button>

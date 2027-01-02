@@ -49,6 +49,67 @@ test('the Host page shows a hold and opens a disk with the keyboard on a phone @
   }
 })
 
+test('the Host page fills the available width with readable disk rows @active', async ({ page }, testInfo) => {
+  const at = (hours: number) => new Date(Date.now() - hours * 3600_000).toISOString().slice(0, -1)
+  const values = { free_bytes: 31 * GIB, total_bytes: 39 * GIB, free_files: 5_000_000, total_files: 6_000_000, read_only: false }
+  const disks = [
+    { source_key: '8:1', main: true, folders: [['system', '/']], values },
+    { source_key: '8:2', main: false, folders: [['system', folder]], values },
+  ]
+  await page.route('**/api/v1/health/host', route => route.fulfill({ headers: { date: new Date().toUTCString() }, json: {
+    current_readings: disks, current_levels: [], current_holds: { restoring: false, held: [] }, step_seconds: 1800,
+    readings: Array.from({ length: 97 }, (_, index) => 48 - index / 2).flatMap(hours => [
+      ...disks.map(disk => ({ source_key: disk.source_key, kind: 'disk', observed_at: at(hours), values: { ...disk.values, free_bytes: (31 + hours / 24) * GIB } })),
+      { source_key: 'memory', kind: 'memory', observed_at: at(hours), values: { free_bytes: 9 * GIB, total_bytes: 15 * GIB } },
+      { source_key: 'response', kind: 'response', observed_at: at(hours), values: { requests: 4, max_minute_p95_ms: 800, max_ms: 900, loop_delay_max_ms: 50 } },
+    ]), gaps: [], gap_teams: [], sign_of_life: { set: false, sent_at: null },
+  } }))
+  for (const width of [390, 1280, 1920, 2560]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/host')
+    const section = page.getByRole('region', { name: 'Disk space' })
+    const row = section.getByRole('group', { name: 'Main disk', exact: true })
+    const small = row.getByRole('img', { name: 'Main disk, free space, last 48 hours' })
+    await expect(small).toBeVisible()
+    await expect(section.getByRole('img', { name: 'Temporary files, free space, last 48 hours' })).toBeVisible()
+    await row.getByRole('button', { name: 'Details: Main disk' }).click()
+    const large = row.getByRole('img', { name: 'Free space of Main disk, last 48 hours' })
+    await expect(large).toBeVisible()
+    const main = await page.locator('#main-content').evaluate(el => {
+      const style = getComputedStyle(el)
+      return { width: el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight), overflow: el.scrollWidth - el.clientWidth }
+    })
+    expect(main.overflow, `${width}: main horizontal overflow`).toBeLessThanOrEqual(1)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+    expect(Math.abs((await section.boundingBox())!.width - main.width), `${width}: disk section fills main`).toBeLessThanOrEqual(2)
+    const name = (await row.getByText('Main disk', { exact: true }).boundingBox())!
+    const value = (await row.getByText('31 GiB free of 39 GiB', { exact: true }).boundingBox())!
+    expect((await small.boundingBox())!.width).toBeGreaterThan(100)
+    expect((await large.boundingBox())!.width).toBeGreaterThanOrEqual((await row.boundingBox())!.width - 100)
+    const regions = await Promise.all(['Memory', 'Response', 'Time away', 'Sign of life'].map(title => page.getByRole('region', { name: title, exact: true }).boundingBox()))
+    const [memory, response, away, sign] = regions.map(box => box!)
+    if (width === 390) {
+      expect(value.y).toBeGreaterThan(name.y)
+      expect(response.y).toBeGreaterThan(memory.y + memory.height)
+      expect(sign.y).toBeGreaterThan(away.y + away.height)
+      expect(Math.abs(memory.width - main.width)).toBeLessThanOrEqual(2)
+      await section.getByRole('group', { name: 'Temporary files', exact: true }).screenshot({ path: testInfo.outputPath('disk-secondary-390.png') })
+      for (const title of ['Memory', 'Response', 'Time away', 'Sign of life']) {
+        await page.getByRole('region', { name: title, exact: true }).screenshot({ path: testInfo.outputPath(`${title}-390.png`) })
+      }
+    } else {
+      expect(value.x - name.x, `${width}: name and value distance`).toBeLessThanOrEqual(320)
+      expect(value.x).toBeGreaterThan(name.x)
+      expect(Math.abs(memory.y - response.y)).toBeLessThanOrEqual(2)
+      expect(Math.abs(away.y - sign.y)).toBeLessThanOrEqual(2)
+      expect(response.x).toBeGreaterThan(memory.x + memory.width)
+      expect(Math.abs(response.x + response.width - memory.x - main.width)).toBeLessThanOrEqual(2)
+    }
+    await section.screenshot({ path: testInfo.outputPath(`disks-${width}.png`) })
+    await page.getByRole('region', { name: 'Memory', exact: true }).locator('..').screenshot({ path: testInfo.outputPath(`sections-${width}.png`) })
+  }
+})
+
 // #3723: memory, response, time away and the sign of life, with the states of the mockup.
 for (const [width, theme] of [[390, 'light'], [390, 'dark'], [1280, 'light'], [1280, 'dark']] as const) {
   test(`the Host page shows the other sections after an outage at ${width} px, ${theme} @active`, async ({ page }) => {
